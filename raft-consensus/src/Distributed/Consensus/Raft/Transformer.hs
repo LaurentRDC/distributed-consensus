@@ -60,7 +60,7 @@ module Distributed.Consensus.Raft.Transformer
 where
 
 import Control.Concurrent.Class.MonadMVar (MonadMVar, takeMVar)
-import Control.Concurrent.Class.MonadSTM (atomically, readTQueue, writeTQueue)
+import Control.Concurrent.Class.MonadSTM (atomically, check, isEmptyTQueue, readTQueue, writeTQueue)
 import Control.Monad (unless, void, when)
 import Control.Monad.Class.MonadAsync (MonadAsync, async, mapConcurrently_, race)
 import Control.Monad.Class.MonadFork (MonadFork)
@@ -307,6 +307,7 @@ updateCommitIndex = do
   commitIndex' <- use commitIndex
   entries <- use commandLog
   ourTerm <- use term
+  durable <- use durableIndex
   matchIndices <- use followerProgress <&> fmap (view matchIndex)
   s <- self
   clusterConf <- use clusterConfiguration
@@ -317,7 +318,10 @@ updateCommitIndex = do
   --
   -- All of this is done relative to the snapshot, hence why all of the
   -- indices are relativized
-  let allMatchIndices = matchIndices
+  let -- Note that 'matchIndices' do not include the leader,
+      -- so we take the leader into account by inserting it
+      -- with the other match indices at its 'durableIndex'
+      allMatchIndices = Map.insert s durable matchIndices
       relativeCommitIndex = Log.relativeIndex entries commitIndex'
       liveEntries = logEntries entries
       relativeQuorumIndices =
@@ -342,11 +346,10 @@ updateCommitIndex = do
                   -- Note that 'matchIndices' do not include the leader,
                   -- so we take the leader into account by inserting it
                   -- with the other match indices
-                  ( Set.insert s $
-                      Map.keysSet
-                        -- using absolute indices here in case the match index is
-                        -- before the last snapshot
-                        (Map.filter (>= absoluteIndex entries (fromIntegral i)) allMatchIndices)
+                  ( Map.keysSet
+                      -- using absolute indices here in case the match index is
+                      -- before the last snapshot
+                      (Map.filter (>= absoluteIndex entries (fromIntegral i)) allMatchIndices)
                   )
             )
           & fmap fromIntegral
@@ -667,16 +670,13 @@ applySnapshot snapshot = do
 appendLogEntries ::
   ( Ord node,
     MonadMVar m,
-    MonadAsync m,
-    MonadMask m,
-    MonadFork m,
-    MonadDelay m
+    MonadAsync m
   ) =>
   NonEmpty (Term, LogEntry entry node) ->
   RaftT entry node result state m ()
 appendLogEntries entries = do
-  s <- self
-  impl <- view implementation
+  writeQueue <- view persistenceQueue
+  ourTerm <- use term
   startingLogIndex <- use commandLog <&> Log.lastLogIndex
   commandLog %= (`Log.extend` Seq.fromList (NonEmpty.toList entries))
 
@@ -685,7 +685,18 @@ appendLogEntries entries = do
           (curry (\(ix, (t, entry)) -> (t, ix, entry)))
           [succ startingLogIndex ..]
           (NonEmpty.toList entries)
-  lift $ impl.persistence.writeLogEntry s batchToWrite
+
+  lift $
+    atomically $
+      writeTQueue writeQueue $
+        MkPersistenceBatch
+          ourTerm
+          ( startingLogIndex
+              + fromIntegral
+                (length entries)
+          )
+          batchToWrite
+
   for_ batchToWrite $ \(t, ix, entry) ->
     trace (\ctx -> LogEntryAppended ctx t ix entry)
 
@@ -695,10 +706,6 @@ appendLogEntries entries = do
   use commandLog <&> Log.lastLogIndex >>= trace . flip LastLogIndexChangedTo
 
   whenRole Leader broadcastAppendEntries
-
-  -- In a single-node cluster, we would already have
-  -- quorum to update our commit index
-  applyLogEntries
 
 restoreState ::
   ( MonadMVar m,
@@ -777,10 +784,7 @@ setClusterMembership clusterConf = do
 proposeClusterMembership ::
   ( MonadMVar m,
     MonadAsync m,
-    Ord node,
-    MonadMask m,
-    MonadFork m,
-    MonadDelay m
+    Ord node
   ) =>
   ClusterConfiguration node -> RaftT entry node result state m ()
 proposeClusterMembership clusterConf = do
@@ -790,7 +794,7 @@ proposeClusterMembership clusterConf = do
 
 -- | If the cluster is currently in a joint configuration, unify the
 -- membership to be in a simple configuration. Otherwise, do nothing.
-unifyCluster :: (MonadMVar m, MonadAsync m, Ord node, MonadMask m, MonadFork m, MonadDelay m) => RaftT entry node result state m ()
+unifyCluster :: (MonadMVar m, MonadAsync m, Ord node) => RaftT entry node result state m ()
 unifyCluster = do
   pending <- pendingClusterMembershipChanges
   use clusterConfiguration >>= \case
@@ -814,6 +818,8 @@ becomeLeader = do
   lastIx <- use commandLog <&> Log.lastLogIndex
   peers <&> Map.fromSet (const (newFollowerState (lastIx + 1))) >>= assign followerProgress
 
+  durableIndex .= lastIx
+
   trace LeaderElected
 
   -- In order to serve read-only queries, there needs to be at least
@@ -833,6 +839,10 @@ becomeLeader = do
 -- if the role isn't 'Leader'
 leaderStepDown :: (MonadAsync m) => Maybe node -> RaftT entry node result state m ()
 leaderStepDown mNewLeader = whenRole Leader $ do
+  -- Wait for writes to complete
+  persistQueue <- view persistenceQueue
+  lift $ atomically $ isEmptyTQueue persistQueue >>= check
+
   clientReqs <- use currentClientRequests
   for_ (Map.toList clientReqs) $ \(reqId, requester) -> do
     runSend $ sendClientResponse requester (MkResponse reqId mNewLeader NotLeader)
