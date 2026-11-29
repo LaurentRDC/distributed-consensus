@@ -48,8 +48,9 @@ main = do
     [ localOption WallTime $
         bgroup
           "Benchmark"
-          [ benchmarksByTechnology EphemeralStorage,
-            benchmarksByTechnology (SimulatedDisk 1_000)
+          [ benchmarksByTechnology storage network
+          | storage <- [EphemeralStorage, SimulatedDisk 1_000],
+            network <- [Instant, SimulatedLatency 1_000]
           ]
     ]
 
@@ -87,12 +88,11 @@ runWorkload cluster w nClients total =
       where
         key = toEnum (fromEnum 'a' + ix `mod` 128)
 
--- TODO: also parametrize networking for "instantaneous" and "simulated latency"
-benchmarksByTechnology :: Storage -> TestTree
-benchmarksByTechnology storage =
-  withResource (startCluster storage) stopCluster $ \getCluster ->
+benchmarksByTechnology :: Storage -> Network -> TestTree
+benchmarksByTechnology storage network =
+  withResource (startCluster storage network) stopCluster $ \getCluster ->
     bgroup
-      (show storage)
+      (show storage <> ", " <> show network)
       [ bgroup
           "Unloaded latency (1 client)"
           [ bench (show workload) $ nfIO $ do
@@ -129,9 +129,9 @@ data Cluster = Cluster
     runShutDown :: IO ()
   }
 
-startCluster :: Storage -> IO Cluster
-startCluster storage = do
-  harness <- benchHarness storage clusterScenario
+startCluster :: Storage -> Network -> IO Cluster
+startCluster storage network = do
+  harness <- benchHarness storage network clusterScenario
   serversTid <- async (runServers harness)
 
   firstLeaderRef <- newIORef 0
@@ -209,6 +209,171 @@ data Server
 
 type Mailbox a = IntMap (TQueue a)
 
+mkServer ::
+  Storage ->
+  Network ->
+  NetworkFabric ->
+  Microseconds ->
+  Microseconds ->
+  Microseconds ->
+  Word64 ->
+  Node ->
+  Server
+mkServer storage network fabric hbto etolb etoub seed node =
+  MkServer
+    { sConfig =
+        MkConfig
+          { nodeId = node,
+            electionTimeoutRange = (etolb, etoub),
+            heartBeatTimeout = hbto,
+            randomSeed = seed,
+            maxLogLength = Nothing
+          },
+      sSpec =
+        Implementation
+          { persistence = storagePersistence storage,
+            stateMachine = step,
+            networking = networkingImplementation node network fabric,
+            tracer = \_ -> pure ()
+          }
+    }
+
+data Harness
+  = MkHarness
+  { clusterServers :: IntMap Server,
+    -- | Open a client session and run an action with it. One session serves
+    -- the whole benchmark: see 'withClientSession'.
+    withClient ::
+      forall b.
+      Node ->
+      ((Node -> Command -> IO (Either (ClientError Command Node) (Node, Result))) -> IO b) ->
+      IO b
+  }
+
+clientNodeId :: Int -> Node
+clientNodeId x = Node $ clusterScenario.numInitialClusterNodes + 1 + x -- +1 for the admin node
+
+benchHarness ::
+  Storage ->
+  Network ->
+  ScenarioInputs ->
+  IO Harness
+benchHarness
+  storage
+  network
+  (ScenarioInputs hb etlb etup s numClusterNodes) = do
+    networkFabric <-
+      newNetworkFabric $
+        mconcat
+          [ Set.fromList (fromIntegral <$> serverNodes),
+            Set.fromList (clientNodeId <$> [0 .. maxClients - 1]),
+            Set.singleton adminNode
+          ]
+
+    let mkServer' :: Word64 -> Node -> Server
+        mkServer' = mkServer storage network networkFabric hb etlb etup
+
+    pure $
+      MkHarness
+        { clusterServers =
+            IntMap.fromList $
+              map (\(serverSeed, n) -> (n, mkServer' serverSeed (fromIntegral n))) serverNodesWithSeeds,
+          withClient = \clientNode useClient ->
+            withClientSession clientNode (clientSpec networkFabric clientNode) $ \runSession ->
+              useClient (\leader comm -> runSession (newRequest comm >>= sendClientRequest maxBound leader))
+        }
+    where
+      adminNode = -1
+
+      serverNodes = [0 .. numClusterNodes - 1]
+      serverNodesWithSeeds = zip (take numClusterNodes s) serverNodes
+
+      clientSpec fabric clientNode =
+        ClientImplementation
+          { sendRequest =
+              -- No latency because that's not due to the cluster
+              send 0 fabric.requestsMailbox,
+            receiveResponse =
+              receive fabric.responsesMailbox clientNode,
+            -- We should generate a random session ID in normal circumstances,
+            -- but for a benchmark this doesn't matter
+            generateSessionId = pure . sessionId 0 . fromIntegral
+          }
+
+send :: Int -> IntMap (TQueue a) -> Node -> a -> IO ()
+send latency mailbox node message =
+  case IntMap.lookup (fromIntegral node) mailbox of
+    Nothing -> error $ "Mailbox badly configures: missing node " <> show node
+    Just queue -> threadDelay latency >> atomically (writeTQueue queue message)
+
+receive :: IntMap (TQueue a) -> Node -> IO a
+receive mailbox node =
+  case IntMap.lookup (fromIntegral node) mailbox of
+    Nothing -> error $ "Mailbox badly configures: missing node " <> show node
+    Just queue -> atomically $ readTQueue queue
+
+receiveAll :: IntMap (TQueue a) -> Node -> IO (NonEmpty a)
+receiveAll mailbox node =
+  case IntMap.lookup (fromIntegral node) mailbox of
+    Nothing -> error $ "Mailbox badly configures: missing node " <> show node
+    Just queue ->
+      atomically $
+        flushTQueue queue <&> nonEmpty >>= \case
+          Nothing -> retry
+          Just xs -> pure xs
+
+-- Storage technologies
+
+data Storage
+  = EphemeralStorage
+  | SimulatedDisk Microseconds
+
+instance Show Storage where
+  show EphemeralStorage = "ephemeral storage"
+  show (SimulatedDisk us) =
+    "persistence latency = "
+      <> show (fromIntegral us `div` (1000 :: Int))
+      <> "ms"
+
+storagePersistence :: Storage -> Persistence Command Node State IO
+storagePersistence EphemeralStorage = ephemeralPersistence
+storagePersistence (SimulatedDisk latency) =
+  let durableWrite = threadDelay (fromIntegral latency)
+   in ephemeralPersistence
+        { writeLogEntry = \_ entries -> unless (null entries) durableWrite,
+          truncateLogEntriesFrom = \_ _ -> durableWrite,
+          writeTerm = \_ _ -> durableWrite,
+          writeVotedFor = \_ _ _ -> durableWrite,
+          writeSnapshot = \_ _ -> durableWrite,
+          writeCommitIndex = \_ _ -> pure () -- does not need to be durable
+        }
+
+-- Network technologies
+data Network
+  = Instant
+  | SimulatedLatency Microseconds
+
+instance Show Network where
+  show Instant = "instant network"
+  show (SimulatedLatency us) =
+    "network latency = "
+      <> show (fromIntegral us `div` (1000 :: Int))
+      <> "ms"
+
+networkingImplementation :: Node -> Network -> NetworkFabric -> Networking Command Node Result State IO
+networkingImplementation node network fabric =
+  let latency = case network of Instant -> 0; SimulatedLatency lats -> fromIntegral lats
+   in Networking
+        { sendRPC = send latency fabric.rpcMailbox,
+          sendRPCResult = send latency fabric.rpcResultsMailbox,
+          sendClientResponse = send 0 fabric.responsesMailbox, -- latency to/from client is not counter
+          sendAdminResponse = send 0 fabric.adminResponsesMailbox,
+          receiveRPC = receive fabric.rpcMailbox node,
+          receiveRPCResult = receive fabric.rpcResultsMailbox node,
+          receiveClientRequests = receiveAll fabric.requestsMailbox node,
+          receiveAdminRequest = receive fabric.adminMailbox node
+        }
+
 data NetworkFabric
   = MkNetworkFabric
   { rpcMailbox :: Mailbox (RPC Command Node State),
@@ -234,146 +399,6 @@ newNetworkFabric nodes =
         <$> traverse
           (\n -> (fromIntegral n,) <$> newTQueueIO)
           (Set.toList nodes)
-
-mkServer :: Storage -> NetworkFabric -> Microseconds -> Microseconds -> Microseconds -> Word64 -> Node -> Server
-mkServer storage network hbto etolb etoub seed node =
-  MkServer
-    { sConfig =
-        MkConfig
-          { nodeId = node,
-            electionTimeoutRange = (etolb, etoub),
-            heartBeatTimeout = hbto,
-            randomSeed = seed,
-            maxLogLength = Nothing
-          },
-      sSpec =
-        Implementation
-          { persistence = storagePersistence storage,
-            stateMachine = step,
-            networking =
-              Networking
-                { sendRPC = send network.rpcMailbox,
-                  sendRPCResult = send network.rpcResultsMailbox,
-                  sendClientResponse = send network.responsesMailbox,
-                  sendAdminResponse = send network.adminResponsesMailbox,
-                  receiveRPC = receive network.rpcMailbox node,
-                  receiveRPCResult = receive network.rpcResultsMailbox node,
-                  receiveClientRequests = receiveAll network.requestsMailbox node,
-                  receiveAdminRequest = receive network.adminMailbox node
-                },
-            tracer = \_ -> pure ()
-          }
-    }
-
-data Harness
-  = MkHarness
-  { clusterServers :: IntMap Server,
-    -- | Open a client session and run an action with it. One session serves
-    -- the whole benchmark: see 'withClientSession'.
-    withClient ::
-      forall b.
-      Node ->
-      ((Node -> Command -> IO (Either (ClientError Command Node) (Node, Result))) -> IO b) ->
-      IO b
-  }
-
-clientNodeId :: Int -> Node
-clientNodeId x = Node $ clusterScenario.numInitialClusterNodes + 1 + x -- +1 for the admin node
-
-benchHarness ::
-  Storage ->
-  ScenarioInputs ->
-  IO Harness
-benchHarness
-  storage
-  (ScenarioInputs hb etlb etup s numClusterNodes) = do
-    networkFabric <-
-      newNetworkFabric $
-        mconcat
-          [ Set.fromList (fromIntegral <$> serverNodes),
-            Set.fromList (clientNodeId <$> [0 .. maxClients - 1]),
-            Set.singleton adminNode
-          ]
-
-    let mkServer' :: Word64 -> Node -> Server
-        mkServer' = mkServer storage networkFabric hb etlb etup
-
-    pure $
-      MkHarness
-        { clusterServers =
-            IntMap.fromList $
-              map (\(serverSeed, n) -> (n, mkServer' serverSeed (fromIntegral n))) serverNodesWithSeeds,
-          withClient = \clientNode useClient ->
-            withClientSession clientNode (clientSpec networkFabric clientNode) $ \runSession ->
-              useClient (\leader comm -> runSession (newRequest comm >>= sendClientRequest maxBound leader))
-        }
-    where
-      adminNode = -1
-
-      serverNodes = [0 .. numClusterNodes - 1]
-      serverNodesWithSeeds = zip (take numClusterNodes s) serverNodes
-
-      clientSpec network clientNode =
-        ClientImplementation
-          { sendRequest = send network.requestsMailbox,
-            receiveResponse =
-              receive network.responsesMailbox clientNode,
-            -- We should generate a random session ID in normal circumstances,
-            -- but for a benchmark this doesn't matter
-            generateSessionId = pure . sessionId 0 . fromIntegral
-          }
-
-simulatedNetworkLatency :: IO ()
-simulatedNetworkLatency = threadDelay 1_000
-
-send :: IntMap (TQueue a) -> Node -> a -> IO ()
-send mailbox node message =
-  case IntMap.lookup (fromIntegral node) mailbox of
-    Nothing -> error $ "Mailbox badly configures: missing node " <> show node
-    Just queue -> simulatedNetworkLatency >> atomically (writeTQueue queue message)
-
-receive :: IntMap (TQueue a) -> Node -> IO a
-receive mailbox node =
-  case IntMap.lookup (fromIntegral node) mailbox of
-    Nothing -> error $ "Mailbox badly configures: missing node " <> show node
-    Just queue -> atomically $ readTQueue queue
-
-receiveAll :: IntMap (TQueue a) -> Node -> IO (NonEmpty a)
-receiveAll mailbox node =
-  case IntMap.lookup (fromIntegral node) mailbox of
-    Nothing -> error $ "Mailbox badly configures: missing node " <> show node
-    Just queue ->
-      atomically $
-        flushTQueue queue <&> nonEmpty >>= \case
-          Nothing -> retry
-          Just xs -> pure xs
-
--- Storage technologies
-
-data Storage
-  = EphemeralStorage
-  | SimulatedDisk Microseconds
-  deriving (Eq)
-
-instance Show Storage where
-  show EphemeralStorage = "ephemeral storage"
-  show (SimulatedDisk us) =
-    "simulated disk (latency = "
-      <> show (fromIntegral us `div` (1000 :: Int))
-      <> "ms"
-
-storagePersistence :: Storage -> Persistence Command Node State IO
-storagePersistence EphemeralStorage = ephemeralPersistence
-storagePersistence (SimulatedDisk latency) =
-  let durableWrite = threadDelay (fromIntegral latency)
-   in ephemeralPersistence
-        { writeLogEntry = \_ entries -> unless (null entries) durableWrite,
-          truncateLogEntriesFrom = \_ _ -> durableWrite,
-          writeTerm = \_ _ -> durableWrite,
-          writeVotedFor = \_ _ _ -> durableWrite,
-          writeSnapshot = \_ _ -> durableWrite,
-          writeCommitIndex = \_ _ -> pure () -- does not need to be durable
-        }
 
 -- Simple key-value store
 
