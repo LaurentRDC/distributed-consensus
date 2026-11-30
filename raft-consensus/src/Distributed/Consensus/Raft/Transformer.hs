@@ -75,7 +75,7 @@ import Data.Functor (($>), (<&>))
 import Data.List.NonEmpty (NonEmpty)
 import qualified Data.List.NonEmpty as NonEmpty
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromJust, isJust)
+import Data.Maybe (fromJust, fromMaybe, isJust)
 import Data.Sequence (ViewR (..))
 import qualified Data.Sequence as Seq
 import Data.Set (Set)
@@ -104,14 +104,18 @@ import Distributed.Consensus.Raft.Transformer.Definition
 import Lens.Micro.Platform
   ( assign,
     at,
+    filtered,
     use,
     view,
     (%=),
+    (%~),
     (+=),
     (.=),
+    (.~),
     (^.),
     _1,
     _3,
+    _Just,
   )
 import System.Random (uniformR)
 
@@ -221,11 +225,11 @@ broadcastForPendingReads = whenRole Leader $ do
 sendAppendEntriesTo :: (Ord node, MonadAsync m) => node -> RaftT entry node result state m ()
 sendAppendEntriesTo destination = do
   entries <- use commandLog
-  use (nextIndex . at destination)
+  use (followerProgress . at destination)
     >>= ( \case
             Nothing -> pure $ Just (0, initialTerm)
-            Just destNextIndex ->
-              let previousLogIndex = pred destNextIndex
+            Just follower ->
+              let previousLogIndex = pred (follower ^. nextIndex)
                in case entries Log.!? previousLogIndex of
                     Found (!prevTerm, _, _) -> pure $ Just (previousLogIndex, prevTerm)
                     NotFound -> pure $ Just (0, initialTerm)
@@ -251,6 +255,16 @@ sendAppendEntriesTo destination = do
             <*> use readOnlySequenceNum
           )
           >>= runSend . sendRPC destination . AE
+
+        -- Advanding 'nextIndex' optimistically is an excellent performance optimization.
+        -- If the follower is known to be up-to-date ('replicating'), then we can assume
+        -- it's still live.
+        followerProgress
+          . at destination
+          . _Just
+          . filtered (view replicating)
+          . nextIndex
+          .= succ (Log.lastLogIndex entries)
       Nothing ->
         ( InstallSnapshot
             <$> use term
@@ -293,7 +307,7 @@ updateCommitIndex = do
   commitIndex' <- use commitIndex
   entries <- use commandLog
   ourTerm <- use term
-  matchIndices <- use matchIndex
+  matchIndices <- use followerProgress <&> fmap (view matchIndex)
   s <- self
   clusterConf <- use clusterConfiguration
 
@@ -303,7 +317,7 @@ updateCommitIndex = do
   --
   -- All of this is done relative to the snapshot, hence why all of the
   -- indices are relativized
-  let relativeMatchIndices = fmap (Log.relativeIndex entries) matchIndices
+  let allMatchIndices = matchIndices
       relativeCommitIndex = Log.relativeIndex entries commitIndex'
       liveEntries = logEntries entries
       relativeQuorumIndices =
@@ -330,7 +344,9 @@ updateCommitIndex = do
                   -- with the other match indices
                   ( Set.insert s $
                       Map.keysSet
-                        (Map.filter (>= fromIntegral i) relativeMatchIndices)
+                        -- using absolute indices here in case the match index is
+                        -- before the last snapshot
+                        (Map.filter (>= absoluteIndex entries (fromIntegral i)) allMatchIndices)
                   )
             )
           & fmap fromIntegral
@@ -465,10 +481,16 @@ updateMatchIndex ::
   (Ord node, Monad m) =>
   node -> LogIndex -> RaftT entry node result state m ()
 updateMatchIndex responder ackedIndex = do
-  prev <- use (matchIndex . at responder)
-  let newMatch = maybe ackedIndex (max ackedIndex) prev
-  matchIndex . at responder .= Just newMatch
-  nextIndex . at responder .= Just (succ newMatch)
+  follower <- use (followerProgress . at responder) <&> fromMaybe (newFollowerState 0)
+  let newMatch = max ackedIndex (follower ^. matchIndex)
+  followerProgress
+    . at responder
+    .= Just
+      ( follower
+          & matchIndex .~ newMatch
+          & nextIndex %~ max (succ newMatch)
+          & replicating .~ True
+      )
 
 -- | Set up a callback for a client request
 acceptClientRequests ::
@@ -749,8 +771,7 @@ setClusterMembership clusterConf = do
     ps <- peers
     lastIx <- use commandLog <&> Log.lastLogIndex
     -- Pre-emptively prepare state for new membership
-    nextIndex %= \m -> Map.fromSet (\p -> Map.findWithDefault (succ lastIx) p m) ps
-    matchIndex %= (`Map.restrictKeys` ps)
+    followerProgress %= \m -> Map.fromSet (\p -> Map.findWithDefault (newFollowerState (succ lastIx)) p m) ps
     unless (s `Set.member` allNodes clusterConf) becomeNonMember
 
 proposeClusterMembership ::
@@ -791,7 +812,7 @@ becomeLeader = do
   yesVotes .= Set.empty
 
   lastIx <- use commandLog <&> Log.lastLogIndex
-  peers <&> Map.fromSet (const (lastIx + 1)) >>= assign nextIndex
+  peers <&> Map.fromSet (const (newFollowerState (lastIx + 1))) >>= assign followerProgress
 
   trace LeaderElected
 
@@ -861,8 +882,7 @@ becomeCandidate = do
   currentLeader .= Nothing
 
   -- The following pieces of state are only useful to leaders
-  nextIndex .= mempty
-  matchIndex .= mempty
+  followerProgress .= mempty
 
   s <- self
   term += 1

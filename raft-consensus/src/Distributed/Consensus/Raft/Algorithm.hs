@@ -19,6 +19,7 @@ import Control.Monad.Class.MonadThrow (MonadMask)
 import Control.Monad.Class.MonadTimer (MonadDelay)
 import Control.Monad.Trans.Class (lift)
 import Data.Foldable (for_, toList, traverse_)
+import Data.Function ((&))
 import Data.Functor ((<&>))
 import Data.List.NonEmpty (NonEmpty)
 import qualified Data.List.NonEmpty as NonEmpty
@@ -80,9 +81,12 @@ import Distributed.Consensus.Raft.Transformer
     enqueueEvent,
     eventQueue,
     exitLock,
+    followerProgress,
     implementation,
     isClusterMember,
     leaderStepDown,
+    matchIndex,
+    newFollowerState,
     nextIndex,
     peers,
     pendingClusterMembershipChanges,
@@ -91,6 +95,7 @@ import Distributed.Consensus.Raft.Transformer
     pendingReadSequenceNum,
     persistSnapshot,
     proposeClusterMembership,
+    replicating,
     resetElectionTimer,
     resetHeartBeatTimer,
     restoreState,
@@ -109,7 +114,7 @@ import Distributed.Consensus.Raft.Transformer
     yesVotes,
   )
 import qualified Distributed.Consensus.Raft.Transformer as Transformer
-import Lens.Micro.Platform (at, filtered, traversed, use, view, (%=), (.=))
+import Lens.Micro.Platform (at, filtered, traversed, use, view, (%=), (.=), (.~), (^.))
 
 server ::
   ( Ord node,
@@ -135,7 +140,7 @@ server = do
   -- Instead of coupling 'initialRaftState' with the configuration,
   -- we perform some initialization here.
   ps <- peers
-  nextIndex .= Map.fromSet (const 0) ps
+  followerProgress .= Map.fromSet (const (newFollowerState 0)) ps
 
   restoreState
 
@@ -318,6 +323,7 @@ handleAppendEntries (AppendEntries leaderTerm leaderNode prevLogIndex previousLo
                       aerNode = s,
                       aerMatch = False,
                       aerNewEntryLogIndex = ourLastIndex,
+                      aerPrevLogIndex = prevLogIndex,
                       aerReadOnlySeqNum = leaderReadOnlySeqNum
                     }
                 )
@@ -363,6 +369,7 @@ handleAppendEntries (AppendEntries leaderTerm leaderNode prevLogIndex previousLo
                       aerNode = s,
                       aerMatch = True,
                       aerNewEntryLogIndex = lastVerifiedIndex,
+                      aerPrevLogIndex = prevLogIndex,
                       aerReadOnlySeqNum = leaderReadOnlySeqNum
                     }
                 )
@@ -386,7 +393,7 @@ handleAppendEntriesResult ::
   ) =>
   AppendEntriesResult node result ->
   RaftT entry node result state m ()
-handleAppendEntriesResult (AppendEntriesResult responderTerm responderNode responderSuccess responderLogIndex responderReadOnlySeqNum) = do
+handleAppendEntriesResult (AppendEntriesResult responderTerm responderNode responderSuccess responderLogIndex responderPrevIndex responderReadOnlySeqNum) = do
   termComp <- handleTermNumber responderTerm
   ourRole <- use role
   when (ourRole == Leader && termComp == EQ) $
@@ -412,22 +419,29 @@ handleAppendEntriesResult (AppendEntriesResult responderTerm responderNode respo
       else do
         lastIx <- use commandLog <&> lastLogIndex
         -- Note that it's possible for a responder to not be known (we don't have its key
-        -- in `nextIndex`) due to in-flight cluster configuration changes. This is why
+        -- in `followerProgress`) due to in-flight cluster configuration changes. This is why
         -- we have a fallback value (`fromMaybe`)
-        currentResponderIndex <- use (nextIndex . at responderNode) <&> fromMaybe (succ lastIx)
+        follower <- use (followerProgress . at responderNode) <&> fromMaybe (newFollowerState (succ lastIx))
 
-        let backedOff =
-              max
-                -- minimum valid log index is 0, so the minimum next index
-                -- must be `succ 0`
-                (succ 0)
-                ( min
-                    (pred currentResponderIndex)
-                    (succ responderLogIndex)
-                )
-        nextIndex . at responderNode .= Just backedOff
-        when (backedOff < currentResponderIndex) $
-          sendAppendEntriesTo responderNode
+        -- The 'AppendEntries' RPC that led to this response may have been stale.
+        -- If this is the case, we should ignore the result
+        let isStale
+              | follower ^. replicating = responderPrevIndex <= follower ^. matchIndex
+              | otherwise = responderPrevIndex /= pred (follower ^. nextIndex)
+
+        unless isStale $ do
+          let backedOff =
+                max
+                  -- minimum valid log index is 0, so the minimum next index
+                  -- must be `succ 0`
+                  (succ 0)
+                  ( min
+                      responderPrevIndex
+                      (succ responderLogIndex)
+                  )
+          followerProgress . at responderNode .= Just (follower & nextIndex .~ backedOff & replicating .~ False)
+          when (backedOff < follower ^. nextIndex) $
+            sendAppendEntriesTo responderNode
 
 -- | How to handle a term provided by another node. If this term
 -- is larger than ours, this means that we must clear some state from

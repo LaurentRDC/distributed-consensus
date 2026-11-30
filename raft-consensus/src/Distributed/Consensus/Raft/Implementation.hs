@@ -229,6 +229,7 @@ data AppendEntriesResult node result = AppendEntriesResult
     aerNode :: !node,
     aerMatch :: !Bool,
     aerNewEntryLogIndex :: !LogIndex,
+    aerPrevLogIndex :: !LogIndex,
     aerReadOnlySeqNum :: !ReadOnlySequenceNum
   }
   deriving (Eq, Ord, Show, Generic)
