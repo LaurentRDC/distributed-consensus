@@ -26,7 +26,6 @@ common warnings
 
 library
     import:           warnings
-    ghc-options:      -rtsopts -threaded -with-rtsopts=-N
     exposed-modules:  Control.Distributed.STM
     other-modules:    Control.Distributed.STM.Internal
     build-depends:    base >= 4.18 && <4.23
