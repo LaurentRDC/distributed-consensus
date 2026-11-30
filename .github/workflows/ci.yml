@@ -175,3 +175,25 @@ jobs:
           name: haddock-artifact
           path: dist-newstyle/*-docs.tar.gz
           retention-days: 7
+
+  cabal-check:
+    runs-on: ubuntu-24.04
+
+    steps:
+    - uses: actions/checkout@v4
+
+    # Note that we do not check example packages because they are not meant to be released
+    - name: Check packages for common mistakes
+      run: |
+          # Find each *.cabal file, print out their parent directory, ignore cabal files in the `examples` directory,
+          # and remote the prefix `./`
+          #
+          # Since packages are stored in directories with matching names, this gnarly bash command
+          # effectively lists all package
+          for pkg in $(find . -type f -name '*.cabal' -printf '%h\n' | sort -u | grep -v '^./examples/' | sed 's|^\./||')
+          do
+              cd $pkg
+              echo "Checking $pkg"
+              cabal check
+              cd $GITHUB_WORKSPACE
+          done
