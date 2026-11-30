@@ -32,8 +32,7 @@ module Distributed.Consensus.Raft.Transformer.Definition
     commandLog,
     commitIndex,
     lastApplied,
-    nextIndex,
-    matchIndex,
+    followerProgress,
     pendingConfigurationIndex,
     yesVotes,
     currentClientRequests,
@@ -42,6 +41,13 @@ module Distributed.Consensus.Raft.Transformer.Definition
     readOnlySeqBroadcast,
     snapshotInProgress,
     randomGen,
+
+    -- ** Follower state
+    FollowerState,
+    newFollowerState,
+    nextIndex,
+    matchIndex,
+    replicating,
 
     -- ** Read-only client requests
     PendingRead (..),
@@ -120,6 +126,19 @@ data ClusterState node
     -- in which case this cluster has a single node
     InCluster (Set node)
 
+data FollowerState
+  = MkFollowerState
+  { _nextIndex :: !LogIndex,
+    _matchIndex :: !LogIndex,
+    -- | Whether the follower has acked at least an 'AppendEntries' in this term.
+    -- If this is the case, then we can assume that the follower is live and
+    -- advance 'nextIndex' optimistically.
+    _replicating :: !Bool
+  }
+
+newFollowerState :: LogIndex -> FollowerState
+newFollowerState next = MkFollowerState next 0 False
+
 data RaftState entry node result state = MkRaftState
   { _role :: !Role,
     _term :: !Term,
@@ -130,8 +149,7 @@ data RaftState entry node result state = MkRaftState
     _commandLog :: !(Log (LogEntry entry node) node),
     _commitIndex :: !LogIndex,
     _lastApplied :: !LogIndex,
-    _nextIndex :: !(Map node LogIndex),
-    _matchIndex :: !(Map node LogIndex),
+    _followerProgress :: !(Map node FollowerState),
     -- | Until this log index has been applied, a cluster configuration
     -- change should not be started, possibly because another cluster
     -- configuration change is ongoing.
@@ -190,8 +208,7 @@ initialRaftState initRole seed clusterConf initialState =
       _commandLog = newLog,
       _commitIndex = 0,
       _lastApplied = 0,
-      _nextIndex = mempty,
-      _matchIndex = mempty,
+      _followerProgress = mempty,
       _pendingConfigurationIndex = 0,
       _yesVotes = mempty,
       _currentClientRequests = mempty,
@@ -298,4 +315,5 @@ data Config node
 
 makeLenses ''RaftEnv
 makeLenses ''RaftState
+makeLenses ''FollowerState
 makeLenses ''PendingRead
