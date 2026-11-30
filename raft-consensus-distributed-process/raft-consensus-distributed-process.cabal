@@ -36,6 +36,9 @@ library
     -- GHC 9.6+ (base 4.18+) is required to infer types properly when
     -- using io-classes
     build-depends:    base >= 4.18 && <4.23
+                    , binary ^>=0.8
+                    , bytestring ^>=0.12
+                    , containers >=0.7 && <0.9
                     , distributed-process ^>=0.7
                     , raft-consensus-distributed-process:io-classes-instances
                     , raft-consensus ^>=0.1
@@ -96,6 +99,7 @@ test-suite rcdp-test
     main-is:          Main.hs
     build-depends:    async
                     , base >= 4.18 && <4.23
+                    , bytestring
                     , distributed-process
                     , raft-consensus-distributed-process
                     , raft-consensus-distributed-process:admin
