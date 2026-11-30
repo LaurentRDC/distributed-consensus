@@ -11,9 +11,13 @@ module Distributed.Consensus.Raft.Transformer.Definition
     implementation,
     configuration,
     eventQueue,
+    persistenceQueue,
     heartBeatTimer,
     electionTimer,
     exitLock,
+
+    -- ** Persistence batching
+    PersistenceBatch (..),
 
     -- ** Read-only operations
     RaftSendT,
@@ -33,6 +37,7 @@ module Distributed.Consensus.Raft.Transformer.Definition
     commitIndex,
     lastApplied,
     followerProgress,
+    durableIndex,
     pendingConfigurationIndex,
     yesVotes,
     currentClientRequests,
@@ -71,7 +76,7 @@ module Distributed.Consensus.Raft.Transformer.Definition
 where
 
 import Control.Concurrent.Class.MonadMVar (MVar, MonadMVar, newEmptyMVar)
-import Control.Concurrent.Class.MonadSTM (TQueue, atomically, newTQueue, writeTQueue)
+import Control.Concurrent.Class.MonadSTM (TQueue, atomically, newTQueueIO, writeTQueue)
 import Control.Monad (void)
 import Control.Monad.Class.MonadAsync (MonadAsync, async)
 import Control.Monad.Class.MonadSTM (MonadSTM)
@@ -150,6 +155,11 @@ data RaftState entry node result state = MkRaftState
     _commitIndex :: !LogIndex,
     _lastApplied :: !LogIndex,
     _followerProgress :: !(Map node FollowerState),
+    -- | Highest log index known to be persisted by this node as the leader.
+    -- Only entries up to this index count the leader towards their quorum.
+    --
+    -- Tracking this allows to persist entries to disk concurrently.
+    _durableIndex :: !LogIndex,
     -- | Until this log index has been applied, a cluster configuration
     -- change should not be started, possibly because another cluster
     -- configuration change is ongoing.
@@ -209,6 +219,7 @@ initialRaftState initRole seed clusterConf initialState =
       _commitIndex = 0,
       _lastApplied = 0,
       _followerProgress = mempty,
+      _durableIndex = 0,
       _pendingConfigurationIndex = 0,
       _yesVotes = mempty,
       _currentClientRequests = mempty,
@@ -219,6 +230,20 @@ initialRaftState initRole seed clusterConf initialState =
       _snapshotInProgress = False,
       _randomGen = mkStdGen64 seed
     }
+
+-- | Represents a batch of entries to persist,
+-- including metadata necessary to update the state
+-- once the write has completed
+data PersistenceBatch entry node
+  = MkPersistenceBatch
+  { pbTerm :: !Term,
+    pbEdgeLogIndex :: !LogIndex,
+    pbEntries :: ![(Term, LogIndex, LogEntry entry node)]
+  }
+
+instance Semigroup (PersistenceBatch entry node) where
+  (MkPersistenceBatch _ _ e1) <> MkPersistenceBatch t2 l2 e2 =
+    MkPersistenceBatch t2 l2 (e1 <> e2)
 
 runRaftT ::
   ( Ord node,
@@ -232,7 +257,8 @@ runRaftT ::
   RaftT entry node result state m a ->
   m a
 runRaftT config startingState internalState impl f = do
-  queue <- atomically newTQueue
+  queue <- newTQueueIO
+  persistQueue <- newTQueueIO
   hbTimer <- newTimer (atomically $ writeTQueue queue EventHeartBeatTimeout)
   elTimer <- newTimer (atomically $ writeTQueue queue EventElectionTimeout)
   exitLock <- newEmptyMVar
@@ -246,6 +272,7 @@ runRaftT config startingState internalState impl f = do
           { _configuration = config,
             _implementation = impl,
             _eventQueue = queue,
+            _persistenceQueue = persistQueue,
             _heartBeatTimer = hbTimer,
             _electionTimer = elTimer,
             _exitLock = exitLock
@@ -258,6 +285,7 @@ data RaftEnv entry node result state m
   { _configuration :: !(Config node),
     _implementation :: !(Implementation entry node result state m),
     _eventQueue :: TQueue m (Event entry node result state),
+    _persistenceQueue :: TQueue m (PersistenceBatch entry node),
     -- Handle to a thread which will send a heartbeat timeout
     -- event after the appropriate amount of time.
     _heartBeatTimer :: Timer m,

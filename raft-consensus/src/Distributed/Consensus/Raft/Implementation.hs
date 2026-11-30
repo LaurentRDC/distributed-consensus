@@ -316,6 +316,7 @@ data Event entry node result state
   | EventRPCResult (RPCResult node result)
   | EventAdminRequest (AdminRequest node)
   | EventSnapshotPersisted (Snapshot node state)
+  | EventLogPersisted !Term !LogIndex
   deriving (Eq, Show)
 
 data EventContext node

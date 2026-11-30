@@ -11,8 +11,8 @@ module Distributed.Consensus.Raft.Algorithm
 where
 
 import Control.Concurrent.Class.MonadMVar (MonadMVar, putMVar)
-import Control.Concurrent.Class.MonadSTM (atomically, readTQueue, tryPeekTQueue, writeTQueue)
-import Control.Monad (forever, unless, when)
+import Control.Concurrent.Class.MonadSTM (atomically, flushTQueue, readTQueue, retry, tryPeekTQueue, writeTQueue)
+import Control.Monad (forever, unless, void, when)
 import Control.Monad.Class.MonadAsync (MonadAsync, async, cancel, link)
 import Control.Monad.Class.MonadFork (MonadFork, labelThisThread)
 import Control.Monad.Class.MonadThrow (MonadMask)
@@ -25,6 +25,7 @@ import Data.List.NonEmpty (NonEmpty)
 import qualified Data.List.NonEmpty as NonEmpty
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
+import Data.Semigroup (sconcat)
 import qualified Data.Set as Set
 import qualified Distributed.Consensus.Raft.Admin as Admin
 import Distributed.Consensus.Raft.Domain
@@ -61,6 +62,7 @@ import qualified Distributed.Consensus.Raft.Log as Log
 import Distributed.Consensus.Raft.Messaging (Request (..), Response (..))
 import Distributed.Consensus.Raft.Transformer
   ( Config (..),
+    PersistenceBatch (..),
     RaftT,
     acceptClientRequests,
     appendLogEntries,
@@ -78,6 +80,7 @@ import Distributed.Consensus.Raft.Transformer
     currentLeader,
     currentSnapshot,
     dequeueEvent,
+    durableIndex,
     enqueueEvent,
     eventQueue,
     exitLock,
@@ -94,6 +97,7 @@ import Distributed.Consensus.Raft.Transformer
     pendingReadRequests,
     pendingReadSequenceNum,
     persistSnapshot,
+    persistenceQueue,
     proposeClusterMembership,
     replicating,
     resetElectionTimer,
@@ -111,6 +115,7 @@ import Distributed.Consensus.Raft.Transformer
     updateTerm,
     voteFor,
     votedFor,
+    whenRole,
     yesVotes,
   )
 import qualified Distributed.Consensus.Raft.Transformer as Transformer
@@ -128,6 +133,7 @@ server ::
 server = do
   impl <- view implementation
   queue <- view eventQueue
+  writeQueue <- view persistenceQueue
 
   t1 <- lift $ async $ receiveRPCsThread impl queue
   t2 <- lift $ async $ receiveRPCResultsThread impl queue
@@ -135,6 +141,10 @@ server = do
   t4 <- lift $ async $ receiveAdminRequestsThread impl queue
   let receiveLoops = [t1, t2, t3, t4]
   for_ receiveLoops (lift . link)
+
+  s <- self
+  w <- lift $ async $ persistenceThread s impl queue writeQueue
+  lift $ link w
 
   -- There are some initialization steps which require the configuration.
   -- Instead of coupling 'initialRaftState' with the configuration,
@@ -185,6 +195,19 @@ server = do
       let recv = impl.networking.receiveAdminRequest
       forever $
         recv >>= atomically . writeTQueue queue . EventAdminRequest
+    persistenceThread node impl queue writeQueue = do
+      labelThisThread "persistence"
+      let write = impl.persistence.writeLogEntry node
+      forever $ do
+        MkPersistenceBatch t lastLogIx entries <-
+          atomically
+            -- I don't know how much this is expected to happen, but in case
+            -- multiple writes are queued up, we batch them into a group commit
+            (flushTQueue writeQueue <&> NonEmpty.nonEmpty >>= maybe retry pure)
+            <&> sconcat
+
+        void $ write entries
+        atomically $ writeTQueue queue (EventLogPersisted t lastLogIx)
 
 handleEvent ::
   ( Ord node,
@@ -227,14 +250,16 @@ handleEvent (EventRPCResult (ISR installSnapshotResult)) = handleInstallSnapshot
 handleEvent (EventRPCResult (CMR clusterMembershipResult)) = handleClusterMembershipResult clusterMembershipResult
 handleEvent (EventAdminRequest adminCommand) = handleAdminRequest adminCommand
 handleEvent (EventSnapshotPersisted snapshot) = applySnapshot snapshot
+handleEvent (EventLogPersisted t ix) = whenRole Leader $ do
+  ourTerm <- use term
+  when (t == ourTerm) $ do
+    durableIndex %= max ix
+    applyLogEntries
 
 handleClientRequest ::
   ( Ord node,
     MonadMVar m,
-    MonadAsync m,
-    MonadMask m,
-    MonadFork m,
-    MonadDelay m
+    MonadAsync m
   ) =>
   NonEmpty (ClientRequest entry node) -> RaftT entry node result state m ()
 handleClientRequest requests = do
@@ -589,10 +614,7 @@ handleInstallSnapshotResult (InstallSnapshotResult responderTerm responderNode (
 handleClusterMembershipRequest ::
   ( Ord node,
     MonadMVar m,
-    MonadAsync m,
-    MonadMask m,
-    MonadFork m,
-    MonadDelay m
+    MonadAsync m
   ) =>
   ClusterMembershipRequest node -> RaftT entry node result state m ()
 handleClusterMembershipRequest request = do
