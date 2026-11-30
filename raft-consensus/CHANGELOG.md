@@ -1,15 +1,15 @@
 # Revision history for raft-consensus
 
-## 0.1.1.0 -- Unreleased
+## 0.1.1.0 -- 2026-11-30
 
 * Improved that latency of service read-only requests. In version 0.1.0.0, a read-only request
   could never be served faster than a heartbeat period. Starting with version 0.1.1.0, read-only
-  requests trigger a heartbeat when appropriate, cutting latency by up to 40%.
+  requests trigger a heartbeat when appropriate, cutting latency by up to 40% (#13).
 * Optimistically assume success when replicating to followers, which is almost always right,
   and reduces the amount of replicating done. This can lead to a 2x increased throughput
-  in the extreme case of a very fast network (in which case replication is bottlednecked by persistence).
+  in the extreme case of a very fast network (in which case replication is bottlednecked by persistence) (#16).
 * Persisting log entries and replicating across the cluster is now performed in parallel, which can
-  increase throughput by a factor of 2x under load.
+  increase throughput by a factor of 2x under load (#15).
 
 ## 0.1.0.0 -- 2026-11-26
 
