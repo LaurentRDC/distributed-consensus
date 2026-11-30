@@ -69,6 +69,22 @@ nullTracer _ = pure ()
 -- in the Cloud Haskell ecosystem.
 data Networking entry node result state m = Networking
   { -- | Send a remote procedure call to another Raft node.
+    --
+    -- The 'Networking' layer is responsible for some networking-specific logic.
+    -- In particular, an 'InstallSnapshot' call is expected to carry a whole
+    -- snapshot, which may be far too large to be carried by one message. Any
+    -- chunking of 'InstallSnapshot' is expected to be done under the hood, since
+    -- the chunking-specifics are intrinsically tied to the transport properties.
+    --
+    -- Concretely, if sending a whole 'Snapshot' is expensive in the transport,
+    -- you will need to chunk the bytes of the serialized 'Snapshot', and send
+    -- these chunks over separate messages. While a particular 'Snapshot' is
+    -- being sent, any other call to 'sendRPC' for another 'Snapshot' should
+    -- be a no-op, while calls for other message types in separate threads should
+    -- go through.
+    --
+    -- Of course, 'receiveRPC' must also be able to reconstruct the 'InstallSnapshot'
+    -- message, while being able to receive other messages in the meantime.
     sendRPC :: node -> RPC entry node state -> m (),
     -- | Send the result of a remote procedure call to another Raft node.
     sendRPCResult :: node -> RPCResult node result -> m (),
