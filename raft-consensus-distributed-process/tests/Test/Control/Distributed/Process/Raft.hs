@@ -13,10 +13,23 @@ import Control.Distributed.Process.Node (LocalNode (localNodeId), initRemoteTabl
 import Control.Distributed.Process.Raft (networking)
 import Control.Distributed.Process.Raft.Admin (getClusterConfiguration, joinCluster, leaveCluster, shutDown, withRaftAdmin)
 import Control.Distributed.Process.Raft.Client (newRequest, sendClientRequest, withRaftClient)
-import Control.Monad (replicateM_, void)
+import Control.Monad (replicateM, replicateM_, void)
 import Control.Monad.IO.Class (liftIO)
+import qualified Data.ByteString as BS
 import Data.Foldable (for_)
-import Distributed.Consensus.Raft (Networking (..), Request (..), Response (..), requestPayload)
+import Distributed.Consensus.Raft
+  ( ClusterConfiguration (Simple),
+    InstallSnapshot (..),
+    InstallSnapshotResult (..),
+    Networking (..),
+    RPC (..),
+    RPCResult (..),
+    Request (..),
+    Response (..),
+    Snapshot (..),
+    SnapshotMetadata (..),
+    requestPayload,
+  )
 import Distributed.Consensus.Raft.Admin (AdminCommand (..), AdminCommandResult (..), sendAdminCommand)
 import Network.Transport (EndPointAddress (EndPointAddress), Transport)
 import qualified Network.Transport.InMemory as InMemory
@@ -30,7 +43,8 @@ tests = withResource InMemory.createTransport (\_ -> pure ()) $
     testGroup
       "Control.Distributed.Process.Raft"
       [ testAdminCommands getTransport,
-        testClientCommands getTransport
+        testClientCommands getTransport,
+        testSnapshotNotResentWhileInFlight getTransport
       ]
 
 testAdminCommands :: IO Transport -> TestTree
@@ -112,3 +126,53 @@ testClientCommands getTransport = testCase "Tests that client commands are commu
               void $ runClient (newRequest () >>= sendClientRequest maxBound serverNodeId)
             )
             >>= link
+
+testSnapshotNotResentWhileInFlight :: IO Transport -> TestTree
+testSnapshotNotResentWhileInFlight getTransport = testCase "Test snapshot chunking" $ do
+  t <- getTransport
+  sender <- newLocalNode t initRemoteTable
+  receiver <- newLocalNode t initRemoteTable
+  ready <- newEmptyMVar
+  firstTwo <- newEmptyMVar
+  third <- newEmptyMVar
+  let senderId = localNodeId sender
+      receiverId = localNodeId receiver
+      snapshotAt index =
+        IS
+          ( InstallSnapshot
+              2
+              senderId
+              ( Snapshot
+                  (SnapshotMetadata index 2)
+                  (BS.replicate (2 * 1024 * 1024 + 5) 7)
+                  (Simple mempty)
+              )
+          )
+      heartbeat = RequestVote 2 senderId 10 2
+
+  timeout
+    10_000_000
+    ( withAsync
+        ( runProcess receiver $ do
+            network <- networking @() @BS.ByteString @()
+            liftIO $ putMVar ready ()
+            replicateM 2 (receiveRPC network) >>= liftIO . putMVar firstTwo
+            sendRPCResult network senderId (ISR (InstallSnapshotResult 2 receiverId (SnapshotMetadata 10 2)))
+            receiveRPC network >>= liftIO . putMVar third
+        )
+        $ \_ -> do
+          takeMVar ready
+          runProcess sender $ do
+            network <- networking @() @BS.ByteString @()
+            sendRPC network receiverId (snapshotAt 10)
+            sendRPC network receiverId (snapshotAt 11)
+            sendRPC network receiverId heartbeat
+            _ <- receiveRPCResult network
+            sendRPC network receiverId (snapshotAt 12)
+          (,) <$> takeMVar firstTwo <*> takeMVar third
+    )
+    >>= \case
+      Just (received, later) -> do
+        received @?= [snapshotAt 10, heartbeat]
+        later @?= snapshotAt 12
+      Nothing -> assertFailure "Receiver did not get the expected RPCs"
