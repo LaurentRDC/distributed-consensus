@@ -10,7 +10,7 @@
 module Main (main) where
 
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (Async, async, cancel, forConcurrently_)
+import Control.Concurrent.Async (Async, async, cancel, forConcurrently_, link)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Concurrent.STM (TQueue, atomically, flushTQueue, newTQueueIO, readTQueue, retry, writeTQueue)
 import Control.DeepSeq (NFData)
@@ -133,6 +133,7 @@ startCluster :: Storage -> Network -> IO Cluster
 startCluster storage network = do
   harness <- benchHarness storage network clusterScenario
   serversTid <- async (runServers harness)
+  link serversTid
 
   firstLeaderRef <- newIORef 0
   (firstTid, firstClient) <- startClient harness firstLeaderRef (clientNodeId 0)
@@ -167,6 +168,8 @@ startCluster storage network = do
         withClient harness self $ \runClientRequest -> do
           putMVar runnerVar (request runClientRequest)
           forever (threadDelay 1_000_000)
+
+      link tid
 
       (tid,) <$> takeMVar runnerVar
       where

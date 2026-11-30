@@ -8,7 +8,7 @@ module Test.Control.Distributed.Process.Raft (tests) where
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (withAsync)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
-import Control.Distributed.Process (NodeId (NodeId), spawnLocal)
+import Control.Distributed.Process (NodeId (NodeId), link, spawnLocal)
 import Control.Distributed.Process.Node (LocalNode (localNodeId), initRemoteTable, newLocalNode, runProcess)
 import Control.Distributed.Process.Raft (networking)
 import Control.Distributed.Process.Raft.Admin (getClusterConfiguration, joinCluster, leaveCluster, shutDown, withRaftAdmin)
@@ -103,10 +103,12 @@ testClientCommands getTransport = testCase "Tests that client commands are commu
       runProcess node $ withRaftClient @() @() $ \runClient -> do
         -- To demonstrate that pipelining works, we send multiple requests from separate clients
         replicateM_ nRequests $
-          spawnLocal $ do
-            -- We're re-using the 'request' mechanism even though there's no
-            -- logic in the server to process a request and send a response.
-            --
-            -- We basicaly yeet a message '()' in a separate process, which
-            -- blocks for as much time as possible, and then await that all requests be done
-            void $ runClient (newRequest () >>= sendClientRequest maxBound serverNodeId)
+          spawnLocal
+            ( -- We're re-using the 'request' mechanism even though there's no
+              -- logic in the server to process a request and send a response.
+              --
+              -- We basicaly yeet a message '()' in a separate process, which
+              -- blocks for as much time as possible, and then await that all requests be done
+              void $ runClient (newRequest () >>= sendClientRequest maxBound serverNodeId)
+            )
+            >>= link

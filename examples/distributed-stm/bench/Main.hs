@@ -2,7 +2,7 @@
 
 module Main where
 
-import Control.Concurrent.Async (async, cancel, forConcurrently_, replicateConcurrently_)
+import Control.Concurrent.Async (async, cancel, forConcurrently_, link, replicateConcurrently_)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, readMVar, takeMVar)
 import Control.Concurrent.STM (atomically, modifyTVar, newTVarIO)
 import Control.Distributed.Process (NodeId (..), Process)
@@ -92,7 +92,9 @@ startCluster numNodes = do
           liftIO (takeMVar goVar) >>= workloadDSTM datomically accounts
           liftIO (putMVar doneVar ())
 
-    pure $ Node goVar doneVar (closeLocalNode localNode >> cancel tid)
+    link tid
+
+    pure $ Node goVar doneVar (cancel tid >> closeLocalNode localNode)
 
   mapM_ (takeMVar . done) nodes
   pure (transport, nodes)
