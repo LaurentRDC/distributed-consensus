@@ -138,7 +138,7 @@ data Snapshot node state = Snapshot
 instance (Binary node, Binary state) => Binary (Snapshot node state)
 
 -- | A state machine entry results in a step which can either read the state ('Read')
--- or mutate the state ('Write').
+-- or mutate the state ('Transition').
 --
 -- The distinction is important because reading from the state can be optimized
 -- differently than a mutation.
@@ -150,8 +150,11 @@ instance (Binary node, Binary state) => Binary (Snapshot node state)
 --    Decrement -> Transition $ \st -> (pred st, pred st)
 -- :}
 data StateMachineStep result state
-  = Read (state -> result)
-  | Transition (state -> (state, result))
+  = -- | A read-only query over the state.
+    -- Such queries can be served much faster than 'Transition's
+    Read (state -> result)
+  | -- | Transition the state to a new state, yielding a @result@.
+    Transition (state -> (state, result))
 
 runStateMachineStep :: StateMachineStep result state -> state -> (state, result)
 runStateMachineStep (Read runRead) st = (st, runRead st)
