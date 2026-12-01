@@ -47,4 +47,5 @@ test-suite linearizable-test
     build-depends:    base
                     , tasty ^>=1.5
                     , tasty-hunit ^>=0.10
+                    , tasty-quickcheck ^>=0.11
                     , linearizable

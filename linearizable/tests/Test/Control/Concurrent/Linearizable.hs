@@ -5,18 +5,25 @@ module Test.Control.Concurrent.Linearizable (tests) where
 import Control.Concurrent.Linearizable (Event (..), Model (..), linearizable)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, testCase)
+import Test.Tasty.QuickCheck
 
 tests :: TestTree
 tests =
   testGroup
     "Control.Concurrent.Linearizable"
-    [ testEmptyHistoryLinearizable,
-      testLinearizableExample,
-      testNonLinearizableExample,
-      testLinearizableExampleWithFail,
-      testIdleNode,
-      testIdleNodeNonLinearizable,
-      testEarlyFinisher
+    [ testGroup
+        "Unit tests"
+        [ testEmptyHistoryLinearizable,
+          testLinearizableExample,
+          testNonLinearizableExample,
+          testLinearizableExampleWithFail,
+          testIdleNode,
+          testIdleNodeNonLinearizable,
+          testEarlyFinisher
+        ],
+      testGroup
+        "Property tests"
+        [testPropValidHistory]
     ]
 
 testEmptyHistoryLinearizable :: TestTree
@@ -97,6 +104,12 @@ testEarlyFinisher = testCase "Client finishing early" $ do
         ]
   assertBool "History should be linearizable" (linearizable @Int model history)
 
+testPropValidHistory :: TestTree
+testPropValidHistory =
+  testProperty "Generated valid histories are linearizable" $
+    forAll genValidHistory $
+      linearizable @Int model
+
 data State
   = Unknown
   | Known (Maybe Int)
@@ -131,3 +144,29 @@ data Op
   | Get (Maybe Int) -- expected result
   | Failed -- value uncertain
   deriving (Eq, Ord, Show)
+
+-- * Quickcheck Generators
+
+genValidHistory :: Gen [(Int, Event Timestamp Op)]
+genValidHistory = do
+  n <- chooseInt (0, 20)
+  ops <- genValidOps n
+  clients <- vectorOf n (chooseInt (0, 5))
+  pure $ zipWith3 makeEvent [0 ..] clients ops
+  where
+    makeEvent i client op = (client, MkEvent i (i + 30) op)
+
+genValidOps :: Int -> Gen [Op]
+genValidOps n = go n Nothing
+  where
+    go 0 _ = pure []
+    go k current =
+      oneof
+        [ do
+            x <- chooseInt (0, 10)
+            rest <- go (k - 1) (Just x)
+            pure (Put x : rest),
+          do
+            rest <- go (k - 1) current
+            pure (Get current : rest)
+        ]
