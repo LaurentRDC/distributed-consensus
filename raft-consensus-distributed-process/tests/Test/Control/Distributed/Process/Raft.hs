@@ -25,6 +25,7 @@ import Distributed.Consensus.Raft
     RPC (..),
     RPCResult (..),
     Request (..),
+    RequestVote (..),
     Response (..),
     Snapshot (..),
     SnapshotMetadata (..),
@@ -65,7 +66,15 @@ testAdminCommands getTransport = testCase "Tests that admin commands are communi
     for_ expectations $ \(expectation, response) -> do
       req <- receiveAdminRequest serverNetwork
       liftIO (requestPayload req @?= expectation)
-      sendAdminResponse serverNetwork (requestOriginator req) (MkResponse (requestId req) Nothing response)
+      sendAdminResponse
+        serverNetwork
+        (requestOriginator req)
+        ( MkResponse
+            { responseRequestId = requestId req,
+              responseClusterLeader = Nothing,
+              responsePayload = response
+            }
+        )
   where
     arbitraryOtherNodeId :: NodeId
     arbitraryOtherNodeId = NodeId $ EndPointAddress "some-arbitrary-node-id"
@@ -140,15 +149,28 @@ testSnapshotNotResentWhileInFlight getTransport = testCase "Test snapshot chunki
       snapshotAt index =
         IS
           ( InstallSnapshot
-              2
-              senderId
-              ( Snapshot
-                  (SnapshotMetadata index 2)
-                  (BS.replicate (2 * 1024 * 1024 + 5) 7)
-                  (Simple mempty)
-              )
+              { isLeaderTerm = 2,
+                isLeaderNode = senderId,
+                isSnapshot =
+                  Snapshot
+                    { sMetadata =
+                        SnapshotMetadata
+                          { smLastIncludedIndex = index,
+                            smLastIncludedTerm = 2
+                          },
+                      sData = BS.replicate (2 * 1024 * 1024 + 5) 7,
+                      sCluster = Simple mempty
+                    }
+              }
           )
-      heartbeat = RequestVote 2 senderId 10 2
+      heartbeat =
+        RV $
+          RequestVote
+            { rvCandidateTerm = 2,
+              rvCandidateNode = senderId,
+              rvCandidateLastLogEntryIndex = 10,
+              rvCandidateLastLogEntryTerm = 2
+            }
 
   timeout
     10_000_000
@@ -157,7 +179,21 @@ testSnapshotNotResentWhileInFlight getTransport = testCase "Test snapshot chunki
             network <- networking @() @BS.ByteString @()
             liftIO $ putMVar ready ()
             replicateM 2 (receiveRPC network) >>= liftIO . putMVar firstTwo
-            sendRPCResult network senderId (ISR (InstallSnapshotResult 2 receiverId (SnapshotMetadata 10 2)))
+            sendRPCResult
+              network
+              senderId
+              ( ISR
+                  ( InstallSnapshotResult
+                      { isrTerm = 2,
+                        isrNode = receiverId,
+                        isrSnapshotMetadata =
+                          SnapshotMetadata
+                            { smLastIncludedIndex = 10,
+                              smLastIncludedTerm = 2
+                            }
+                      }
+                  )
+              )
             receiveRPC network >>= liftIO . putMVar third
         )
         $ \_ -> do

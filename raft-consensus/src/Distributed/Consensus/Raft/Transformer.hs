@@ -910,7 +910,14 @@ becomeCandidate = do
   when (r == Candidate) $ do
     currentTerm <- use term
     (lastLogTerm, lastLogIx) <- use commandLog <&> Log.lastLogInfo
-    let rpc = RequestVote currentTerm s lastLogIx lastLogTerm
+    let rpc =
+          RV $
+            RequestVote
+              { rvCandidateTerm = currentTerm,
+                rvCandidateNode = s,
+                rvCandidateLastLogEntryIndex = lastLogIx,
+                rvCandidateLastLogEntryTerm = lastLogTerm
+              }
     peers >>= (runSend . (`sendRPCConcurrently` rpc))
 
 checkElection ::

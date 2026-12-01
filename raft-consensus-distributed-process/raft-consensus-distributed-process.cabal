@@ -1,6 +1,6 @@
 cabal-version:      3.4
 name:               raft-consensus-distributed-process
-version:            0.1.1.0
+version:            0.1.2.0
 synopsis:           Cloud Haskell facilities to the Raft consensus protocol
 -- description:
 license:            BSD-3-Clause
@@ -41,7 +41,7 @@ library
                     , containers >=0.7 && <0.9
                     , distributed-process ^>=0.7
                     , raft-consensus-distributed-process:io-classes-instances
-                    , raft-consensus ^>=0.1
+                    , raft-consensus ^>=0.2
                     , stm ^>=2.5
     default-language: GHC2021
 
@@ -68,7 +68,7 @@ library client
     build-depends:    base >= 4.18 && <4.23
                     , distributed-process ^>=0.7
                     , raft-consensus-distributed-process:io-classes-instances
-                    , raft-consensus ^>=0.1
+                    , raft-consensus ^>=0.2
                     , random ^>=1.3
                     , stm ^>=2.5
     default-language: GHC2021
@@ -81,7 +81,7 @@ library admin
     build-depends:    base >= 4.18 && <4.23
                     , distributed-process ^>=0.7
                     , raft-consensus-distributed-process:io-classes-instances
-                    , raft-consensus ^>=0.1
+                    , raft-consensus ^>=0.2
                     , random ^>=1.3
                     , stm ^>=2.5
     default-language: GHC2021

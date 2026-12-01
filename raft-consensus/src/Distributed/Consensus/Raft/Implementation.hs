@@ -23,6 +23,8 @@ module Distributed.Consensus.Raft.Implementation
     ClusterMembershipRequest (..),
     ClusterMembershipResult (..),
     ClusterMembershipError (..),
+    RequestVote (..),
+    RequestVoteResult (..),
     AdminRequest,
     Event (..),
     RPC (..),
@@ -292,20 +294,33 @@ data ClusterMembershipResult node
 
 instance (Binary node) => Binary (ClusterMembershipResult node)
 
+data RequestVote node
+  = RequestVote
+  { rvCandidateTerm :: !Term,
+    rvCandidateNode :: !node,
+    rvCandidateLastLogEntryIndex :: !LogIndex,
+    rvCandidateLastLogEntryTerm :: !Term
+  }
+  deriving (Eq, Ord, Show, Generic)
+
+instance (Binary node) => Binary (RequestVote node)
+
+data RequestVoteResult node
+  = RequestVoteResult
+  { rvrVoterNode :: !node,
+    rvrVoterTerm :: !Term,
+    rvrVoteGranted :: !Bool
+  }
+  deriving (Eq, Ord, Show, Generic)
+
+instance (Binary node) => Binary (RequestVoteResult node)
+
 data RPC entry node state
   = AE (AppendEntries entry node)
   | IS (InstallSnapshot node state)
   | CM (ClusterMembershipRequest node)
-  | RequestVote
-      -- | Candidate term
-      Term
-      -- | Identification of the candidate requesting vote
-      node
-      -- | Index of candidate's last log entry
-      LogIndex
-      -- | Term of candidate's last log entry
-      Term
-  deriving (Eq, Ord, Show, Generic) -- For easy derivation of de/serialization
+  | RV (RequestVote node)
+  deriving (Eq, Ord, Show, Generic)
 
 instance (Binary node, Binary entry, Binary state) => Binary (RPC entry node state)
 
@@ -313,14 +328,8 @@ data RPCResult node result
   = AER (AppendEntriesResult node result)
   | ISR (InstallSnapshotResult node)
   | CMR (ClusterMembershipResult node)
-  | RequestVoteResult
-      -- | Voter node
-      node
-      -- | Current term, for leader to update itself
-      Term
-      -- | Whether vote was granted
-      Bool
-  deriving (Eq, Ord, Show, Generic) -- For easy derivation of de/serialization
+  | RVR (RequestVoteResult node)
+  deriving (Eq, Ord, Show, Generic)
 
 instance (Binary node, Binary result) => Binary (RPCResult node result)
 

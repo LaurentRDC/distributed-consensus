@@ -1,5 +1,12 @@
 # Revision history for raft-consensus
 
+## 0.2.0.0 -- Unreleased
+
+### Breaking changes
+
+* Uniform data modeling for all remote procedure-calls. In particular, vote requests and results now have
+  their own record types (`RequestVote` and `RequestVoteResult`).
+
 ## 0.1.1.0 -- 2026-11-30
 
 * Improved that latency of service read-only requests. In version 0.1.0.0, a read-only request

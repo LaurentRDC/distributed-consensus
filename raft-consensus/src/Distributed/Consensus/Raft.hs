@@ -88,25 +88,20 @@ module Distributed.Consensus.Raft
 
     -- * Protocol implementation
     Implementation (..),
-    Networking (..),
-    Persistence (..),
-    StateMachineStep (..),
-    runStateMachineStep,
 
-    -- ** Helpers
+    -- ** Tracing
     nullTracer,
+
+    -- ** Networking
+    Networking (..),
+
+    -- ** Persistance
+    Persistence (..),
     ephemeralPersistence,
 
-    -- ** Domain types
-    LogEntry (..),
-    Term,
-    Role,
-    ClientRequestId,
-    ClusterConfiguration (..),
-    LogIndex,
-    Snapshot (..),
-    SnapshotMetadata (..),
-    SessionId,
+    -- ** State machien modeling
+    StateMachineStep (..),
+    runStateMachineStep,
 
     -- ** Remote procedure calls
     RPC (..),
@@ -115,11 +110,25 @@ module Distributed.Consensus.Raft
     CommandResponse (..),
     AppendEntries (..),
     AppendEntriesResult (..),
+    RequestVote (..),
+    RequestVoteResult (..),
     InstallSnapshot (..),
     InstallSnapshotResult (..),
     ClusterMembershipRequest (..),
     ClusterMembershipResult (..),
     ClusterMembershipError (..),
+
+    -- ** Domain types
+    LogEntry (..),
+    Term,
+    Role (..),
+    ClientRequestId,
+    ClusterConfiguration (..),
+    LogIndex,
+    ReadOnlySequenceNum,
+    Snapshot (..),
+    SnapshotMetadata (..),
+    SessionId,
 
     -- ** Messaging
     Request (..),
@@ -143,7 +152,8 @@ import Distributed.Consensus.Raft.Client (ClientRequestId)
 import Distributed.Consensus.Raft.Domain
   ( ClusterConfiguration (..),
     LogIndex,
-    Role,
+    ReadOnlySequenceNum,
+    Role (..),
     SessionId,
     Snapshot (..),
     SnapshotMetadata (..),
@@ -170,6 +180,8 @@ import Distributed.Consensus.Raft.Implementation
     RPC (..),
     RPCResult (..),
     RaftTrace (..),
+    RequestVote (..),
+    RequestVoteResult (..),
     ephemeralPersistence,
     nullTracer,
   )

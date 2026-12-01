@@ -30,7 +30,6 @@ import qualified Data.Set as Set
 import qualified Distributed.Consensus.Raft.Admin as Admin
 import Distributed.Consensus.Raft.Domain
   ( ClusterConfiguration (..),
-    LogIndex,
     Role (..),
     Snapshot (..),
     SnapshotMetadata (..),
@@ -55,6 +54,8 @@ import Distributed.Consensus.Raft.Implementation
     RPC (..),
     RPCResult (..),
     RaftTrace (..),
+    RequestVote (..),
+    RequestVoteResult (..),
   )
 import qualified Distributed.Consensus.Raft.Implementation as Impl
 import Distributed.Consensus.Raft.Log (Lookup (..), lastLogIndex, (!?))
@@ -238,13 +239,11 @@ handleEvent (EventIncomingClientRequest requests) = do
 
   queued <- lift (atomically go)
   handleClientRequest (NonEmpty.appendList requests (concatMap NonEmpty.toList queued))
-handleEvent (EventRPC (RequestVote candidateTerm candidateNode candidateLastLogEntry candidateLastLogEntryTerm)) =
-  handleRequestVote candidateTerm candidateNode candidateLastLogEntry candidateLastLogEntryTerm
+handleEvent (EventRPC (RV requestVote)) = handleRequestVote requestVote
 handleEvent (EventRPC (AE appendEntries)) = handleAppendEntries appendEntries
 handleEvent (EventRPC (IS installSnapshot)) = handleInstallSnapshot installSnapshot
 handleEvent (EventRPC (CM clusterMembershipRequest)) = handleClusterMembershipRequest clusterMembershipRequest
-handleEvent (EventRPCResult (RequestVoteResult voter voterTerm votedForUs)) =
-  handleRequestVoteResult voter voterTerm votedForUs
+handleEvent (EventRPCResult (RVR requestVoteResult)) = handleRequestVoteResult requestVoteResult
 handleEvent (EventRPCResult (AER appendEntriesResult)) = handleAppendEntriesResult appendEntriesResult
 handleEvent (EventRPCResult (ISR installSnapshotResult)) = handleInstallSnapshotResult installSnapshotResult
 handleEvent (EventRPCResult (CMR clusterMembershipResult)) = handleClusterMembershipResult clusterMembershipResult
@@ -504,18 +503,25 @@ handleRequestVote ::
     MonadFork m,
     MonadDelay m
   ) =>
-  Term ->
-  node ->
-  LogIndex ->
-  Term ->
+  RequestVote node ->
   RaftT entry node result state m ()
-handleRequestVote candidateTerm candidateNode candidateLastLogIndex candidateLastLogIndexTerm = do
+handleRequestVote (RequestVote candidateTerm candidateNode candidateLastLogIndex candidateLastLogIndexTerm) = do
   termOrdering <- handleTermNumber candidateTerm
   ourTerm <- use term
   s <- self
   trace (\ctx -> VoteRequestedBy ctx candidateTerm candidateNode)
   case termOrdering of
-    LT -> runSend $ Transformer.sendRPCResult candidateNode (RequestVoteResult s ourTerm False)
+    LT ->
+      runSend $
+        Transformer.sendRPCResult
+          candidateNode
+          ( RVR $
+              RequestVoteResult
+                { rvrVoterNode = s,
+                  rvrVoterTerm = ourTerm,
+                  rvrVoteGranted = False
+                }
+          )
     _ -> do
       when (termOrdering == GT) $ leaderStepDown Nothing
       mAlreadyVoted <- use votedFor
@@ -530,18 +536,54 @@ handleRequestVote candidateTerm candidateNode candidateLastLogIndex candidateLas
               grantVote ourTerm
               trace (\ctx -> VotedFor ctx candidateTerm candidateNode)
             else do
-              runSend $ Transformer.sendRPCResult candidateNode (RequestVoteResult s ourTerm False)
+              runSend $
+                Transformer.sendRPCResult
+                  candidateNode
+                  ( RVR $
+                      RequestVoteResult
+                        { rvrVoterNode = s,
+                          rvrVoterTerm = ourTerm,
+                          rvrVoteGranted = False
+                        }
+                  )
         -- We already voted for this candidate
         Just someCandidate
           | someCandidate == candidateNode ->
-              runSend $ Transformer.sendRPCResult candidateNode (RequestVoteResult s ourTerm True)
+              runSend $
+                Transformer.sendRPCResult
+                  candidateNode
+                  ( RVR $
+                      RequestVoteResult
+                        { rvrVoterNode = s,
+                          rvrVoterTerm = ourTerm,
+                          rvrVoteGranted = True
+                        }
+                  )
         -- We already voted, for another candidate
         Just _ ->
-          runSend $ Transformer.sendRPCResult candidateNode (RequestVoteResult s ourTerm False)
+          runSend $
+            Transformer.sendRPCResult
+              candidateNode
+              ( RVR $
+                  RequestVoteResult
+                    { rvrVoterNode = s,
+                      rvrVoterTerm = ourTerm,
+                      rvrVoteGranted = False
+                    }
+              )
   where
     grantVote ourTerm = do
       s <- self
-      runSend $ Transformer.sendRPCResult candidateNode (RequestVoteResult s ourTerm True)
+      runSend $
+        Transformer.sendRPCResult
+          candidateNode
+          ( RVR $
+              RequestVoteResult
+                { rvrVoterNode = s,
+                  rvrVoterTerm = ourTerm,
+                  rvrVoteGranted = True
+                }
+          )
       r <- use role
       when (r == Follower) resetElectionTimer
 
@@ -553,8 +595,8 @@ handleRequestVoteResult ::
     MonadMVar m,
     MonadDelay m
   ) =>
-  node -> Term -> Bool -> RaftT entry node result state m ()
-handleRequestVoteResult voter voterTerm votedForUs = do
+  RequestVoteResult node -> RaftT entry node result state m ()
+handleRequestVoteResult (RequestVoteResult voter voterTerm votedForUs) = do
   handleTermNumber voterTerm >>= \case
     LT -> pure () -- Vote request for an old term
     _ -> do
