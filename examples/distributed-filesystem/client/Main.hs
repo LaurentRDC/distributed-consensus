@@ -4,7 +4,7 @@
 
 import Control.Distributed.Process (NodeId (NodeId))
 import Control.Distributed.Process.Node (initRemoteTable, newLocalNode, runProcess)
-import Control.Distributed.Process.Raft.Client (ClientError (Redirect), newRequest, sendClientRequest, withRaftClient)
+import Control.Distributed.Process.Raft.Client (ClientError (Redirect), newRequest, sendClientRequest, withClientSession)
 import Control.Monad.IO.Class (liftIO)
 import qualified Data.Text as Text
 import qualified Data.Text.IO as Text.IO
@@ -56,10 +56,10 @@ main = do
   let serverNodeId = NodeId (encodeEndPointAddress "127.0.0.1" (rcServer opts) 0)
 
   runProcess node $
-    withRaftClient $ \runAction -> do
-      req <- runAction $ newRequest (rcCommand opts)
+    withClientSession $ \session -> do
+      req <- newRequest session (rcCommand opts)
       let makeRequest server =
-            runAction (sendClientRequest maxBound server req)
+            sendClientRequest session maxBound server req
               >>= \case
                 Left (Redirect otherServerNode) -> do
                   liftIO $ Text.IO.putStrLn $ "Redirected to " <> Text.show otherServerNode

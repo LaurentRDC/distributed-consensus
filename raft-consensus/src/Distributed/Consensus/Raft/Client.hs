@@ -1,10 +1,10 @@
-{-# LANGUAGE DerivingStrategies #-}
-{-# LANGUAGE FlexibleContexts #-}
-{-# LANGUAGE GeneralizedNewtypeDeriving #-}
 {-# LANGUAGE LambdaCase #-}
-{-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE TemplateHaskell #-}
+{-# LANGUAGE TupleSections #-}
+
+-- I like <&>
+{- HLINT ignore "Functor law" -}
 
 -- |
 -- Module:      $module
@@ -18,7 +18,7 @@
 -- The key piece of information to use this module effectively is that
 -- interactions are done in /sessions/. A client starts a session
 -- by calling 'withClientSession', and all requests will have to originate
--- from within.
+-- by using the handle to a 'ClientSession'.
 --
 -- Try to keep sessions open as long as possible -- ideally for the length
 -- of a client's lifetime.
@@ -31,7 +31,11 @@
 module Distributed.Consensus.Raft.Client
   ( -- * Interface
     withClientSession,
-    RaftClientT,
+    ClientSession,
+
+    -- ** Session information
+    clientSessionId,
+    lowestUnacknowledgedSequenceNum,
 
     -- ** Creating requests
     newRequest,
@@ -43,9 +47,6 @@ module Distributed.Consensus.Raft.Client
     -- ** Configuration
     ClientImplementation (..),
 
-    -- ** Session information
-    clientSession,
-
     -- * Other exports
     SessionId,
     sessionId,
@@ -53,6 +54,7 @@ module Distributed.Consensus.Raft.Client
     Microseconds,
     ClientRequestId (..),
     ClientRequest,
+    ClientPayload (..),
     Request (..),
     ClientResponse,
     Response (..),
@@ -62,30 +64,34 @@ where
 
 import Control.Concurrent.Class.MonadSTM
   ( MonadSTM,
+    STM,
     TMVar,
     TVar,
     atomically,
     check,
+    modifyTVar',
     newEmptyTMVar,
     newTVarIO,
     orElse,
     readTMVar,
     readTVar,
+    stateTVar,
     tryPutTMVar,
-    writeTVar,
   )
-import Control.Monad (void)
+import Control.Monad (forever, void)
 import Control.Monad.Class.MonadAsync (MonadAsync, link, withAsync)
 import Control.Monad.Class.MonadFork (MonadFork)
-import Control.Monad.Class.MonadThrow (MonadMask)
+import Control.Monad.Class.MonadThrow (MonadMask, bracket)
 import Control.Monad.Class.MonadTimer (MonadTimer, registerDelay)
-import Control.Monad.Trans.Class (MonadTrans, lift)
-import Control.Monad.Trans.Reader (ReaderT (runReaderT), asks)
+import Data.Foldable (traverse_)
+import Data.Functor ((<&>))
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Semigroup (Max (..))
+import Data.Set (Set)
+import qualified Data.Set as Set
 import Distributed.Consensus.Raft.Domain.Client
-  ( ClientRequest,
+  ( ClientPayload (..),
+    ClientRequest,
     ClientRequestId (..),
     ClientResponse,
     ClientResult (..),
@@ -96,17 +102,6 @@ import Distributed.Consensus.Raft.Domain.Client
 import Distributed.Consensus.Raft.Messaging (Request (..), Response (..))
 import Distributed.Consensus.Raft.Timer (Microseconds)
 import Lens.Micro.Platform (makeLenses)
-
--- | Client monad transformer to make requests to a Raft cluster.
---
--- The only way to execute an action of type 'RaftClientT' is with
--- 'withClientSession'.
-newtype RaftClientT entry node result m a
-  = MkRaftClientT (ReaderT (RaftClientEnv entry node result m) m a)
-  deriving (Functor, Applicative, Monad)
-
-instance MonadTrans (RaftClientT entry node result) where
-  lift = MkRaftClientT . lift
 
 -- | Implementation of communication between a client and a cluster.
 --
@@ -119,18 +114,17 @@ data ClientImplementation entry node result m = ClientImplementation
     generateSessionId :: node -> m SessionId
   }
 
--- | Open a client session, and run an action with a runner for that session.
---
--- It is safe to use the runner from several threads concurrently.
+-- | Open a client session, and run an action with with a handle
+-- to this session (of type 'ClientSession').
 --
 -- The typical way you would use 'withClientSession' is like so:
 --
 -- @
--- 'withClientSession' nodeId $ \\run -> do
---     req <- run ('newRequest' someRequest)
+-- 'withClientSession' nodeId $ \\session-> do
+--     req <- 'newRequest' session someRequest
 --
 --     let go serverNode =
---             run ('sendClientRequest' 1000000 serverNode req) >>= \case
+--             'sendClientRequest' session 1000000 serverNode req >>= \case
 --                Left ('Redirect' otherServerNode) -> go otherServerNode
 --                Left _ -> go serverNode -- infinite retries
 --                Right resp -> pure resp
@@ -138,8 +132,8 @@ data ClientImplementation entry node result m = ClientImplementation
 --     go lastKnownLeader
 -- @
 --
--- In practice, 'withClientSession' is usually run in its own thread,
--- and requests are sent over to that client thread using e.g. a 'TQueue'.
+-- It is perfectly fine to either share the 'ClientSession' across threads,
+-- or launch requests in their own thread using 'async'.
 withClientSession ::
   ( MonadAsync m,
     MonadFork m,
@@ -147,47 +141,54 @@ withClientSession ::
   ) =>
   -- | self identification
   node ->
+  -- | Client implementation details
   ClientImplementation entry node result m ->
-  ((forall a. RaftClientT entry node result m a -> m a) -> m b) ->
-  m b
+  (ClientSession entry node result m -> m a) ->
+  m a
 withClientSession self impl withSession = do
-  nRId <- newTVarIO 0
-  lAck <- newTVarIO Nothing
-  mbox <- newTVarIO mempty
-  sessId <- generateSessionId impl self
-  let env =
-        MkRaftClientEnv
-          { node = self,
-            currentSessionId = sessId,
-            nextRequestId = nRId,
-            latestAcknowledgement = lAck,
-            implementation = impl,
-            mailbox = mbox
-          }
-      recvLoop = do
+  session <-
+    MkClientSession self
+      <$> generateSessionId impl self
+      <*> newTVarIO 0
+      <*> newTVarIO mempty
+      <*> pure impl
+      <*> newTVarIO mempty
+
+  let recvLoop = forever $ do
         receiveResponse impl >>= \resp -> do
-          let reqId = responseRequestId resp
           atomically $ do
-            box <- readTVar mbox
-            case Map.lookup reqId box of
-              Nothing -> pure ()
+            readTVar (mailbox session)
               -- Using 'tryPutTMVar' here in case a response is duplicated
-              Just var -> void $ tryPutTMVar var resp
-          recvLoop
+              >>= traverse_ (void . (`tryPutTMVar` resp))
+                . Map.lookup (responseRequestId resp)
 
-  withAsync recvLoop $ \thread -> do
-    link thread
-    withSession (\(MkRaftClientT f) -> runReaderT f env)
+  withAsync
+    recvLoop
+    $ \thread -> do
+      link thread
+      withSession session
 
-data RaftClientEnv entry node result m
-  = MkRaftClientEnv
+data ClientSession entry node result m
+  = MkClientSession
   { node :: !node,
     currentSessionId :: !SessionId,
-    nextRequestId :: !(TVar m SequenceNum),
-    latestAcknowledgement :: !(TVar m (Maybe (Max SequenceNum))),
+    nextSequenceNum :: !(TVar m SequenceNum),
+    outstanding :: !(TVar m (Set SequenceNum)),
     implementation :: ClientImplementation entry node result m,
     mailbox :: TVar m (Map ClientRequestId (TMVar m (ClientResponse node result)))
   }
+
+-- | Read the current session ID. This helper can be useful if you need
+-- to pin information to the current client
+clientSessionId :: ClientSession entry node result m -> SessionId
+clientSessionId = currentSessionId
+
+-- | Returns the smallest unacknowledged 'SequenceNum' for outstanding requests.
+lowestUnacknowledgedSequenceNum :: (MonadSTM m) => ClientSession entry node result m -> STM m SequenceNum
+lowestUnacknowledgedSequenceNum session =
+  readTVar (outstanding session)
+    <&> Set.lookupMin
+    >>= maybe (readTVar (nextSequenceNum session)) pure
 
 makeLenses ''ClientImplementation
 
@@ -199,20 +200,24 @@ data ClientError entry node
   | NoKnownLeader
   deriving (Eq, Show, Ord)
 
--- | Read the current session ID. This helper can be useful if you need
--- to pin information to the current client
-clientSession :: (Monad m) => RaftClientT entry node result m SessionId
-clientSession = MkRaftClientT $ asks currentSessionId
+newRequest :: (MonadSTM m) => ClientSession entry node result m -> entry -> m (ClientRequest entry node)
+newRequest session entry = do
+  (seqNum, oldestOutstanding) <- atomically $ do
+    nextSeqNum <- stateTVar (nextSequenceNum session) (\n -> (n, succ n))
+    modifyTVar' (outstanding session) (Set.insert nextSeqNum)
+    (nextSeqNum,) <$> lowestUnacknowledgedSequenceNum session
 
-newRequest :: (MonadSTM m) => entry -> RaftClientT entry node result m (ClientRequest entry node)
-newRequest entry = do
-  (seqNumVar, sessId, self) <- MkRaftClientT $ asks ((,,) <$> nextRequestId <*> currentSessionId <*> node)
-  reqId <- lift $ atomically $ do
-    nextSeqNum <- readTVar seqNumVar
-    writeTVar seqNumVar (succ nextSeqNum)
-    pure $ MkClientRequestId sessId nextSeqNum
-
-  pure $ MkRequest reqId self entry
+  pure $
+    MkRequest
+      { requestId = MkClientRequestId (currentSessionId session) seqNum,
+        requestOriginator = node session,
+        requestPayload =
+          MkClientPayload
+            { cpEntry = entry,
+              cpOldestOutstandingSequenceNum =
+                oldestOutstanding
+            }
+      }
 
 -- | Send a request to a Raft cluster.
 --
@@ -234,64 +239,28 @@ newRequest entry = do
 -- It is perfectly safe, and encouraged, to send separate requests in
 -- separate threads. However, you should call 'withClientSession' only once.
 sendClientRequest ::
-  (MonadTimer m) =>
+  (MonadTimer m, MonadMask m) =>
+  ClientSession entry node result m ->
   -- | Maximum time to wait for a response.
   Microseconds ->
   node ->
   ClientRequest entry node ->
-  RaftClientT
-    entry
-    node
-    result
-    m
+  m
     ( Either
         (ClientError entry node)
         (node, result)
     )
-sendClientRequest timeout lastKnownLeader req@(MkRequest reqId _ _) = do
-  send <- MkRaftClientT $ asks (sendRequest . implementation)
-  mbox <- MkRaftClientT $ asks mailbox
-  ackVar <- MkRaftClientT $ asks latestAcknowledgement
-  lift
-    ( do
-        resultVar <- atomically $ do
-          mbox' <- readTVar mbox
-          resultVar <- newEmptyTMVar
-          -- TODO: bracket to deregister in case of an exception
-          writeTVar mbox (Map.insert reqId resultVar mbox')
+sendClientRequest session timeout lastKnownLeader req@(MkRequest reqId@(MkClientRequestId _ seqNum) _ _) = do
+  expired <- registerDelay (fromIntegral timeout)
 
-          pure resultVar
-
-        expired <- registerDelay (fromIntegral timeout)
-        send lastKnownLeader req
-
-        -- TODO: clean up mailbox entry for req ID
-        --       regardless of success (possibly using 'bracket')
-        atomically
-          ( ( do
-                resp <- readTMVar resultVar
-                mbox' <- readTVar mbox
-                lAck <- readTVar ackVar
-                writeTVar mbox (Map.delete reqId mbox')
-
-                let MkClientRequestId _ respSeqNum = responseRequestId resp
-                    watermark = Max respSeqNum
-                writeTVar
-                  ackVar
-                  ( maybe
-                      (Just watermark)
-                      (Just . mappend watermark)
-                      lAck
-                  )
-
-                pure (Just resp)
-            )
-              `orElse` ( do
-                           readTVar expired >>= check
-                           readTVar mbox >>= writeTVar mbox . Map.delete reqId
-                           pure Nothing
-                       )
-          )
+  bracket
+    register
+    deregister
+    ( \resultVar -> do
+        session.implementation.sendRequest lastKnownLeader req
+        atomically $
+          (Just <$> readTMVar resultVar <* acknowledge)
+            `orElse` (Nothing <$ (readTVar expired >>= check))
     )
     >>= \case
       Nothing -> pure $ Left Timeout
@@ -299,3 +268,12 @@ sendClientRequest timeout lastKnownLeader req@(MkRequest reqId _ _) = do
       Just (MkResponse _ (Just leader) (Success result)) -> pure $ Right (leader, result)
       -- TODO: what if leader is @Nothing@ but response is `Success`??
       Just (MkResponse _ Nothing _) -> pure $ Left NoKnownLeader
+  where
+    register = atomically $ do
+      resultVar <- newEmptyTMVar
+      modifyTVar' (mailbox session) (Map.insert reqId resultVar)
+      pure resultVar
+
+    deregister _ = atomically $ modifyTVar' session.mailbox (Map.delete reqId)
+
+    acknowledge = modifyTVar' session.outstanding (Set.delete seqNum)

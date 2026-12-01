@@ -282,8 +282,8 @@ benchHarness
             IntMap.fromList $
               map (\(serverSeed, n) -> (n, mkServer' serverSeed (fromIntegral n))) serverNodesWithSeeds,
           withClient = \clientNode useClient ->
-            withClientSession clientNode (clientSpec networkFabric clientNode) $ \runSession ->
-              useClient (\leader comm -> runSession (newRequest comm >>= sendClientRequest maxBound leader))
+            withClientSession clientNode (clientSpec networkFabric clientNode) $ \session ->
+              useClient (\leader comm -> newRequest session comm >>= sendClientRequest session maxBound leader)
         }
     where
       adminNode = -1

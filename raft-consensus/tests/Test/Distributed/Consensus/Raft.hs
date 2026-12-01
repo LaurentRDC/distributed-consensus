@@ -67,8 +67,8 @@ import Distributed.Consensus.Raft.Admin
       ),
     AdminRequest,
     AdminResponse,
+    AdminSession,
     Microseconds,
-    RaftAdminT,
     sessionId,
     withAdminSession,
   )
@@ -78,7 +78,7 @@ import Distributed.Consensus.Raft.Client
     ClientImplementation (..),
     ClientRequest,
     ClientResponse,
-    RaftClientT,
+    ClientSession,
     newRequest,
     sendClientRequest,
     withClientSession,
@@ -89,6 +89,7 @@ import Test.Distributed.Consensus.Raft.Client (RaftClientTrace (..), checkLinear
 import Test.Distributed.Consensus.Raft.Options (PrintTrace (..), setNumRacyTests, withExplorationOptions, withPrintTraceOption)
 import Test.Distributed.Consensus.Raft.Properties (FaultInjection (..), allProperties)
 import Test.Distributed.Consensus.Raft.Scenario (checkScenario)
+import qualified Test.Distributed.Consensus.Raft.Session as Session
 import Test.StateMachine (Command, Node (Node), Result, State, step)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.QuickCheck
@@ -112,7 +113,7 @@ tests =
   testGroup
     "Raft"
     [ testGroup
-        "Property tests"
+        "Deterministic simulation tests"
         [ testGroup
             "No fault injection"
             [ testClusterWithoutRaces NoFaultInjection,
@@ -123,6 +124,10 @@ tests =
             [ testClusterWithoutRaces FaultInjection,
               testClusterWithRaces FaultInjection
             ]
+        ],
+      testGroup
+        "Session tests"
+        [ Session.tests
         ]
     ]
 
@@ -196,9 +201,9 @@ propClusterWith printTrace updateExplorationOptions faultInjection raceOrNot =
         race_
           (threadDelay (fromIntegral scenarioTimeUpperBound) >> fail "Possible infinite loop detected")
           ( do
-              withAdminSession harness.hAdminNode harness.hAdminSpec $ \runAdminAction ->
+              withAdminSession harness.hAdminNode harness.hAdminSpec $ \adminSession ->
                 -- Run servers until the clients are done interacting
-                withAsync (runServers harness runAdminAction) $ \_ -> do
+                withAsync (runServers harness adminSession) $ \_ -> do
                   withAsync (runClients harness scenarioInputs) $ \clients -> do
                     wait clients
                     -- We give an opportunity to all lone servers to leave the cluster
@@ -207,7 +212,9 @@ propClusterWith printTrace updateExplorationOptions faultInjection raceOrNot =
                           let tryShutDown :: Int -> IOSim s ()
                               tryShutDown 0 = pure ()
                               tryShutDown attemptsLeft =
-                                runAdminAction (Admin.shutDown >>= Admin.sendAdminCommand scenarioInputs.electionTimeoutUpperBound node <&> void)
+                                Admin.shutDown adminSession
+                                  >>= Admin.sendAdminCommand adminSession scenarioInputs.electionTimeoutUpperBound node
+                                  <&> void
                                   >>= either (const (tryShutDown (attemptsLeft - 1))) pure
                            in tryShutDown 3
 
@@ -220,9 +227,9 @@ propClusterWith printTrace updateExplorationOptions faultInjection raceOrNot =
 
     runServers ::
       Harness s ->
-      (forall a. RaftAdminT Node (IOSim s) a -> IOSim s a) ->
+      AdminSession Node (IOSim s) ->
       IOSim s ()
-    runServers harness runAdminAction = do
+    runServers harness adminSession = do
       -- This is the point where we can mark this thread "racy"
       -- (by default, it is not).
       --
@@ -257,12 +264,12 @@ propClusterWith printTrace updateExplorationOptions faultInjection raceOrNot =
                       requestTimeout = 3 * server.sConfig.heartBeatTimeout
 
                   threadDelay (fromIntegral waitToJoin)
-                  untilJoined runAdminAction contact requestTimeout betweenAttempts node $
-                    Admin.joinCluster contact >>= Admin.sendAdminCommand maxBound node
+                  untilJoined adminSession contact requestTimeout betweenAttempts node $
+                    Admin.joinCluster adminSession contact >>= Admin.sendAdminCommand adminSession maxBound node
 
                   threadDelay (fromIntegral waitToLeave)
-                  untilLeft runAdminAction contact requestTimeout betweenAttempts node $
-                    Admin.leaveCluster >>= Admin.sendAdminCommand maxBound node
+                  untilLeft adminSession contact requestTimeout betweenAttempts node $
+                    Admin.leaveCluster adminSession >>= Admin.sendAdminCommand adminSession maxBound node
 
                   putMVar isDone ()
               )
@@ -291,14 +298,14 @@ propClusterWith printTrace updateExplorationOptions faultInjection raceOrNot =
 
         runClient ::
           Node ->
-          (forall a. RaftClientT Command Node Result (IOSim s) a -> IOSim s a) ->
+          ClientSession Command Node Result (IOSim s) ->
           -- \| Single request timeout
           Microseconds ->
           -- \| Timeout for retries
           Microseconds ->
           [Command] ->
           IOSim s ()
-        runClient clientNode runRequest maxTime retryBudget = go (Set.singleton (0 :: Node))
+        runClient clientNode session maxTime retryBudget = go (Set.singleton (0 :: Node))
           where
             -- \| Given a node, and a set of known nodes, deterministically pick another
             -- node from the set.
@@ -307,7 +314,7 @@ propClusterWith printTrace updateExplorationOptions faultInjection raceOrNot =
 
             go _ [] = pure ()
             go knownNodes (command : rest) = do
-              req <- runRequest (newRequest command)
+              req <- newRequest session command
               start <- getMonotonicTimeNSec
               attempt req knownNodes retryBudget 0 >>= \case
                 Just result -> do
@@ -319,7 +326,7 @@ propClusterWith printTrace updateExplorationOptions faultInjection raceOrNot =
               where
                 attempt payload nodeSet remaining target = do
                   threadDelay (fromIntegral clientRetryTick)
-                  runRequest (sendClientRequest maxTime target payload)
+                  sendClientRequest session maxTime target payload
                     >>= \case
                       Left Timeout ->
                         giveUp $
@@ -490,8 +497,7 @@ data MembershipDirection
 
 untilJoined,
   untilLeft ::
-    -- | Run an admin action
-    (forall a. RaftAdminT Node (IOSim s) a -> IOSim s a) ->
+    AdminSession Node (IOSim s) ->
     -- | Leader if you know it, or initial contact
     Node ->
     -- | How long to wait for one admin request to be answered.
@@ -500,8 +506,7 @@ untilJoined,
     Microseconds ->
     -- | The node whose membership should change
     Node ->
-    -- | The command that requests the change
-    RaftAdminT Node (IOSim s) r ->
+    IOSim s r ->
     IOSim s ()
 untilJoined = untilMembership Joining
 untilLeft = untilMembership Leaving
@@ -510,7 +515,7 @@ untilMembership ::
   forall s r.
   MembershipDirection ->
   -- | Run an admin action
-  (forall a. RaftAdminT Node (IOSim s) a -> IOSim s a) ->
+  AdminSession Node (IOSim s) ->
   -- | Leader if you know it, or initial contact
   Node ->
   -- | How long to wait for one admin request to be answered.
@@ -519,17 +524,12 @@ untilMembership ::
   Microseconds ->
   -- | The node whose membership should change
   Node ->
-  -- | The command that requests the change
-  RaftAdminT Node (IOSim s) r ->
+  IOSim s r ->
   IOSim s ()
-untilMembership direction runAdminAction initialContact requestTimeout betweenAttempts node command = do
+untilMembership direction adminSession initialContact requestTimeout betweenAttempts node command = do
   go 4 initialContact
   where
-    -- An admin action blocks until it gets a response, and the node being
-    -- asked may well be down, so every attempt needs a bound.
-    attempt :: forall a. RaftAdminT Node (IOSim s) a -> IOSim s (Maybe a)
-    attempt = timeout (fromIntegral requestTimeout) . runAdminAction
-
+    attempt = timeout (fromIntegral requestTimeout)
     isDone = case direction of
       Joining -> Set.member node
       Leaving -> Set.notMember node
@@ -538,24 +538,22 @@ untilMembership direction runAdminAction initialContact requestTimeout betweenAt
     go attemptsLeft contact
       | attemptsLeft <= 0 = pure ()
       | otherwise =
-          attempt (Admin.getClusterConfiguration >>= Admin.sendAdminCommand maxBound contact) >>= \case
-            -- Settled: the configuration says what we wanted it to say.
-            Just (Right (ClusterConfigurationIs (Simple cluster)))
-              | isDone cluster -> pure ()
-            -- A settled configuration that is not the one we want. This is the
-            -- only state in which asking for the change is the right move.
-            Just (Right (ClusterConfigurationIs (Simple _))) -> attempt command >> waitAndRetry contact
-            -- Only the leader answers a configuration read, so follow the
-            -- redirect. This still costs an attempt, so a pair of nodes that
-            -- disagree about who leads cannot keep us here forever.
-            Just (Left (AdminNotLeader (Just leader)))
-              | leader /= contact -> go (attemptsLeft - 1) leader
-            -- Either a change is already in flight (a 'Joint' configuration) or
-            -- nobody could tell us. Do not ask again on an unknown state: that
-            -- is how a request gets issued after the change has already landed,
-            -- and such a request has nothing left to happen for it. Wait and
-            -- re-read instead.
-            _ -> waitAndRetry contact
+          attempt
+            ( Admin.getClusterConfiguration adminSession
+                -- using a 'maxBound' timeout here because timing out is managed
+                -- one level up (in 'attempt').
+                -- TODO: refactor this whole thing to rely on the 'sendAdminCommand'
+                --       timeout
+                >>= Admin.sendAdminCommand adminSession maxBound contact
+            )
+            >>= \case
+              -- Settled: the configuration says what we wanted it to say.
+              Just (Right (ClusterConfigurationIs (Simple cluster)))
+                | isDone cluster -> pure ()
+              Just (Right (ClusterConfigurationIs (Simple _))) -> attempt command >> waitAndRetry contact
+              Just (Left (AdminNotLeader (Just leader)))
+                | leader /= contact -> go (attemptsLeft - 1) leader
+              _ -> waitAndRetry contact
       where
         waitAndRetry c = do
           threadDelay (fromIntegral betweenAttempts)

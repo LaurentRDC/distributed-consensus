@@ -93,7 +93,7 @@ import Distributed.Consensus.Raft.Domain
     hasQuorum,
   )
 import Distributed.Consensus.Raft.Domain.Admin (AdminResponse)
-import Distributed.Consensus.Raft.Domain.Client (ClientRequest, ClientRequestId, ClientResponse, ClientResult (..))
+import Distributed.Consensus.Raft.Domain.Client (ClientPayload (..), ClientRequest, ClientRequestId, ClientResponse, ClientResult (..))
 import Distributed.Consensus.Raft.Implementation hiding (sendAdminResponse, sendClientResponse, sendRPC, sendRPCResult)
 import qualified Distributed.Consensus.Raft.Implementation as Impl
 import Distributed.Consensus.Raft.Log (Lookup (..), absoluteIndex, logEntries)
@@ -510,7 +510,9 @@ acceptClientRequests requests = do
   ci <- use commitIndex
   sm <- view implementation <&> stateMachine
   s <- self
-  for requests $ \(MkRequest clientReqId clientId entry) -> do
+  -- TODO: handle lowestOutstandingSeqNum, clearing session state related to
+  --       older requests
+  for requests $ \(MkRequest clientReqId clientId (MkClientPayload entry _lowestOutstandingSeqNum)) -> do
     case sm entry of
       -- Read-only requests don't go to the log, and so
       -- we need to persist more information about them.

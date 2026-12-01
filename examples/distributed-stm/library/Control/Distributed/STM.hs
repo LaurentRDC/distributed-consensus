@@ -29,7 +29,7 @@ import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar)
 import qualified Control.Concurrent.STM as STM
 import Control.Distributed.Process (NodeId, Process, getSelfNode, link, spawnLocal)
 import qualified Control.Distributed.Process.Raft as Process
-import Control.Distributed.Process.Raft.Client (clientSession, newRequest, sendClientRequest, withRaftClient)
+import Control.Distributed.Process.Raft.Client (clientSessionId, newRequest, sendClientRequest, withClientSession)
 import Control.Distributed.STM.Internal
   ( DVarId (..),
     Store,
@@ -62,9 +62,9 @@ import Distributed.Consensus.Raft.Client (ClientError (..))
 import GHC.Generics (Generic)
 
 data Cluster = MkCluster
-  { call :: TxCommand -> Process TxResult,
-    session :: SessionId,
-    nextLocalId :: STM.TVar Word64
+  { clusterCall :: TxCommand -> Process TxResult,
+    clusterSession :: SessionId,
+    clusterNextLocalId :: STM.TVar Word64
   }
 
 -- | Type synonym for a function which can run a 'DSTM' action.
@@ -133,41 +133,41 @@ cluster :: NodeId -> [NodeId] -> Process Cluster
 cluster leader known = do
   clientVar <- liftIO newEmptyMVar
   clientSessionProcess <- spawnLocal $ do
-    withRaftClient $ \run -> do
-      sid <- run clientSession
-      liftIO (putMVar clientVar (run, sid))
+    withClientSession $ \session -> do
+      let sid = clientSessionId session
+      liftIO (putMVar clientVar (session, sid))
       forever $ liftIO (threadDelay 1_000_000)
 
   link clientSessionProcess
 
-  (run, sess) <- liftIO (readMVar clientVar)
+  (session, sess) <- liftIO (readMVar clientVar)
 
   -- We add logic to run redirects and keep track of
   -- current leader here
   currentLeader <- liftIO (STM.newTVarIO leader)
-  let callClient command = run $ do
+  let callClient command = do
         -- We re-use the same request until success. In the future,
         -- client requests will be de-duplicated, in which case
         -- re-using the request buys us safety for free
-        req <- newRequest command
+        req <- newRequest session command
         let send = do
-              lid <- lift . liftIO $ STM.readTVarIO currentLeader
-              sendClientRequest 1_000_000 lid req
+              lid <- liftIO $ STM.readTVarIO currentLeader
+              sendClientRequest session 1_000_000 lid req
                 >>= \case
                   Left (Redirect actualLeader) -> do
-                    lift $ liftIO $ STM.atomically $ STM.writeTVar currentLeader actualLeader
+                    liftIO $ STM.atomically $ STM.writeTVar currentLeader actualLeader
                     send
                   Left NoKnownLeader -> do
                     -- TODO: proper retrying
-                    lift $ liftIO (threadDelay 100_000)
+                    liftIO (threadDelay 100_000)
                     send
                   Left Timeout -> do
                     -- Rotate through known nodes to find another to contact
                     let next = fromMaybe lid $ listToMaybe $ drop 1 (dropWhile (/= lid) known) ++ known
-                    lift $ liftIO $ STM.atomically $ STM.writeTVar currentLeader next
+                    liftIO $ STM.atomically $ STM.writeTVar currentLeader next
                     send
                   Right (actualLeader, x) -> do
-                    lift $ liftIO $ STM.atomically $ STM.writeTVar currentLeader actualLeader
+                    liftIO $ STM.atomically $ STM.writeTVar currentLeader actualLeader
                     pure x
 
         send
@@ -198,7 +198,7 @@ instance Exception InternalError
 
 fetch :: Cluster -> Map DVarId Version -> DVarId -> Process (Maybe (Version, StrictByteString))
 fetch cs readSet did =
-  call cs (Fetch readSet did) >>= \case
+  clusterCall cs (Fetch readSet did) >>= \case
     Value v bs -> pure (Just (v, bs))
     Conflict {} -> pure Nothing
     Rejected errs -> rejected errs
@@ -206,7 +206,7 @@ fetch cs readSet did =
 
 commit :: Cluster -> Map DVarId Version -> Map DVarId Write -> Process Bool
 commit cs readSet writeSet =
-  call cs (Commit readSet writeSet) >>= \case
+  clusterCall cs (Commit readSet writeSet) >>= \case
     Committed -> pure True
     Conflict {} -> pure False
     Rejected errs -> rejected errs
@@ -258,9 +258,9 @@ instance Binary (DVar a)
 newDVar :: (Binary a) => a -> DSTM (DVar a)
 newDVar x = do
   c <- ask
-  localIdVar <- asks nextLocalId
+  localIdVar <- asks clusterNextLocalId
   counter <- DSTM $ liftIO $ STM.readTVarIO localIdVar
-  let tid = MkDVarId (session c) counter
+  let tid = MkDVarId (clusterSession c) counter
   modify' $ \tx -> tx {txWrites = Map.insert tid (Create (BS.toStrict $ Binary.encode x)) (txWrites tx)}
   DSTM $ liftIO $ STM.atomically $ STM.modifyTVar' localIdVar succ
   pure $ DVar tid

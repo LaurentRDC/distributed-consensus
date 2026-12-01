@@ -5,6 +5,7 @@ module Distributed.Consensus.Raft.Domain.Admin
   ( AdminRequestId (..),
     AdminRequest,
     AdminResponse,
+    AdminPayload (..),
     AdminCommand (..),
     AdminCommandResult (..),
   )
@@ -35,7 +36,16 @@ data AdminRequestId
 
 instance Binary AdminRequestId
 
-type AdminRequest node = Request AdminRequestId node (AdminCommand node)
+data AdminPayload node
+  = MkAdminPayload
+  { apCommand :: AdminCommand node,
+    apOldestOutstandingSequenceNum :: !SequenceNum
+  }
+  deriving (Eq, Ord, Show, Generic)
+
+instance (Binary entry) => Binary (AdminPayload entry)
+
+type AdminRequest node = Request AdminRequestId node (AdminPayload node)
 
 data AdminCommandResult node
   = JoinInitiated

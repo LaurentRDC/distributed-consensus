@@ -1,5 +1,7 @@
+{-# LANGUAGE ImportQualifiedPost #-}
+
 module Control.Distributed.Process.Raft.Admin
-  ( withRaftAdmin,
+  ( withAdminSession,
 
     -- * Re-exports
     AdminError (..),
@@ -13,11 +15,31 @@ module Control.Distributed.Process.Raft.Admin
 where
 
 import Control.Concurrent.STM (atomically, newTQueueIO, readTQueue, writeTQueue)
-import Control.Distributed.Process (NodeId, Process, exit, getSelfNode, link, match, matchUnknown, nsendRemote, receiveWait, register, spawnLocal)
+import Control.Distributed.Process
+  ( NodeId,
+    Process,
+    exit,
+    getSelfNode,
+    link,
+    match,
+    matchUnknown,
+    nsendRemote,
+    receiveWait,
+    register,
+    spawnLocal,
+  )
 import Control.Distributed.Process.Raft.Instances ()
 import Control.Monad (forever)
 import Control.Monad.IO.Class (liftIO)
-import Distributed.Consensus.Raft.Admin (AdminCommandResult, AdminError, AdminImplementation (..), AdminRequest, Microseconds, RaftAdminT, sessionId, withAdminSession)
+import Distributed.Consensus.Raft.Admin
+  ( AdminCommandResult,
+    AdminError,
+    AdminImplementation (..),
+    AdminRequest,
+    AdminSession,
+    Microseconds,
+    sessionId,
+  )
 import Distributed.Consensus.Raft.Admin qualified as Raft.Admin
 import System.Random (randomIO)
 
@@ -25,10 +47,10 @@ import System.Random (randomIO)
 --
 -- It is perfectly safe, and encouraged, to send separate requests in
 -- separate threads.
-withRaftAdmin ::
-  ((forall a. RaftAdminT NodeId Process a -> Process a) -> Process b) ->
+withAdminSession ::
+  (AdminSession NodeId Process -> Process b) ->
   Process b
-withRaftAdmin f = do
+withAdminSession f = do
   recvQueue <- liftIO newTQueueIO
 
   mailPid <-
@@ -45,7 +67,7 @@ withRaftAdmin f = do
 
   thisNodeId <- getSelfNode
 
-  withAdminSession thisNodeId (impl recvQueue) f <* exit mailPid "Completed"
+  Raft.Admin.withAdminSession thisNodeId (impl recvQueue) f <* exit mailPid "Completed"
   where
     impl recvQueue =
       AdminImplementation
@@ -63,12 +85,11 @@ adminMailboxProcessName :: String
 adminMailboxProcessName = "raft-consensus-admin-mailbox"
 
 sendAdminCommand ::
+  AdminSession NodeId Process ->
   Microseconds ->
   NodeId ->
   AdminRequest NodeId ->
-  RaftAdminT
-    NodeId
-    Process
+  Process
     ( Either
         (AdminError NodeId)
         (AdminCommandResult NodeId)
@@ -76,19 +97,23 @@ sendAdminCommand ::
 sendAdminCommand = Raft.Admin.sendAdminCommand
 
 joinCluster ::
+  AdminSession NodeId Process ->
   -- \| Node to join
   NodeId ->
-  RaftAdminT NodeId Process (AdminRequest NodeId)
+  Process (AdminRequest NodeId)
 joinCluster = Raft.Admin.joinCluster
 
 leaveCluster ::
-  RaftAdminT NodeId Process (AdminRequest NodeId)
+  AdminSession NodeId Process ->
+  Process (AdminRequest NodeId)
 leaveCluster = Raft.Admin.leaveCluster
 
 getClusterConfiguration ::
-  RaftAdminT NodeId Process (AdminRequest NodeId)
+  AdminSession NodeId Process ->
+  Process (AdminRequest NodeId)
 getClusterConfiguration = Raft.Admin.getClusterConfiguration
 
 shutDown ::
-  RaftAdminT NodeId Process (AdminRequest NodeId)
+  AdminSession NodeId Process ->
+  Process (AdminRequest NodeId)
 shutDown = Raft.Admin.shutDown

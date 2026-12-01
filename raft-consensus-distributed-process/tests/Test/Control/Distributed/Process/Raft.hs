@@ -11,8 +11,8 @@ import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Distributed.Process (NodeId (NodeId), link, spawnLocal)
 import Control.Distributed.Process.Node (LocalNode (localNodeId), initRemoteTable, newLocalNode, runProcess)
 import Control.Distributed.Process.Raft (networking)
-import Control.Distributed.Process.Raft.Admin (getClusterConfiguration, joinCluster, leaveCluster, shutDown, withRaftAdmin)
-import Control.Distributed.Process.Raft.Client (newRequest, sendClientRequest, withRaftClient)
+import Control.Distributed.Process.Raft.Admin (getClusterConfiguration, joinCluster, leaveCluster, shutDown, withAdminSession)
+import Control.Distributed.Process.Raft.Client (newRequest, sendClientRequest, withClientSession)
 import Control.Monad (replicateM, replicateM_, void)
 import Control.Monad.IO.Class (liftIO)
 import qualified Data.ByteString as BS
@@ -31,7 +31,7 @@ import Distributed.Consensus.Raft
     SnapshotMetadata (..),
     requestPayload,
   )
-import Distributed.Consensus.Raft.Admin (AdminCommand (..), AdminCommandResult (..), sendAdminCommand)
+import Distributed.Consensus.Raft.Admin (AdminCommand (..), AdminCommandResult (..), AdminPayload (apCommand), sendAdminCommand)
 import Network.Transport (EndPointAddress (EndPointAddress), Transport)
 import qualified Network.Transport.InMemory as InMemory
 import System.Timeout (timeout)
@@ -65,7 +65,7 @@ testAdminCommands getTransport = testCase "Tests that admin commands are communi
           ]
     for_ expectations $ \(expectation, response) -> do
       req <- receiveAdminRequest serverNetwork
-      liftIO (requestPayload req @?= expectation)
+      liftIO (apCommand (requestPayload req) @?= expectation)
       sendAdminResponse
         serverNetwork
         (requestOriginator req)
@@ -82,13 +82,13 @@ testAdminCommands getTransport = testCase "Tests that admin commands are communi
     sendAdminCommands ready transport serverNodeId = do
       _ <- liftIO $ takeMVar ready
       node <- newLocalNode transport initRemoteTable
-      runProcess node $ withRaftAdmin $ \runAdmin -> runAdmin $ do
+      runProcess node $ withAdminSession $ \session -> do
         -- Since the helper functions e.g. 'joinCluster' automatically wait for a response,
         -- we spin up a new thread for each of them
-        void $ joinCluster arbitraryOtherNodeId >>= sendAdminCommand maxBound serverNodeId
-        void $ leaveCluster >>= sendAdminCommand maxBound serverNodeId
-        void $ getClusterConfiguration >>= sendAdminCommand maxBound serverNodeId
-        void $ shutDown >>= sendAdminCommand maxBound serverNodeId
+        void $ joinCluster session arbitraryOtherNodeId >>= sendAdminCommand session maxBound serverNodeId
+        void $ leaveCluster session >>= sendAdminCommand session maxBound serverNodeId
+        void $ getClusterConfiguration session >>= sendAdminCommand session maxBound serverNodeId
+        void $ shutDown session >>= sendAdminCommand session maxBound serverNodeId
 
 testClientCommands :: IO Transport -> TestTree
 testClientCommands getTransport = testCase "Tests that client commands are communicated" $ do
@@ -123,7 +123,7 @@ testClientCommands getTransport = testCase "Tests that client commands are commu
     sendClientCommands ready transport serverNodeId = do
       _ <- liftIO $ takeMVar ready
       node <- newLocalNode transport initRemoteTable
-      runProcess node $ withRaftClient @() @() $ \runClient -> do
+      runProcess node $ withClientSession @() @() $ \session -> do
         -- To demonstrate that pipelining works, we send multiple requests from separate clients
         replicateM_ nRequests $
           spawnLocal
@@ -132,7 +132,7 @@ testClientCommands getTransport = testCase "Tests that client commands are commu
               --
               -- We basicaly yeet a message '()' in a separate process, which
               -- blocks for as much time as possible, and then await that all requests be done
-              void $ runClient (newRequest () >>= sendClientRequest maxBound serverNodeId)
+              void (newRequest session () >>= sendClientRequest session maxBound serverNodeId)
             )
             >>= link
 

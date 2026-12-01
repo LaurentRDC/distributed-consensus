@@ -1,11 +1,11 @@
 {-# LANGUAGE BangPatterns #-}
-{-# LANGUAGE DeriveGeneric #-}
-{-# LANGUAGE DerivingStrategies #-}
-{-# LANGUAGE GeneralizedNewtypeDeriving #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedRecordDot #-}
-{-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE TemplateHaskell #-}
+{-# LANGUAGE TupleSections #-}
+
+-- I like <&>
+{- HLINT ignore "Functor law" -}
 
 -- |
 -- Module:      $module
@@ -32,7 +32,10 @@
 module Distributed.Consensus.Raft.Admin
   ( -- * Interface
     withAdminSession,
-    RaftAdminT,
+    AdminSession,
+
+    -- ** Session information
+    lowestUnacknowledgedSequenceNum,
 
     -- ** Creating commands
     leaveCluster,
@@ -53,6 +56,7 @@ module Distributed.Consensus.Raft.Admin
     SequenceNum,
     Microseconds,
     AdminRequest,
+    AdminPayload (..),
     Request (..),
     AdminResponse,
     Response (..),
@@ -63,32 +67,36 @@ where
 
 import Control.Concurrent.Class.MonadSTM
   ( MonadSTM,
+    STM,
     TMVar,
     TVar,
     atomically,
     check,
+    modifyTVar',
     newEmptyTMVar,
     newTVarIO,
     orElse,
     readTMVar,
     readTVar,
+    stateTVar,
     tryPutTMVar,
-    writeTVar,
   )
-import Control.Monad (void)
+import Control.Monad (forever, void)
 import Control.Monad.Class.MonadAsync (MonadAsync, link, withAsync)
 import Control.Monad.Class.MonadFork (MonadFork)
-import Control.Monad.Class.MonadThrow (MonadMask)
+import Control.Monad.Class.MonadThrow (MonadMask, bracket)
 import Control.Monad.Class.MonadTimer (MonadTimer, registerDelay)
-import Control.Monad.Trans.Class (MonadTrans (lift))
-import Control.Monad.Trans.Reader (ReaderT (runReaderT))
-import qualified Control.Monad.Trans.Reader as Reader
+import Data.Foldable (traverse_)
+import Data.Functor ((<&>))
 import Data.Map (Map)
 import qualified Data.Map.Strict as Map
+import Data.Set (Set)
+import qualified Data.Set as Set
 import Distributed.Consensus.Raft.Domain (SequenceNum, SessionId, sessionId)
 import Distributed.Consensus.Raft.Domain.Admin
   ( AdminCommand (..),
     AdminCommandResult (..),
+    AdminPayload (..),
     AdminRequest,
     AdminRequestId (MkAdminRequestId),
     AdminResponse,
@@ -96,20 +104,6 @@ import Distributed.Consensus.Raft.Domain.Admin
 import Distributed.Consensus.Raft.Messaging (Request (..), Response (..))
 import Distributed.Consensus.Raft.Timer (Microseconds)
 import Lens.Micro.Platform (makeLenses)
-
--- | Admin monad transformer to issue administrative commands to a Raft cluster.
---
--- The only way to execute an action of type 'RaftAdminT' is with
--- 'withAdminSession'.
-newtype RaftAdminT node m a
-  = MkRaftAdminT (ReaderT (RaftAdminEnv node m) m a)
-  deriving (Functor, Applicative, Monad)
-
-instance MonadTrans (RaftAdminT node) where
-  lift = MkRaftAdminT . lift
-
-asks :: (Monad m) => (RaftAdminEnv node m -> a) -> RaftAdminT node m a
-asks = MkRaftAdminT . Reader.asks
 
 -- | Implementation of communication between an administrator and a cluster.
 --
@@ -152,40 +146,45 @@ withAdminSession ::
   -- | self identification
   node ->
   AdminImplementation node m ->
-  ((forall a. RaftAdminT node m a -> m a) -> m b) ->
+  (AdminSession node m -> m b) ->
   m b
 withAdminSession self impl withSession = do
-  nRId <- newTVarIO 0
-  mbox <- newTVarIO mempty
-  sessId <- generateSessionId impl self
-  let recvLoop = do
+  session <-
+    MkAdminSession self
+      <$> generateSessionId impl self
+      <*> pure impl
+      <*> newTVarIO 0
+      <*> newTVarIO mempty
+      <*> newTVarIO mempty
+
+  let recvLoop = forever $ do
         receiveAdminResponse impl >>= \resp -> do
-          let adminReqId = responseRequestId resp
           atomically $ do
-            box <- readTVar mbox
-            case Map.lookup adminReqId box of
-              Nothing -> pure ()
-              -- Using 'tryPutTMVar' here in case of duplicate responses
-              Just var -> void $ tryPutTMVar var (responsePayload resp)
-          recvLoop
+            readTVar (mailbox session)
+              -- Using 'tryPutTMVar' here in case a response is duplicated
+              >>= traverse_ (void . (`tryPutTMVar` responsePayload resp))
+                . Map.lookup (responseRequestId resp)
 
   withAsync recvLoop $ \thread -> do
     link thread
-    withSession
-      ( \(MkRaftAdminT f) ->
-          runReaderT
-            f
-            (MkRaftAdminEnv self sessId impl nRId mbox)
-      )
+    withSession session
 
-data RaftAdminEnv node m
-  = MkRaftAdminEnv
+data AdminSession node m
+  = MkAdminSession
   { node :: !node,
     currentSessionId :: !SessionId,
     implementation :: AdminImplementation node m,
-    nextRequestId :: TVar m SequenceNum,
+    nextSequenceNum :: TVar m SequenceNum,
+    outstanding :: !(TVar m (Set SequenceNum)),
     mailbox :: TVar m (Map AdminRequestId (TMVar m (AdminCommandResult node)))
   }
+
+-- | Returns the smallest unacknowledged 'SequenceNum' for outstanding requests.
+lowestUnacknowledgedSequenceNum :: (MonadSTM m) => AdminSession node m -> STM m SequenceNum
+lowestUnacknowledgedSequenceNum session =
+  readTVar (outstanding session)
+    <&> Set.lookupMin
+    >>= maybe (readTVar (nextSequenceNum session)) pure
 
 makeLenses ''AdminImplementation
 
@@ -197,16 +196,25 @@ data AdminError node
 
 newCommand ::
   (MonadSTM m) =>
+  AdminSession node m ->
   AdminCommand node ->
-  RaftAdminT node m (AdminRequest node)
-newCommand entry = do
-  (seqNumVar, sessId, self) <- asks ((,,) <$> nextRequestId <*> currentSessionId <*> node)
-  reqId <- lift $ atomically $ do
-    nextSeqNum <- readTVar seqNumVar
-    writeTVar seqNumVar (succ nextSeqNum)
-    pure $ MkAdminRequestId sessId nextSeqNum
+  m (AdminRequest node)
+newCommand session entry = do
+  (seqNum, oldestOutstanding) <- atomically $ do
+    nextSeqNum <- stateTVar (nextSequenceNum session) (\n -> (n, succ n))
+    modifyTVar' (outstanding session) (Set.insert nextSeqNum)
+    (nextSeqNum,) <$> lowestUnacknowledgedSequenceNum session
 
-  pure $ MkRequest reqId self entry
+  pure $
+    MkRequest
+      { requestId = MkAdminRequestId (currentSessionId session) seqNum,
+        requestOriginator = node session,
+        requestPayload =
+          MkAdminPayload
+            { apCommand = entry,
+              apOldestOutstandingSequenceNum = oldestOutstanding
+            }
+      }
 
 -- | Command that a node join a Raft cluster.
 --
@@ -214,70 +222,63 @@ newCommand entry = do
 -- cluster.
 joinCluster ::
   (MonadSTM m) =>
+  AdminSession node m ->
   -- | Leader of the cluster to join
   node ->
-  RaftAdminT node m (AdminRequest node)
-joinCluster = newCommand . JoinCluster
+  m (AdminRequest node)
+joinCluster session = newCommand session . JoinCluster
 
 -- | Command that a node leave the Raft cluster.
 --
 -- Note that this node will not shut down unless the 'shutDown'
 -- command is also sent to it.
-leaveCluster :: (MonadSTM m) => RaftAdminT node m (AdminRequest node)
-leaveCluster = newCommand LeaveCluster
+leaveCluster :: (MonadSTM m) => AdminSession node m -> m (AdminRequest node)
+leaveCluster session = newCommand session LeaveCluster
 
 -- | Ask a node for the cluster configuration it has committed.
 --
 -- This is the only way for an admin to tell whether a 'joinCluster' or
 -- 'leaveCluster' has actually taken effect.
-getClusterConfiguration :: (MonadSTM m) => RaftAdminT node m (AdminRequest node)
-getClusterConfiguration = newCommand GetClusterConfiguration
+getClusterConfiguration :: (MonadSTM m) => AdminSession node m -> m (AdminRequest node)
+getClusterConfiguration session = newCommand session GetClusterConfiguration
 
 -- | Request that a node shuts down.
-shutDown :: (MonadSTM m) => RaftAdminT node m (AdminRequest node)
-shutDown = newCommand ShutDown
+shutDown :: (MonadSTM m) => AdminSession node m -> m (AdminRequest node)
+shutDown session = newCommand session ShutDown
 
 sendAdminCommand ::
-  (MonadTimer m) =>
+  (MonadTimer m, MonadMask m) =>
+  AdminSession node m ->
   Microseconds ->
   node ->
   AdminRequest node ->
-  RaftAdminT
-    node
-    m
+  m
     ( Either
         (AdminError node)
         (AdminCommandResult node)
     )
-sendAdminCommand timeout contact req@(MkRequest reqId _ command) = do
-  send <- asks (sendAdminRequest . implementation)
-  mbox <- asks mailbox
-  lift $ do
-    resultVar <- atomically $ do
-      mbox' <- readTVar mbox
-      resultVar <- newEmptyTMVar
-      writeTVar mbox (Map.insert reqId resultVar mbox')
+sendAdminCommand session timeout contact req@(MkRequest reqId@(MkAdminRequestId _ seqNum) _ (MkAdminPayload command _)) = do
+  expired <- registerDelay (fromIntegral timeout)
 
+  bracket
+    register
+    deregister
+    ( \resultVar -> do
+        session.implementation.sendAdminRequest contact req
+        atomically $
+          (Just <$> readTMVar resultVar <* acknowledge)
+            `orElse` (Nothing <$ (readTVar expired >>= check))
+    )
+    <&> expectedResponse command
+  where
+    register = atomically $ do
+      resultVar <- newEmptyTMVar
+      modifyTVar' (mailbox session) (Map.insert reqId resultVar)
       pure resultVar
 
-    expired <- registerDelay (fromIntegral timeout)
-    send contact req
+    deregister _ = atomically $ modifyTVar' session.mailbox (Map.delete reqId)
 
-    -- TODO: clean up mailbox entry for req ID
-    --       regardless of success (possibly using 'bracket')
-    atomically
-      ( ( do
-            resp <- readTMVar resultVar
-            mbox' <- readTVar mbox
-            writeTVar mbox (Map.delete reqId mbox')
-            pure (expectedResponse command (Just resp))
-        )
-          `orElse` ( do
-                       readTVar expired >>= check
-                       readTVar mbox >>= writeTVar mbox . Map.delete reqId
-                       pure (expectedResponse command Nothing)
-                   )
-      )
+    acknowledge = modifyTVar' session.outstanding (Set.delete seqNum)
 
 -- TODO: is there a better way to associate valid responses based on the request?
 expectedResponse :: AdminCommand node -> Maybe (AdminCommandResult node) -> Either (AdminError node) (AdminCommandResult node)

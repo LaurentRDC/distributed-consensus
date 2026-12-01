@@ -1,12 +1,12 @@
 {-# LANGUAGE ImportQualifiedPost #-}
 
 module Control.Distributed.Process.Raft.Client
-  ( withRaftClient,
+  ( withClientSession,
     sendClientRequest,
     Microseconds,
     ClientError (..),
     newRequest,
-    clientSession,
+    Raft.Client.clientSessionId,
   )
 where
 
@@ -32,12 +32,10 @@ import Distributed.Consensus.Raft.Client
   ( ClientError,
     ClientImplementation (..),
     ClientRequest,
+    ClientSession,
     Microseconds,
-    RaftClientT,
-    clientSession,
     newRequest,
     sessionId,
-    withClientSession,
   )
 import Distributed.Consensus.Raft.Client qualified as Raft.Client
 import System.Random.Stateful (randomIO)
@@ -48,11 +46,11 @@ import System.Random.Stateful (randomIO)
 -- separate threads.
 --
 -- See 'request' to build an appropriate request.
-withRaftClient ::
+withClientSession ::
   (Serializable entry, Serializable result) =>
-  ((forall a. RaftClientT entry NodeId result Process a -> Process a) -> Process b) ->
+  (ClientSession entry NodeId result Process -> Process b) ->
   Process b
-withRaftClient f = do
+withClientSession f = do
   recvQueue <- liftIO newTQueueIO
 
   mailPid <-
@@ -69,7 +67,7 @@ withRaftClient f = do
 
   thisNodeId <- getSelfNode
 
-  withClientSession thisNodeId (impl recvQueue) f <* exit mailPid "Completed"
+  Raft.Client.withClientSession thisNodeId (impl recvQueue) f <* exit mailPid "Completed"
   where
     impl recvQueue =
       ClientImplementation
@@ -106,13 +104,10 @@ serverMailboxProcessName = "raft-consensus-server-inbox"
 -- It is perfectly safe, and encouraged, to send separate requests in
 -- separate threads. However, you should call 'withClientSession' only once.
 sendClientRequest ::
+  ClientSession entry NodeId result Process ->
   Microseconds ->
   NodeId ->
   ClientRequest entry NodeId ->
-  RaftClientT
-    entry
-    NodeId
-    result
-    Process
+  Process
     (Either (ClientError entry NodeId) (NodeId, result))
 sendClientRequest = Raft.Client.sendClientRequest

@@ -74,6 +74,7 @@ test-suite raft-consensus-test
                       Test.Distributed.Consensus.Raft.Client
                       Test.Distributed.Consensus.Raft.Options
                       Test.Distributed.Consensus.Raft.Properties
+                      Test.Distributed.Consensus.Raft.Session
                       Test.Distributed.Consensus.Raft.Scenario
                       Test.StateMachine
     ghc-options:      -rtsopts -threaded -with-rtsopts=-N

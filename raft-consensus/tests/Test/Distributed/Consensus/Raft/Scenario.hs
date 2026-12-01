@@ -47,7 +47,7 @@ import Distributed.Consensus.Raft
     Request (..),
     Term,
   )
-import Distributed.Consensus.Raft.Admin (AdminCommand (..))
+import Distributed.Consensus.Raft.Admin (AdminCommand (..), AdminPayload (..))
 import Distributed.Consensus.Raft.Client (ClientResult)
 import Test.Tasty.QuickCheck (Property, counterexample)
 
@@ -113,12 +113,12 @@ commandResponded = predicate $ \case
 
 joinClusterCommandReceived :: Predicate (RaftTrace entry node result state) (EventContext node)
 joinClusterCommandReceived = predicate $ \case
-  (AdminRequestReceived ctx (MkRequest _ _ (JoinCluster _))) -> Just ctx
+  (AdminRequestReceived ctx (MkRequest _ _ (MkAdminPayload (JoinCluster _) _))) -> Just ctx
   _ -> Nothing
 
 leaveClusterCommandReceived :: Predicate (RaftTrace entry node result state) (EventContext node)
 leaveClusterCommandReceived = predicate $ \case
-  (AdminRequestReceived ctx (MkRequest _ _ LeaveCluster)) -> Just ctx
+  (AdminRequestReceived ctx (MkRequest _ _ (MkAdminPayload LeaveCluster _))) -> Just ctx
   _ -> Nothing
 
 joinedCluster :: Predicate (RaftTrace entry node result state) (EventContext node)

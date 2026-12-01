@@ -36,8 +36,8 @@ import Distributed.Consensus.Raft.Domain
     StateMachineStep (..),
     Term,
   )
-import Distributed.Consensus.Raft.Domain.Admin (AdminCommand (..), AdminRequest)
-import Distributed.Consensus.Raft.Domain.Client (ClientRequest, ClientResult (..))
+import Distributed.Consensus.Raft.Domain.Admin (AdminCommand (..), AdminPayload (..), AdminRequest)
+import Distributed.Consensus.Raft.Domain.Client (ClientPayload (cpEntry), ClientRequest, ClientResult (..))
 import Distributed.Consensus.Raft.Implementation
   ( AppendEntries (..),
     AppendEntriesResult (..),
@@ -278,7 +278,7 @@ handleClientRequest requests = do
           Transformer.sendClientResponse clientId (MkResponse reqId mLeaderId NotLeader)
     Leader -> do
       reqIds <- acceptClientRequests requests
-      let commands = NonEmpty.zipWith Command reqIds (requestPayload <$> requests)
+      let commands = NonEmpty.zipWith Command reqIds (cpEntry . requestPayload <$> requests)
       -- TODO: trace in separate thread?
       for_ commands $ \(Command rid entry) ->
         trace (\ctx -> CommandReceived ctx rid entry)
@@ -731,7 +731,8 @@ handleClusterMembershipResult = \case
   ClusterMembershipLeaveResult (Left _) -> pure ()
 
 handleAdminRequest :: (MonadMVar m, MonadAsync m) => AdminRequest node -> RaftT entry node result state m ()
-handleAdminRequest req@(MkRequest reqId adminId command) = do
+handleAdminRequest req@(MkRequest reqId adminId (MkAdminPayload command _lowestOutstandingSeqNum)) = do
+  -- TODO: handle lowestOutstandingSeqNum
   trace (`AdminRequestReceived` req)
   mLeaderId <- use currentLeader
   case command of
