@@ -13,6 +13,7 @@ module Distributed.Consensus.Raft.Domain
     -- * Sessions and sequences
     SessionId,
     sessionId,
+    sessionIdWords,
     SequenceNum,
 
     -- ** Read-only sequences
@@ -40,6 +41,7 @@ newtype Term = Term Word64
   deriving stock (Generic, Eq, Ord, Show, Read)
   deriving newtype (Real, Binary, Enum, Num, Integral)
 
+-- | The role of a node in the cluster.
 data Role
   = Leader
   | Follower
@@ -75,6 +77,10 @@ instance Uniform SessionId
 
 sessionId :: Word64 -> Word64 -> SessionId
 sessionId = MkSessionId
+
+-- | The two words a 'SessionId' was built from; the inverse of 'sessionId'.
+sessionIdWords :: SessionId -> (Word64, Word64)
+sessionIdWords (MkSessionId hi lo) = (hi, lo)
 
 -- | Incrementing sequence number for every client or admin request
 -- in the same session.
@@ -112,14 +118,15 @@ hasQuorum (Joint members1 members2) votes =
   hasQuorum (Simple members1) votes
     && hasQuorum (Simple members2) votes
 
--- | 'LogIndex' is an absolute position within the 'Log'.
+-- | 'LogIndex' is an absolute position within the log.
 --
--- Note that the 'Log' may not have the elements associated with a given
+-- Note that the log may not have the elements associated with a given
 -- 'LogIndex' due to compaction.
 newtype LogIndex = LogIndex Word64
   deriving stock (Generic, Eq, Ord, Show)
   deriving newtype (Real, Enum, Num, Binary, Integral)
 
+-- | Metadata associated with a 'Snapshot'.
 data SnapshotMetadata = SnapshotMetadata
   { smLastIncludedIndex :: !LogIndex,
     smLastIncludedTerm :: !Term
@@ -128,6 +135,8 @@ data SnapshotMetadata = SnapshotMetadata
 
 instance Binary SnapshotMetadata
 
+-- | The state of the state machine, and the cluster configuration, as of the
+-- last log entry described by 'sMetadata'.
 data Snapshot node state = Snapshot
   { sMetadata :: !SnapshotMetadata,
     sData :: !state,
@@ -149,6 +158,8 @@ instance (Binary node, Binary state) => Binary (Snapshot node state)
 --    Increment -> Transition $ \st -> (succ st, succ st)
 --    Decrement -> Transition $ \st -> (pred st, pred st)
 -- :}
+--
+-- Use 'runStateMachineStep' to execute.
 data StateMachineStep result state
   = -- | A read-only query over the state.
     -- Such queries can be served much faster than 'Transition's
@@ -156,6 +167,7 @@ data StateMachineStep result state
   | -- | Transition the state to a new state, yielding a @result@.
     Transition (state -> (state, result))
 
+-- | Run a step on a state, yielding the new state and the result of the step.
 runStateMachineStep :: StateMachineStep result state -> state -> (state, result)
 runStateMachineStep (Read runRead) st = (st, runRead st)
 runStateMachineStep (Transition runTrans) st = runTrans st

@@ -14,9 +14,8 @@ import Control.Concurrent.Async (Async, async, cancel, forConcurrently_, link)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Concurrent.STM (TQueue, atomically, flushTQueue, newTQueueIO, readTQueue, retry, writeTQueue)
 import Control.DeepSeq (NFData)
-import Control.Monad (forever, unless)
+import Control.Monad (forever, unless, (>=>))
 import Data.Functor ((<&>))
-import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.IntMap.Strict (IntMap)
 import qualified Data.IntMap.Strict as IntMap
 import Data.List.NonEmpty (NonEmpty, nonEmpty)
@@ -25,19 +24,30 @@ import qualified Data.Map.Strict as Map
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Word (Word64)
-import Distributed.Consensus.Raft (Config (..), Implementation (..), Microseconds, Networking (..), Persistence (..), RPC, RPCResult, StateMachineStep (..), ephemeralPersistence, runRaftServer)
+import Distributed.Consensus.Raft
+  ( Config (..),
+    Implementation (..),
+    Microseconds,
+    Networking (..),
+    Persistence (..),
+    RPC,
+    RPCResult,
+    StateMachineStep (..),
+    ephemeralPersistence,
+    runRaftServer,
+  )
 import qualified Distributed.Consensus.Raft as Raft
 import Distributed.Consensus.Raft.Admin (AdminRequest, AdminResponse)
 import Distributed.Consensus.Raft.Client
-  ( ClientError (..),
-    ClientImplementation (..),
+  ( ClientImplementation (..),
     ClientRequest,
     ClientResponse,
+    SessionError (..),
     newRequest,
     sendClientRequest,
     sessionId,
-    withClientSession,
   )
+import qualified Distributed.Consensus.Raft.Client as Client
 import GHC.Generics (Generic)
 import Test.Tasty (TestTree, localOption, withResource)
 import Test.Tasty.Bench (TimeMode (WallTime), bench, bgroup, defaultMain, nfIO)
@@ -135,15 +145,13 @@ startCluster storage network = do
   serversTid <- async (runServers harness)
   link serversTid
 
-  firstLeaderRef <- newIORef 0
-  (firstTid, firstClient) <- startClient harness firstLeaderRef (clientNodeId 0)
+  (firstTid, firstClient) <- startClient harness (clientNodeId 0)
   -- Blocking here until the leader is known
   _ <- firstClient (Get 'a')
 
-  leader <- readIORef firstLeaderRef
   others <-
     traverse
-      (\i -> newIORef leader >>= \ref -> startClient harness ref (clientNodeId i))
+      (startClient harness . clientNodeId)
       [1 .. maxClients - 1]
 
   pure $
@@ -161,8 +169,8 @@ startCluster storage network = do
           mempty
           server.sSpec
 
-    startClient :: Harness -> IORef Node -> Node -> IO (Async (), Command -> IO Result)
-    startClient harness leaderRef self = do
+    startClient :: Harness -> Node -> IO (Async (), Command -> IO Result)
+    startClient harness self = do
       runnerVar <- newEmptyMVar
       tid <- async $
         withClient harness self $ \runClientRequest -> do
@@ -174,10 +182,8 @@ startCluster storage network = do
       (tid,) <$> takeMVar runnerVar
       where
         request run command = do
-          leader <- readIORef leaderRef
-          run leader command >>= \case
-            Right (actualLeader, result) -> writeIORef leaderRef actualLeader >> pure result
-            Left (Redirect actualLeader) -> writeIORef leaderRef actualLeader >> request run command
+          run command >>= \case
+            Right result -> pure result
             Left _ -> threadDelay 1_000 >> request run command
 
 stopCluster :: Cluster -> IO ()
@@ -245,11 +251,11 @@ data Harness
   = MkHarness
   { clusterServers :: IntMap Server,
     -- | Open a client session and run an action with it. One session serves
-    -- the whole benchmark: see 'withClientSession'.
+    -- the whole benchmark.
     withClient ::
       forall b.
       Node ->
-      ((Node -> Command -> IO (Either (ClientError Command Node) (Node, Result))) -> IO b) ->
+      ((Command -> IO (Either SessionError Result)) -> IO b) ->
       IO b
   }
 
@@ -282,8 +288,11 @@ benchHarness
             IntMap.fromList $
               map (\(serverSeed, n) -> (n, mkServer' serverSeed (fromIntegral n))) serverNodesWithSeeds,
           withClient = \clientNode useClient ->
-            withClientSession clientNode (clientSpec networkFabric clientNode) $ \runSession ->
-              useClient (\leader comm -> runSession (newRequest comm >>= sendClientRequest maxBound leader))
+            Client.withSession clientNode 0 (clientSpec networkFabric clientNode) $ \session ->
+              useClient
+                ( newRequest session
+                    >=> Client.sendRequest session maxBound
+                )
         }
     where
       adminNode = -1
@@ -293,14 +302,14 @@ benchHarness
 
       clientSpec fabric clientNode =
         ClientImplementation
-          { sendRequest =
+          { sendClientRequest =
               -- No latency because that's not due to the cluster
               send 0 fabric.requestsMailbox,
-            receiveResponse =
+            receiveClientResponse =
               receive fabric.responsesMailbox clientNode,
             -- We should generate a random session ID in normal circumstances,
             -- but for a benchmark this doesn't matter
-            generateSessionId = pure . sessionId 0 . fromIntegral
+            generateClientSessionId = pure . sessionId 0 . fromIntegral
           }
 
 send :: Int -> IntMap (TQueue a) -> Node -> a -> IO ()

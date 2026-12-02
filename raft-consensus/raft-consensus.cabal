@@ -46,6 +46,7 @@ library
                       Distributed.Consensus.Raft.Implementation
                       Distributed.Consensus.Raft.Log
                       Distributed.Consensus.Raft.Messaging
+                      Distributed.Consensus.Raft.Session
                       Distributed.Consensus.Raft.Transformer
                       Distributed.Consensus.Raft.Transformer.Definition
                       Distributed.Consensus.Raft.Timer
@@ -74,6 +75,7 @@ test-suite raft-consensus-test
                       Test.Distributed.Consensus.Raft.Client
                       Test.Distributed.Consensus.Raft.Options
                       Test.Distributed.Consensus.Raft.Properties
+                      Test.Distributed.Consensus.Raft.Session
                       Test.Distributed.Consensus.Raft.Scenario
                       Test.StateMachine
     ghc-options:      -rtsopts -threaded -with-rtsopts=-N

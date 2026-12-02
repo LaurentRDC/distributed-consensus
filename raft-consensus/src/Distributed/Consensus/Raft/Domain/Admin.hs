@@ -35,16 +35,17 @@ data AdminRequestId
 
 instance Binary AdminRequestId
 
-type AdminRequest node = Request AdminRequestId node (AdminCommand node)
+type AdminRequest node =
+  Request
+    AdminRequestId
+    node
+    (AdminCommand node)
 
 data AdminCommandResult node
   = JoinInitiated
   | LeaveInitiated
   | ShutdownInitiated
   | ClusterConfigurationIs !(ClusterConfiguration node)
-  | -- | The contacted node isn't the leader. The 'Maybe' contains the
-    -- | node believed to be the current leader, if known.
-    NotLeader !(Maybe node)
   deriving (Eq, Show, Generic)
 
 instance (Binary node) => Binary (AdminCommandResult node)

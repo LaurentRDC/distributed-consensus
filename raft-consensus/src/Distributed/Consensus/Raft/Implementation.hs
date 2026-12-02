@@ -39,7 +39,7 @@ import Data.List.NonEmpty (NonEmpty)
 import Data.Sequence (Seq)
 import Distributed.Consensus.Raft.Domain (ClusterConfiguration (..), LogIndex, ReadOnlySequenceNum, Snapshot, SnapshotMetadata, StateMachineStep, Term)
 import Distributed.Consensus.Raft.Domain.Admin (AdminRequest, AdminResponse)
-import Distributed.Consensus.Raft.Domain.Client (ClientRequest, ClientRequestId, ClientResponse, ClientResult)
+import Distributed.Consensus.Raft.Domain.Client (ClientRequest, ClientRequestId, ClientResponse)
 import Distributed.Consensus.Raft.Log (Log)
 import GHC.Generics (Generic)
 
@@ -48,7 +48,7 @@ import GHC.Generics (Generic)
 -- There are four categories of things that need an implementation:
 --
 -- * Persistence: how are values persisted durably?
--- * State mechine: given an @entry@, how does the @state@ evolve?
+-- * State machine: given an @entry@, how does the @state@ evolve?
 -- * Networking: how are nodes communicating?
 -- * Tracing: how is debugging information traced?
 data Implementation entry node result state m = Implementation
@@ -96,11 +96,11 @@ data Networking entry node result state m = Networking
     sendAdminResponse :: node -> AdminResponse node -> m (),
     -- | Receive a remote procedure call.
     --
-    -- At the type implies, this call should /block/ until a message is ready.
+    -- As the type implies, this call should /block/ until a message is ready.
     receiveRPC :: m (RPC entry node state),
     -- | Receive the result of a remote procedure call.
     --
-    -- At the type implies, this call should /block/ until a message is ready.
+    -- As the type implies, this call should /block/ until a message is ready.
     receiveRPCResult :: m (RPCResult node result),
     -- | Receive client requests.
     --
@@ -110,7 +110,7 @@ data Networking entry node result state m = Networking
     receiveClientRequests :: m (NonEmpty (ClientRequest entry node)),
     -- | Receive a request from an administrator.
     --
-    -- At the type implies, this call should /block/ until a message is ready.
+    -- As the type implies, this call should /block/ until a message is ready.
     receiveAdminRequest :: m (AdminRequest node)
   }
 
@@ -120,8 +120,6 @@ data Networking entry node result state m = Networking
 -- third-party packages. For example, see the @raft-consensus-wal@ package.
 data Persistence entry node state m = Persistence
   { -- | Read log entries, starting from and including, a given 'LogIndex'
-    --
-    -- Implementations should
     readLogEntriesFrom :: node -> LogIndex -> m [(Term, LogIndex, LogEntry entry node)],
     -- | Write log entries durably.
     --
@@ -134,7 +132,7 @@ data Persistence entry node state m = Persistence
     -- allows to persist data in a shared location for multiple nodes
     -- (e.g. in a remote database)
     writeLogEntry :: node -> [(Term, LogIndex, LogEntry entry node)] -> m (),
-    -- Truncate log entries starting, and including, the provided log index.
+    -- | Truncate log entries starting, and including, the provided log index.
     --
     -- Note that not all storage technologies support truncation. For example,
     -- write-ahead logs cannot implement truncation. However, the goal is that
@@ -181,7 +179,7 @@ data Persistence entry node state m = Persistence
 -- of its state, it may vote again leading to multiple leaders in a single
 -- cluster, which would be catastrophic.
 --
--- An alternative would be for a node's identity (the 'node' type variable)
+-- An alternative would be for a node's identity (the @node@ type variable)
 -- to never be re-used. In this case, it would be perfectly fine to restart
 -- with an empty state.
 ephemeralPersistence :: (Applicative m) => Persistence entry node state m
@@ -211,7 +209,7 @@ instance (Binary entry) => Binary (Command entry)
 
 -- | A 'LogEntry' is anything which gets persisted
 -- in the replicated log. This includes client commands,
--- byt also leadership changes (which are no-op entries)
+-- but also leadership changes (which are no-op entries)
 -- and cluster membership changes.
 data LogEntry entry node
   = LogEntryCommand (Command entry)
@@ -281,7 +279,7 @@ instance (Binary node) => Binary (ClusterMembershipRequest node)
 
 data ClusterMembershipError node
   = -- | carries the node that replied, not the leader
-    NoKnownLeader node
+    ClusterMembershipNoKnownLeader node
   | OngoingClusterMembershipChange node
   deriving (Eq, Show, Ord, Generic)
 
@@ -368,7 +366,7 @@ data RaftTrace entry node result state
     --    to another node, this event is not emitted
     -- All Commands should have the same request ID
     CommandReceived (EventContext node) !ClientRequestId entry
-  | CommandResultResponded (EventContext node) (CommandResponse node (ClientResult result))
+  | CommandResultResponded (EventContext node) (CommandResponse node result)
   | -- TODO: better traching of new joining/leaving cluster
     MembershipChangeInitiated (EventContext node)
   | MembershipChangeCompleted (EventContext node)

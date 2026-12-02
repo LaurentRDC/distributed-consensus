@@ -8,7 +8,6 @@ module Distributed.Consensus.Raft.Domain.Client
     ClientRequestId (..),
     ClientRequest,
     ClientResponse,
-    ClientResult (..),
   )
 where
 
@@ -27,13 +26,10 @@ data ClientRequestId
 
 instance Binary ClientRequestId
 
-type ClientRequest entry node = Request ClientRequestId node entry
+type ClientRequest entry node =
+  Request
+    ClientRequestId
+    node
+    entry
 
-data ClientResult result
-  = Success !result
-  | NotLeader
-  deriving (Eq, Show, Generic)
-
-instance (Binary result) => Binary (ClientResult result)
-
-type ClientResponse node result = Response ClientRequestId node (ClientResult result)
+type ClientResponse node result = Response ClientRequestId node result

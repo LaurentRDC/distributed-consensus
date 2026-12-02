@@ -40,7 +40,10 @@ data Timer m = MkTimer
 
 -- | Duration of time in microseconds.
 --
--- The canonical way to build a 'Microsecond' value is to
+-- The underlying type is a 32-bit integer, so the longest duration that
+-- can be represented is a little under 36 minutes.
+--
+-- The canonical way to build a 'Microseconds' value is to
 -- either use a literal integer, or via 'fromIntegral':
 --
 -- >>> 1000000 :: Microseconds
