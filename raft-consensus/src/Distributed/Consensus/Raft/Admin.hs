@@ -14,6 +14,9 @@
 -- by calling 'withSession', and all requests originate from the
 -- resulting 'AdminSession' handle.
 --
+-- This module is intended to be imported qualified; its exports
+-- clash with the exports of "Distributed.Consensus.Raft.Client".
+--
 -- Try to keep sessions open as long as possible -- ideally for the length
 -- of an admin's lifetime.
 --
@@ -25,7 +28,9 @@ module Distributed.Consensus.Raft.Admin
     AdminSession,
 
     -- ** Session information
+    sessionId,
     lowestUnacknowledgedSequenceNum,
+    setLeader,
 
     -- ** Creating commands
     leaveCluster,
@@ -39,6 +44,7 @@ module Distributed.Consensus.Raft.Admin
 
     -- ** Configuration
     AdminImplementation (..),
+    randomSessionId,
 
     -- ** Messaging
     AdminRequest,
@@ -49,8 +55,7 @@ module Distributed.Consensus.Raft.Admin
     ResponsePayload (..),
 
     -- * Other exports
-    SessionId,
-    sessionId,
+    SessionId (..),
     SequenceNum,
     Microseconds,
     ClusterConfiguration (..),
@@ -68,7 +73,7 @@ import Control.Monad.Class.MonadAsync (MonadAsync)
 import Control.Monad.Class.MonadFork (MonadFork)
 import Control.Monad.Class.MonadThrow (MonadMask)
 import Control.Monad.Class.MonadTimer (MonadTimer)
-import Distributed.Consensus.Raft.Domain (ClusterConfiguration (..), SequenceNum, SessionId, sessionId)
+import Distributed.Consensus.Raft.Domain (ClusterConfiguration (..), SequenceNum, SessionId (..))
 import Distributed.Consensus.Raft.Domain.Admin
   ( AdminCommand (..),
     AdminCommandResult (..),
@@ -84,6 +89,7 @@ import Distributed.Consensus.Raft.Session
     Session,
     SessionError (..),
     SessionImplementation (..),
+    randomSessionId,
   )
 import qualified Distributed.Consensus.Raft.Session as Session
 import Distributed.Consensus.Raft.Timer (Microseconds)
@@ -101,9 +107,11 @@ data AdminImplementation node m = AdminImplementation
     -- | Receive the next admin response, from any node. This should block until
     -- a response is available.
     receiveAdminResponse :: m (AdminResponse node),
-    -- | Generate a globally-unique session ID, typically from
-    -- two random words using 'sessionId'.
-    generateAdminSessionId :: node -> m SessionId
+    -- | Generate a globally-unique session ID.
+    --
+    -- See 'randomSessionId' for a good default implementation if
+    -- the underlying monad @m@ supports IO.
+    generateAdminSessionId :: m SessionId
   }
 
 adminToSessionImplementation ::
@@ -119,7 +127,7 @@ adminToSessionImplementation adminImpl =
     { implSendRequest = adminImpl.sendAdminRequest,
       implReceiveResponse = adminImpl.receiveAdminResponse,
       implGenerateSessionId = adminImpl.generateAdminSessionId,
-      implMakeRequestId = MkAdminRequestId
+      implMakeRequestId = AdminRequestId
     }
 
 -- | Open an admin session, and run an action with a handle to that session.
@@ -155,14 +163,27 @@ withSession ::
   (AdminSession node m -> m b) ->
   m b
 withSession self leader impl f = do
-  Session.withSession self leader (adminToSessionImplementation impl) (f . MkAdminSession)
+  Session.withSession self leader (adminToSessionImplementation impl) (f . AdminSession)
 
 -- | Handle to an open admin session. See 'withSession'.
-newtype AdminSession node m = MkAdminSession (Session AdminRequestId node (AdminCommand node) (AdminCommandResult node) m)
+newtype AdminSession node m = AdminSession (Session AdminRequestId node (AdminCommand node) (AdminCommandResult node) m)
+
+-- | Read the current session ID. This helper can be useful if you need
+-- to pin information to the current client
+sessionId :: AdminSession node m -> SessionId
+sessionId (AdminSession session) = Session.sessionId session
 
 -- | Returns the smallest unacknowledged 'SequenceNum' for outstanding requests.
 lowestUnacknowledgedSequenceNum :: (MonadSTM m) => AdminSession node m -> STM m SequenceNum
-lowestUnacknowledgedSequenceNum (MkAdminSession session) = Session.lowestUnacknowledgedSequenceNum session
+lowestUnacknowledgedSequenceNum (AdminSession session) = Session.lowestUnacknowledgedSequenceNum session
+
+-- | Force-set a leader to this session.
+--
+-- This should only be used in case no leader is known by any of the
+-- cluster nodes, for example to try another node after 'sendRequest'
+-- returned 'NoKnownLeader'.
+setLeader :: (MonadSTM m) => AdminSession node m -> node -> m ()
+setLeader (AdminSession session) = Session.setLeader session
 
 -- | Create a request to run an administrative command.
 --
@@ -172,7 +193,7 @@ newRequest ::
   AdminSession node m ->
   AdminCommand node ->
   m (AdminRequest node)
-newRequest (MkAdminSession session) command =
+newRequest (AdminSession session) command =
   Session.newRequest session (RequestPayload command)
 
 -- | Command that a node join a Raft cluster.
@@ -229,7 +250,7 @@ sendRequest ::
         SessionError
         (AdminCommandResult node)
     )
-sendRequest (MkAdminSession session) =
+sendRequest (AdminSession session) =
   Session.sendRequest
-    (\(MkAdminRequestId _ seqNum) -> seqNum)
+    (\(AdminRequestId _ seqNum) -> seqNum)
     session

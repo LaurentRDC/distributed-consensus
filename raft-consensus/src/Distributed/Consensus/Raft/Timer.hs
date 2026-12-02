@@ -31,7 +31,7 @@ import System.Random (UniformRange)
 --
 -- If the action throws an exception, the exception will be thrown
 -- in the thread that created the timer with 'newTimer'.
-data Timer m = MkTimer
+data Timer m = Timer
   { _action :: m (),
     -- Normally we would use an IORef (Maybe _) here,
     -- but 'io-classes' doesn't support IORef
@@ -57,17 +57,17 @@ newtype Microseconds = Microseconds Int32
 instance UniformRange Microseconds -- via Generic
 
 newTimer :: (MonadMVar m) => m () -> m (Timer m)
-newTimer a = MkTimer a <$> newEmptyMVar
+newTimer a = Timer a <$> newEmptyMVar
 
 resetTimer ::
   (MonadAsync m, MonadMask m, MonadFork m, MonadMVar m, MonadDelay m) =>
   Microseconds -> Timer m -> m ()
-resetTimer (Microseconds delay) timer@(MkTimer a h) = do
+resetTimer (Microseconds delay) timer@(Timer a h) = do
   cancelTimer timer
   thread <- async (threadDelay (fromIntegral delay) >> a)
   link thread -- can't be too careful
   putMVar h thread
 
 cancelTimer :: (MonadMVar m, MonadAsync m) => Timer m -> m ()
-cancelTimer (MkTimer _ h) =
+cancelTimer (Timer _ h) =
   tryTakeMVar h >>= traverse_ cancel

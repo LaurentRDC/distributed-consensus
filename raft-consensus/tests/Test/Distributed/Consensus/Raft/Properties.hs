@@ -194,7 +194,7 @@ allAcceptedCommandReceiveResponseProperty = go
   where
     go = void $ whenever commandReceived $ \(_, reqId, _) ->
       let thisCommandResponded =
-            commandResponded >>= \(_, MkCommandResponse _result' reqId') ->
+            commandResponded >>= \(_, CommandResponse _result' reqId') ->
               predicate $ \_ -> unless (reqId == reqId') Nothing
        in eventually thisCommandResponded <?> "Never received a response for " <> Text.show reqId
 
@@ -262,7 +262,7 @@ allAdminRequestToLeaveComplete =
         <> " to leave a cluster did not result in new cluster membership"
 
 data NodeIndexes
-  = MkNodeIndexes
+  = NodeIndexes
       -- | Last applied index
       !LogIndex
       -- | Commit index
@@ -279,7 +279,7 @@ indexRelationshipProperty = go mempty <?> "index relationship did not hold"
     checkState node acc =
       case Map.lookup node acc of
         Nothing -> assert "Incomplete state" False
-        Just (MkNodeIndexes lastApplied committed lastIndex) -> do
+        Just (NodeIndexes lastApplied committed lastIndex) -> do
           assert "last_applied_index <= commit_index violated" (lastApplied <= committed)
           assert "commit_index <= last_index violated" (committed <= lastIndex)
     go acc =
@@ -290,8 +290,8 @@ indexRelationshipProperty = go mempty <?> "index relationship did not hold"
               let newAcc =
                     Map.alter
                       ( \case
-                          Nothing -> Just (MkNodeIndexes lastApplied 0 0)
-                          Just (MkNodeIndexes _ y z) -> Just (MkNodeIndexes lastApplied y z)
+                          Nothing -> Just (NodeIndexes lastApplied 0 0)
+                          Just (NodeIndexes _ y z) -> Just (NodeIndexes lastApplied y z)
                       )
                       node
                       acc
@@ -301,8 +301,8 @@ indexRelationshipProperty = go mempty <?> "index relationship did not hold"
               let newAcc =
                     Map.alter
                       ( \case
-                          Nothing -> Just (MkNodeIndexes 0 commitIndex 0)
-                          Just (MkNodeIndexes x _ z) -> Just (MkNodeIndexes x commitIndex z)
+                          Nothing -> Just (NodeIndexes 0 commitIndex 0)
+                          Just (NodeIndexes x _ z) -> Just (NodeIndexes x commitIndex z)
                       )
                       node
                       acc
@@ -312,8 +312,8 @@ indexRelationshipProperty = go mempty <?> "index relationship did not hold"
               let newAcc =
                     Map.alter
                       ( \case
-                          Nothing -> Just (MkNodeIndexes 0 0 lastLogIndex)
-                          Just (MkNodeIndexes x y _) -> Just (MkNodeIndexes x y lastLogIndex)
+                          Nothing -> Just (NodeIndexes 0 0 lastLogIndex)
+                          Just (NodeIndexes x y _) -> Just (NodeIndexes x y lastLogIndex)
                       )
                       node
                       acc
@@ -438,7 +438,7 @@ leaderAppendOnlyProperty = go mempty mempty <?> "A leader overwrite or deleted a
             _ -> go lastIx leaders
         )
 
-data NodeLog = MkNodeLog !LogIndex !(Map LogIndex Term)
+data NodeLog = NodeLog !LogIndex !(Map LogIndex Term)
 
 data Committed
   = NothingCommitted
@@ -454,11 +454,11 @@ leaderCompletenessProperty = go mempty NothingCommitted <?> "A leader is missing
             LogEntryAppended (EventContext _ n) t ix _ ->
               go (Map.alter (Just . appendEntry ix t . fromMaybe emptyNodeLog) n logs) committed
             LastLogIndexChangedTo (EventContext _ n) ix ->
-              go (Map.adjust (\(MkNodeLog _ runs) -> MkNodeLog ix runs) n logs) committed
+              go (Map.adjust (\(NodeLog _ runs) -> NodeLog ix runs) n logs) committed
             SnapshotApplied (EventContext _ n) (SnapshotMetadata ix t) -> do
-              let update l@(MkNodeLog lastIx runs)
+              let update l@(NodeLog lastIx runs)
                     | termAt ix l == Just t = l
-                    | otherwise = MkNodeLog (max ix lastIx) (Map.insert ix t (Map.dropWhileAntitone (<= ix) runs))
+                    | otherwise = NodeLog (max ix lastIx) (Map.insert ix t (Map.dropWhileAntitone (<= ix) runs))
                in go (Map.alter (Just . update . fromMaybe emptyNodeLog) n logs) committed
             CommitIndexIncreasedTo (EventContext _ n) c
               | Just t <- Map.lookup n logs >>= termAt c -> case committed of
@@ -472,7 +472,7 @@ leaderCompletenessProperty = go mempty NothingCommitted <?> "A leader is missing
                 NothingCommitted -> pure ()
                 Committed c t -> do
                   let nodeLog = Map.findWithDefault emptyNodeLog n logs
-                      MkNodeLog lastIx _ = nodeLog
+                      NodeLog lastIx _ = nodeLog
 
                   assert ("Incongruent last index for leader of term " <> Text.show term) (lastIx >= c)
 
@@ -483,12 +483,12 @@ leaderCompletenessProperty = go mempty NothingCommitted <?> "A leader is missing
             _ -> go logs committed
         )
       where
-        emptyNodeLog = MkNodeLog 0 mempty
+        emptyNodeLog = NodeLog 0 mempty
 
-        appendEntry !ix !t (MkNodeLog _ runs) =
+        appendEntry !ix !t (NodeLog _ runs) =
           let kept = Map.takeWhileAntitone (< ix) runs
-           in MkNodeLog ix $ case Map.lookupMax kept of
+           in NodeLog ix $ case Map.lookupMax kept of
                 Just (_, t') | t' == t -> kept
                 _ -> Map.insert ix t kept
 
-        termAt ix (MkNodeLog _ runs) = snd <$> Map.lookupLE ix runs
+        termAt ix (NodeLog _ runs) = snd <$> Map.lookupLE ix runs

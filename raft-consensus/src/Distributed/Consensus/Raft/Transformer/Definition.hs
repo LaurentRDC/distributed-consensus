@@ -133,7 +133,7 @@ data ClusterState node
     InCluster (Set node)
 
 data FollowerState
-  = MkFollowerState
+  = FollowerState
   { _nextIndex :: !LogIndex,
     _matchIndex :: !LogIndex,
     -- | Whether the follower has acked at least an @AppendEntries@ in this term.
@@ -143,9 +143,9 @@ data FollowerState
   }
 
 newFollowerState :: LogIndex -> FollowerState
-newFollowerState next = MkFollowerState next 0 False
+newFollowerState next = FollowerState next 0 False
 
-data RaftState entry node result state = MkRaftState
+data RaftState entry node result state = RaftState
   { _role :: !Role,
     _term :: !Term,
     _clusterConfiguration :: !(ClusterConfiguration node),
@@ -183,7 +183,7 @@ data RaftState entry node result state = MkRaftState
 
 -- | A pending read-only request isn't part of the
 -- log, so we need a little bit of extra metadata
-data PendingRead node result state = MkPendingRead
+data PendingRead node result state = PendingRead
   { _pendingReadTerm :: !Term,
     _pendingReadLogIndex :: !LogIndex,
     _pendingReadClient :: !node,
@@ -209,7 +209,7 @@ initialRaftState ::
   state ->
   RaftState entry node result state
 initialRaftState initRole seed clusterConf initialState =
-  MkRaftState
+  RaftState
     { _role = initRole,
       _term = initialTerm,
       _clusterConfiguration = Simple clusterConf,
@@ -236,15 +236,15 @@ initialRaftState initRole seed clusterConf initialState =
 -- including metadata necessary to update the state
 -- once the write has completed
 data PersistenceBatch entry node
-  = MkPersistenceBatch
+  = PersistenceBatch
   { pbTerm :: !Term,
     pbEdgeLogIndex :: !LogIndex,
     pbEntries :: ![(Term, LogIndex, LogEntry entry node)]
   }
 
 instance Semigroup (PersistenceBatch entry node) where
-  (MkPersistenceBatch _ _ e1) <> MkPersistenceBatch t2 l2 e2 =
-    MkPersistenceBatch t2 l2 (e1 <> e2)
+  (PersistenceBatch _ _ e1) <> PersistenceBatch t2 l2 e2 =
+    PersistenceBatch t2 l2 (e1 <> e2)
 
 runRaftT ::
   ( Ord node,
@@ -269,7 +269,7 @@ runRaftT config startingState internalState impl f = do
   fst
     <$> evalRWST
       f
-      ( MkRaftEnv
+      ( RaftEnv
           { _configuration = config,
             _implementation = impl,
             _eventQueue = queue,
@@ -282,7 +282,7 @@ runRaftT config startingState internalState impl f = do
       (initialRaftState initRole (randomSeed config) members internalState)
 
 data RaftEnv entry node result state m
-  = MkRaftEnv
+  = RaftEnv
   { _configuration :: !(Config node),
     _implementation :: !(Implementation entry node result state m),
     _eventQueue :: TQueue m (Event entry node result state),
@@ -304,7 +304,7 @@ simpleConfig :: (MonadIO m) => node -> m (Config node)
 simpleConfig node = do
   seed <- randomIO
   pure $
-    MkConfig
+    Config
       { nodeId = node,
         electionTimeoutRange = (1_000_000, 2_000_000),
         heartBeatTimeout = 100_000,
@@ -317,7 +317,7 @@ simpleConfig node = do
 -- You should use 'simpleConfig' if you don't have strong opinions
 -- on the configuration values.
 data Config node
-  = MkConfig
+  = Config
   { -- | Identification for the node
     nodeId :: !node,
     -- | Inclusive range of election timeouts. The actual election timeout will be

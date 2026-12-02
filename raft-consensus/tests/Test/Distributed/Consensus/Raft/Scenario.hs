@@ -112,12 +112,12 @@ commandResponded = predicate $ \case
 
 joinClusterCommandReceived :: Predicate (RaftTrace entry node result state) (EventContext node)
 joinClusterCommandReceived = predicate $ \case
-  (AdminRequestReceived ctx (MkRequest _ _ _ (RequestPayload (JoinCluster _)))) -> Just ctx
+  (AdminRequestReceived ctx (Request _ _ _ (RequestPayload (JoinCluster _)))) -> Just ctx
   _ -> Nothing
 
 leaveClusterCommandReceived :: Predicate (RaftTrace entry node result state) (EventContext node)
 leaveClusterCommandReceived = predicate $ \case
-  (AdminRequestReceived ctx (MkRequest _ _ _ (RequestPayload LeaveCluster))) -> Just ctx
+  (AdminRequestReceived ctx (Request _ _ _ (RequestPayload LeaveCluster))) -> Just ctx
   _ -> Nothing
 
 joinedCluster :: Predicate (RaftTrace entry node result state) (EventContext node)

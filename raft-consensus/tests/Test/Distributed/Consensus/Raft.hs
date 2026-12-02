@@ -65,7 +65,7 @@ import Distributed.Consensus.Raft.Admin
     AdminResponse,
     AdminSession,
     Microseconds,
-    sessionId,
+    SessionId (..),
   )
 import qualified Distributed.Consensus.Raft.Admin as Admin
 import Distributed.Consensus.Raft.Client
@@ -312,9 +312,9 @@ propClusterWith printTrace updateExplorationOptions faultInjection raceOrNot =
               attempt req knownNodes retryBudget 0 >>= \case
                 Just result -> do
                   end <- getMonotonicTimeNSec
-                  traceM (MkRaftClientTrace clientNode (Linearizable.MkEvent start end (command, Just result)))
+                  traceM (RaftClientTrace clientNode (Linearizable.Event start end (command, Just result)))
                 Nothing ->
-                  traceM (MkRaftClientTrace clientNode (Linearizable.MkEvent start maxBound (command, Nothing @Result)))
+                  traceM (RaftClientTrace clientNode (Linearizable.Event start maxBound (command, Nothing @Result)))
               go knownNodes rest
               where
                 attempt payload nodeSet remaining target = do
@@ -429,7 +429,7 @@ data TestFault = TestFault deriving (Show)
 instance Exception TestFault
 
 data Server s
-  = MkServer
+  = Server
   { sConfig :: Config Node,
     sSpec :: Implementation Command Node Result State (IOSim s),
     sFaultInjector :: TVar (IOSim s) (Maybe (ThreadId (IOSim s))) -> IOSim s ()
@@ -547,7 +547,7 @@ type Mailbox s m = IntMap (TQueue (IOSim s) m)
 type TopologyConstraints s = TVar (IOSim s) (Map Node (Set Node))
 
 data NetworkFabric s
-  = MkNetworkFabric
+  = NetworkFabric
   { rpcMailbox :: Mailbox s (RPC Command Node State),
     rpcResultsMailbox :: Mailbox s (RPCResult Node Result),
     requestsMailbox :: Mailbox s (ClientRequest Command Node),
@@ -565,7 +565,7 @@ data NetworkFabric s
   }
 
 data Environment s
-  = MkResources
+  = Resources
   { networkFabric :: NetworkFabric s,
     logPersistence :: IntMap (TVar (IOSim s) (Map LogIndex (Term, LogEntry Command Node))),
     votePersistence :: IntMap (TVar (IOSim s) (Map Term Node)),
@@ -576,8 +576,8 @@ data Environment s
 
 newEnvironment :: Set Node -> IOSim s (Environment s)
 newEnvironment nodes =
-  MkResources
-    <$> ( MkNetworkFabric
+  Resources
+    <$> ( NetworkFabric
             <$> newMailbox
             <*> newMailbox
             <*> newMailbox
@@ -601,9 +601,9 @@ newEnvironment nodes =
 
 mkServer :: (forall a. (Show a) => a -> a) -> Environment s -> Microseconds -> Microseconds -> Microseconds -> Double -> Word64 -> Node -> Server s
 mkServer debug resources hbto etolb etoub faultProb seed node =
-  MkServer
+  Server
     { sConfig =
-        MkConfig
+        Config
           { nodeId = node,
             electionTimeoutRange = (etolb, etoub),
             heartBeatTimeout = hbto,
@@ -662,7 +662,7 @@ faultInjector faultProb seed tidVar = go (mkStdGen64 seed)
       go nextGen
 
 data Harness s
-  = MkHarness
+  = Harness
   { clusterServers :: IntMap (Server s),
     loneServers :: IntMap (Server s, MVar (IOSim s) (), Microseconds, Microseconds),
     hClients :: IntMap (ClientImplementation Command Node Result (IOSim s)),
@@ -688,7 +688,7 @@ testHarness
 
     withAsync (networkPartitioner (networkFabric resources)) $ \_ ->
       withHarness
-        MkHarness
+        Harness
           { clusterServers =
               IntMap.fromList $
                 map (\(faultProb, serverSeed, n) -> (n, mkServer' faultProb serverSeed (fromIntegral n))) serverNodesWithMeta,
@@ -739,17 +739,17 @@ testHarness
           { sendClientRequest = send network.requestsMailbox network.topologyConstraints clientNode,
             receiveClientResponse =
               receive network.responsesMailbox clientNode,
-            generateClientSessionId = \node -> do
+            generateClientSessionId = do
               -- That's the simplest way I know how to introduce randomness in IOSim
               now <- getMonotonicTimeNSec
-              pure $ sessionId now $ fromIntegral node
+              pure $ SessionId now $ fromIntegral clientNode
           }
 
       adminSpec network =
         AdminImplementation
           { sendAdminRequest = send network.adminMailbox network.topologyConstraints adminNode,
             receiveAdminResponse = receive network.adminResponsesMailbox adminNode,
-            generateAdminSessionId = pure . sessionId maxBound . fromIntegral
+            generateAdminSessionId = pure $ SessionId maxBound (fromIntegral adminNode)
           }
 
       networkPartitioner network = go (mkStdGen64 pSeed)

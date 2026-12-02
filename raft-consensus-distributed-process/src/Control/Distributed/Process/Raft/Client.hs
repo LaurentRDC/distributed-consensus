@@ -6,7 +6,7 @@ module Control.Distributed.Process.Raft.Client
     ClientSession,
 
     -- ** Session information
-    Raft.Client.clientSessionId,
+    Raft.Client.sessionId,
     Raft.Client.lowestUnacknowledgedSequenceNum,
     Raft.Client.setLeader,
 
@@ -17,23 +17,8 @@ module Control.Distributed.Process.Raft.Client
     sendRequest,
     SessionError (..),
 
-    -- ** Configuration
-    ClientImplementation (..),
-
-    -- ** Messaging
-    ClientRequest,
-    Raft.Client.Request (..),
-    Raft.Client.RequestPayload (..),
-    Raft.Client.ClientResponse,
-    Raft.Client.Response (..),
-    Raft.Client.ResponsePayload (..),
-
     -- * Other exports
-    Raft.Client.SessionId,
-    sessionId,
-    Raft.Client.SequenceNum,
     Microseconds,
-    Raft.Client.ClientRequestId (..),
   )
 where
 
@@ -62,10 +47,8 @@ import Distributed.Consensus.Raft.Client
     Microseconds,
     SessionError (..),
     newRequest,
-    sessionId,
   )
 import Distributed.Consensus.Raft.Client qualified as Raft.Client
-import System.Random.Stateful (randomIO)
 
 -- | Open a client session, and run an action with a handle to this session.
 --
@@ -102,10 +85,7 @@ withSession clusterMember f = do
       ClientImplementation
         { sendClientRequest = (`nsendRemote` serverMailboxProcessName),
           receiveClientResponse = liftIO $ atomically $ readTQueue recvQueue,
-          generateClientSessionId =
-            const $
-              liftIO $
-                sessionId <$> randomIO <*> randomIO
+          generateClientSessionId = Raft.Client.randomSessionId
         }
 
 clientMailboxProcessName :: String

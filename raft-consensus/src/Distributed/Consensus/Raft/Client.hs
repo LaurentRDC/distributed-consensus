@@ -14,6 +14,9 @@
 -- by calling 'withSession', and all requests originate from the
 -- resulting 'ClientSession' handle.
 --
+-- This module is intended to be imported qualified; its exports
+-- clash with the exports of "Distributed.Consensus.Raft.Admin".
+--
 -- Try to keep sessions open as long as possible -- ideally for the length
 -- of a client's lifetime.
 --
@@ -25,7 +28,7 @@ module Distributed.Consensus.Raft.Client
     ClientSession,
 
     -- ** Session information
-    clientSessionId,
+    sessionId,
     lowestUnacknowledgedSequenceNum,
     setLeader,
 
@@ -38,6 +41,7 @@ module Distributed.Consensus.Raft.Client
 
     -- ** Configuration
     ClientImplementation (..),
+    randomSessionId,
 
     -- ** Messaging
     ClientRequest,
@@ -48,8 +52,7 @@ module Distributed.Consensus.Raft.Client
     ResponsePayload (..),
 
     -- * Other exports
-    SessionId,
-    sessionId,
+    SessionId (..),
     SequenceNum,
     Microseconds,
     ClientRequestId (..),
@@ -69,8 +72,7 @@ import Distributed.Consensus.Raft.Domain.Client
     ClientRequestId (..),
     ClientResponse,
     SequenceNum,
-    SessionId,
-    sessionId,
+    SessionId (..),
   )
 import Distributed.Consensus.Raft.Session
   ( Request (..),
@@ -80,6 +82,7 @@ import Distributed.Consensus.Raft.Session
     Session,
     SessionError (..),
     SessionImplementation (..),
+    randomSessionId,
   )
 import qualified Distributed.Consensus.Raft.Session as Session
 import Distributed.Consensus.Raft.Timer (Microseconds)
@@ -97,9 +100,11 @@ data ClientImplementation entry node result m = ClientImplementation
     -- | Receive the next response, from any node. This should block until
     -- a response is available.
     receiveClientResponse :: m (ClientResponse node result),
-    -- | Generate a globally-unique session ID, typically from
-    -- two random words using 'sessionId'.
-    generateClientSessionId :: node -> m SessionId
+    -- | Generate a globally-unique session ID.
+    --
+    -- See 'randomSessionId' for a good default implementation if
+    -- the underlying monad @m@ supports IO.
+    generateClientSessionId :: m SessionId
   }
 
 clientToSessionImplementation ::
@@ -115,7 +120,7 @@ clientToSessionImplementation clientImpl =
     { implSendRequest = clientImpl.sendClientRequest,
       implReceiveResponse = clientImpl.receiveClientResponse,
       implGenerateSessionId = clientImpl.generateClientSessionId,
-      implMakeRequestId = MkClientRequestId
+      implMakeRequestId = ClientRequestId
     }
 
 -- | Open a client session, and run an action with with a handle
@@ -156,20 +161,20 @@ withSession ::
   (ClientSession entry node result m -> m a) ->
   m a
 withSession self leader impl f =
-  Session.withSession self leader (clientToSessionImplementation impl) (f . MkClientSession)
+  Session.withSession self leader (clientToSessionImplementation impl) (f . ClientSession)
 
 -- | Handle to an open client session. See 'withSession'.
 newtype ClientSession entry node result m
-  = MkClientSession (Session ClientRequestId node entry result m)
+  = ClientSession (Session ClientRequestId node entry result m)
 
 -- | Read the current session ID. This helper can be useful if you need
 -- to pin information to the current client
-clientSessionId :: ClientSession entry node result m -> SessionId
-clientSessionId (MkClientSession session) = Session.sessionId session
+sessionId :: ClientSession entry node result m -> SessionId
+sessionId (ClientSession session) = Session.sessionId session
 
 -- | Returns the smallest unacknowledged 'SequenceNum' for outstanding requests.
 lowestUnacknowledgedSequenceNum :: (MonadSTM m) => ClientSession entry node result m -> STM m SequenceNum
-lowestUnacknowledgedSequenceNum (MkClientSession session) = Session.lowestUnacknowledgedSequenceNum session
+lowestUnacknowledgedSequenceNum (ClientSession session) = Session.lowestUnacknowledgedSequenceNum session
 
 -- | Force-set a leader to this session.
 --
@@ -177,7 +182,7 @@ lowestUnacknowledgedSequenceNum (MkClientSession session) = Session.lowestUnackn
 -- cluster nodes, for example to try another node after 'sendRequest'
 -- returned 'NoKnownLeader'.
 setLeader :: (MonadSTM m) => ClientSession entry node result m -> node -> m ()
-setLeader (MkClientSession session) = Session.setLeader session
+setLeader (ClientSession session) = Session.setLeader session
 
 -- | Create a request to apply an entry to the replicated state machine.
 --
@@ -189,7 +194,7 @@ newRequest ::
   ClientSession entry node result m ->
   entry ->
   m (ClientRequest entry node)
-newRequest (MkClientSession session) payload =
+newRequest (ClientSession session) payload =
   Session.newRequest session (RequestPayload payload)
 
 -- | Send a client request to a Raft cluster, and wait for its result.
@@ -225,9 +230,9 @@ sendRequest ::
         SessionError
         result
     )
-sendRequest (MkClientSession session) timeout =
+sendRequest (ClientSession session) timeout =
   Session.sendRequest
-    (\(MkClientRequestId _ seqNum) -> seqNum)
+    (\(ClientRequestId _ seqNum) -> seqNum)
     session
     timeout
     Nothing -- clients always send requests to the leader

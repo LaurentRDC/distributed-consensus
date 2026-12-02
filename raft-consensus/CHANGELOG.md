@@ -6,6 +6,9 @@
 
 * Uniform data modeling for all remote procedure-calls. In particular, vote requests and results now have
   their own record types (`RequestVote` and `RequestVoteResult`).
+* Client and admin interfaces are now session-based: use `withSession` and `sendRequest`.
+* Data constructors no longer have a `Mk` prefix.
+* `SessionId` and the types needed to serialize requests and responses are now exported.
 
 ## 0.1.1.0 -- 2026-11-30
 

@@ -16,10 +16,10 @@ import Distributed.Consensus.Raft.Client
   ( ClientImplementation (..),
     Request (..),
     Response (..),
+    SessionId (..),
     lowestUnacknowledgedSequenceNum,
     newRequest,
     sendClientRequest,
-    sessionId,
   )
 import qualified Distributed.Consensus.Raft.Client as Client
 import Test.Tasty (TestTree, testGroup)
@@ -63,11 +63,11 @@ testPropClientOutstanding =
           inbox <- newTQueueIO
           let impl =
                 ClientImplementation
-                  { sendClientRequest = \leader (MkRequest reqId _ _ _) ->
+                  { sendClientRequest = \leader (Request reqId _ _ _) ->
                       atomically $
-                        writeTQueue inbox (MkResponse reqId (Just leader) (ResponsePayload ())),
+                        writeTQueue inbox (Response reqId (Just leader) (ResponsePayload ())),
                     receiveClientResponse = atomically (readTQueue inbox),
-                    generateClientSessionId = \_ -> pure (sessionId 0 0)
+                    generateClientSessionId = pure (SessionId 0 0)
                   }
           Client.withSession (0 :: Int) 0 impl $ \session -> do
             requests <- replicateM n (newRequest session ())
@@ -104,11 +104,11 @@ testPropAdminOutstanding =
           inbox <- newTQueueIO
           let impl =
                 AdminImplementation
-                  { sendAdminRequest = \leader (MkRequest reqId _ _ _) ->
+                  { sendAdminRequest = \leader (Request reqId _ _ _) ->
                       atomically $
-                        writeTQueue inbox (MkResponse reqId (Just leader) (ResponsePayload $ Admin.ClusterConfigurationIs (Simple mempty))),
+                        writeTQueue inbox (Response reqId (Just leader) (ResponsePayload $ Admin.ClusterConfigurationIs (Simple mempty))),
                     receiveAdminResponse = atomically (readTQueue inbox),
-                    generateAdminSessionId = \_ -> pure (sessionId 0 0)
+                    generateAdminSessionId = pure (SessionId 0 0)
                   }
           Admin.withSession (0 :: Int) 0 impl $ \session -> do
             requests <- replicateM n (Admin.getClusterConfiguration session)

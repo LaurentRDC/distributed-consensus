@@ -55,8 +55,8 @@
 --    A separate package @raft-consensus-wal@ is provided in case you wish to use
 --    a write-ahead log from the @wal@ package.
 --
--- Once this is done, you are ready to start individual nodes of your cluster using 'runRaftServer'
--- or 'withRaftServer'.
+-- These pieces are bundled in an 'Implementation'. Once this is done, you are ready to start individual
+-- nodes of your cluster using 'runRaftServer' or 'withRaftServer'.
 --
 -- === How does one interact with a @raft-consensus@-based cluster?
 --
@@ -99,7 +99,7 @@ module Distributed.Consensus.Raft
     Persistence (..),
     ephemeralPersistence,
 
-    -- ** State machien modeling
+    -- ** State machine modeling
     StateMachineStep (..),
     runStateMachineStep,
 
@@ -122,13 +122,14 @@ module Distributed.Consensus.Raft
     LogEntry (..),
     Term,
     Role (..),
-    ClientRequestId,
+    ClientRequestId (..),
     ClusterConfiguration (..),
     LogIndex,
     ReadOnlySequenceNum,
     Snapshot (..),
     SnapshotMetadata (..),
-    SessionId,
+    SessionId (..),
+    SequenceNum,
 
     -- ** Messaging
     Request (..),
@@ -136,6 +137,15 @@ module Distributed.Consensus.Raft
     Response (..),
     ResponsePayload (..),
     SessionError (..),
+    ClientRequest,
+    ClientResponse,
+
+    -- ** Administration
+    AdminRequest,
+    AdminResponse,
+    AdminRequestId (..),
+    AdminCommand (..),
+    AdminCommandResult (..),
 
     -- ** Event tracing
     Event (..),
@@ -151,19 +161,27 @@ import Control.Monad.Class.MonadFork (MonadFork)
 import Control.Monad.Class.MonadThrow (MonadMask)
 import Control.Monad.Class.MonadTimer (MonadDelay)
 import Distributed.Consensus.Raft.Algorithm (server)
-import Distributed.Consensus.Raft.Client (ClientRequestId)
 import Distributed.Consensus.Raft.Domain
   ( ClusterConfiguration (..),
     LogIndex,
     ReadOnlySequenceNum,
     Role (..),
-    SessionId,
+    SequenceNum,
+    SessionId (..),
     Snapshot (..),
     SnapshotMetadata (..),
     StateMachineStep (..),
     Term,
     runStateMachineStep,
   )
+import Distributed.Consensus.Raft.Domain.Admin
+  ( AdminCommand (..),
+    AdminCommandResult (..),
+    AdminRequest,
+    AdminRequestId (..),
+    AdminResponse,
+  )
+import Distributed.Consensus.Raft.Domain.Client (ClientRequest, ClientRequestId (..), ClientResponse)
 import Distributed.Consensus.Raft.Implementation
   ( AppendEntries (..),
     AppendEntriesResult (..),

@@ -31,6 +31,7 @@ module Distributed.Consensus.Raft.Session
 
     -- ** Configuration
     SessionImplementation (..),
+    randomSessionId,
 
     -- ** Messaging
     Request (..),
@@ -68,6 +69,7 @@ import Control.Monad.Class.MonadAsync (MonadAsync, link, withAsync)
 import Control.Monad.Class.MonadFork (MonadFork)
 import Control.Monad.Class.MonadThrow (MonadMask, bracket)
 import Control.Monad.Class.MonadTimer (MonadTimer, registerDelay, threadDelay)
+import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.Foldable (traverse_)
 import Data.Functor ((<&>))
 import Data.Map.Strict (Map)
@@ -79,15 +81,20 @@ import Distributed.Consensus.Raft.Domain (SequenceNum, SessionId)
 import Distributed.Consensus.Raft.Messaging (Request (..), RequestPayload (..), Response (..), ResponsePayload (..))
 import qualified Distributed.Consensus.Raft.Messaging as Messaging
 import Distributed.Consensus.Raft.Timer (Microseconds)
+import System.Random.Stateful (globalStdGen, uniformM)
 
 -- | Implementation of communication between a session and a cluster.
 data SessionImplementation id node request response m = SessionImplementation
   { implSendRequest :: node -> Request id node request -> m (),
     implReceiveResponse :: m (Response id node response),
     -- | Generate a globally-unique session ID.
-    implGenerateSessionId :: node -> m SessionId,
+    implGenerateSessionId :: m SessionId,
     implMakeRequestId :: SessionId -> SequenceNum -> id
   }
+
+-- | Generate a random 'SessionId'
+randomSessionId :: (MonadIO m) => m SessionId
+randomSessionId = liftIO $ uniformM globalStdGen
 
 -- | Open a session, and run an action with a handle
 -- to this session (of type 'Session').
@@ -111,9 +118,9 @@ withSession ::
   m a
 withSession self mLeader impl f = do
   session <-
-    MkSession self
+    Session self
       <$> newTVarIO mLeader
-      <*> implGenerateSessionId impl self
+      <*> implGenerateSessionId impl
       <*> newTVarIO 0
       <*> newTVarIO mempty
       <*> pure impl
@@ -142,7 +149,7 @@ withSession self mLeader impl f = do
       f session
 
 data Session id node request response m
-  = MkSession
+  = Session
   { node :: !node,
     leader :: !(TVar m node),
     -- TODO: keep track of all nodes ever contacted, in case
@@ -183,7 +190,7 @@ newRequest session payload = do
     (nextSeqNum,) <$> lowestUnacknowledgedSequenceNum session
 
   pure $
-    MkRequest
+    Request
       { requestId = session.implementation.implMakeRequestId (sessionId session) seqNum,
         requestOriginator = node session,
         requestOldestOutstanding = oldestOutstanding,
@@ -222,7 +229,7 @@ sendRequest ::
   Maybe node ->
   Request id node request ->
   m (Either SessionError response)
-sendRequest getSeqNum session timeout mContact req@(MkRequest reqId _ _ _) =
+sendRequest getSeqNum session timeout mContact req@(Request reqId _ _ _) =
   exchange session timeout mContact req >>= \case
     Right (_, ResponsePayload resp) -> Right resp <$ atomically acknowledge
     Right _ -> pure $ Left UnexpectedResponse
@@ -255,7 +262,7 @@ exchange ::
   Maybe node ->
   Request id node request ->
   m (Either SessionError (Maybe node, ResponsePayload response))
-exchange session timeout mContact req@(MkRequest reqId _ _ _) = do
+exchange session timeout mContact req@(Request reqId _ _ _) = do
   expired <- registerDelay (fromIntegral timeout)
 
   let attempt contact =
@@ -272,16 +279,16 @@ exchange session timeout mContact req@(MkRequest reqId _ _ _) = do
           >>= traverse updateLeader
           >>= \case
             Nothing -> pure $ Left Timeout
-            Just (MkResponse _ (Just _) NotLeader) ->
+            Just (Response _ (Just _) NotLeader) ->
               readTVarIO expired >>= \case
                 True -> pure $ Left Timeout
                 False -> attempt Nothing -- leader will have been updated by 'updateLeader'
-            Just (MkResponse _ Nothing NotLeader) -> pure $ Left NoKnownLeader
-            Just (MkResponse _ mLeader payload) -> pure $ Right (mLeader, payload)
+            Just (Response _ Nothing NotLeader) -> pure $ Left NoKnownLeader
+            Just (Response _ mLeader payload) -> pure $ Right (mLeader, payload)
 
   attempt mContact
   where
-    updateLeader resp@(MkResponse _ mClusterLeader _) =
+    updateLeader resp@(Response _ mClusterLeader _) =
       resp <$ traverse_ (atomically . writeTVar (leader session)) mClusterLeader
 
     register = atomically $ do

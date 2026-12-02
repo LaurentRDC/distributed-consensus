@@ -291,7 +291,7 @@ applyEntry entryTerm entryIndex (LogEntryCommand (Command reqId entry)) = do
 
         pure result
 
-  pure $ Just (MkCommandResponse result reqId)
+  pure $ Just (CommandResponse result reqId)
 applyEntry _entryTerm _entryIndex LogEntryLeaderChange = pure Nothing
 applyEntry _entryTerm _entryIndex (LogEntryMembershipChange clusterConf) = do
   setClusterMembership clusterConf
@@ -415,7 +415,7 @@ applyCommittedEntries = do
       let resultsByReqId =
             results
               & Foldable.toList
-              & map (\(MkCommandResponse result reqId) -> (reqId, NonEmpty.singleton result))
+              & map (\(CommandResponse result reqId) -> (reqId, NonEmpty.singleton result))
               & Map.fromListWith (<>)
               & Map.map NonEmpty.reverse -- Necessary because 'fromListWith' reverses order of applied commands
       for_ (Map.toList resultsByReqId) $ \(reqId, responses) ->
@@ -428,13 +428,13 @@ applyCommittedEntries = do
                 runSend $
                   sendClientResponse
                     requester
-                    ( MkResponse
+                    ( Response
                         { responseRequestId = reqId,
                           responseClusterLeader = Just leaderId,
                           responsePayload = ResponsePayload response
                         }
                     )
-                trace (`CommandResultResponded` MkCommandResponse response reqId)
+                trace (`CommandResultResponded` CommandResponse response reqId)
               currentClientRequests %= Map.delete reqId
 
     view configuration <&> maxLogLength >>= \case
@@ -522,7 +522,7 @@ acceptClientRequests requests = do
   s <- self
   -- TODO: handle lowestOutstandingSeqNum, clearing session state related to
   --       older requests
-  forMaybeM requests $ \(MkRequest clientReqId clientId _lowestOutstandingSeqNum payload) -> do
+  forMaybeM requests $ \(Request clientReqId clientId _lowestOutstandingSeqNum payload) -> do
     case payload of
       -- TODO: handle session control messages
       Heartbeat ->
@@ -530,7 +530,7 @@ acceptClientRequests requests = do
         runSend
           ( sendClientResponse
               clientId
-              (MkResponse clientReqId (Just s) HeartbeatEcho)
+              (Response clientReqId (Just s) HeartbeatEcho)
           )
           $> Nothing
       RequestPayload entry -> do
@@ -544,7 +544,7 @@ acceptClientRequests requests = do
             pendingReadRequests
               %= Map.insert
                 clientReqId
-                ( MkPendingRead
+                ( PendingRead
                     { _pendingReadTerm = ourTerm,
                       _pendingReadLogIndex = ci,
                       _pendingReadClient = clientId,
@@ -652,14 +652,14 @@ serveReadOnlyQueries = whenRole Leader $ do
     runSend $
       sendClientResponse
         (request ^. pendingReadClient)
-        ( MkResponse
+        ( Response
             { responseRequestId = reqId,
               responseClusterLeader = Just leaderId,
               responsePayload = ResponsePayload result
             }
         )
 
-    trace (`CommandResultResponded` MkCommandResponse result reqId)
+    trace (`CommandResultResponded` CommandResponse result reqId)
 
   pendingReadRequests .= notReady
 
@@ -720,7 +720,7 @@ appendLogEntries entries = do
   lift $
     atomically $
       writeTQueue writeQueue $
-        MkPersistenceBatch
+        PersistenceBatch
           ourTerm
           ( startingLogIndex
               + fromIntegral
@@ -876,7 +876,7 @@ leaderStepDown mNewLeader = whenRole Leader $ do
 
   clientReqs <- use currentClientRequests
   for_ (Map.toList clientReqs) $ \(reqId, requester) -> do
-    runSend $ sendClientResponse requester (MkResponse reqId mNewLeader NotLeader)
+    runSend $ sendClientResponse requester (Response reqId mNewLeader NotLeader)
 
   currentClientRequests .= mempty
 
@@ -885,7 +885,7 @@ leaderStepDown mNewLeader = whenRole Leader $ do
     runSend $
       sendClientResponse
         (request ^. pendingReadClient)
-        (MkResponse reqId mNewLeader NotLeader)
+        (Response reqId mNewLeader NotLeader)
 
   pendingReadRequests .= mempty
 

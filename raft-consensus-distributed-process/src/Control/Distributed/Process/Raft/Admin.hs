@@ -6,7 +6,9 @@ module Control.Distributed.Process.Raft.Admin
     AdminSession,
 
     -- ** Session information
+    Raft.Admin.sessionId,
     Raft.Admin.lowestUnacknowledgedSequenceNum,
+    Raft.Admin.setLeader,
 
     -- ** Creating commands
     leaveCluster,
@@ -18,21 +20,7 @@ module Control.Distributed.Process.Raft.Admin
     sendRequest,
     SessionError (..),
 
-    -- ** Configuration
-    AdminImplementation (..),
-
-    -- ** Messaging
-    AdminRequest,
-    Raft.Admin.Request (..),
-    Raft.Admin.RequestPayload (..),
-    Raft.Admin.AdminResponse,
-    Raft.Admin.Response (..),
-    Raft.Admin.ResponsePayload (..),
-
     -- * Other exports
-    Raft.Admin.SessionId,
-    sessionId,
-    Raft.Admin.SequenceNum,
     Microseconds,
     Raft.Admin.AdminCommand (..),
     AdminCommandResult (..),
@@ -63,10 +51,8 @@ import Distributed.Consensus.Raft.Admin
     AdminSession,
     Microseconds,
     SessionError (..),
-    sessionId,
   )
 import Distributed.Consensus.Raft.Admin qualified as Raft.Admin
-import System.Random (randomIO)
 
 -- | Open an admin session, and run an action with a handle to this session.
 --
@@ -100,10 +86,7 @@ withSession clusterMember f = do
       AdminImplementation
         { sendAdminRequest = (`nsendRemote` adminMailboxProcessName),
           receiveAdminResponse = liftIO $ atomically $ readTQueue recvQueue,
-          generateAdminSessionId =
-            const $
-              liftIO $
-                sessionId <$> randomIO <*> randomIO
+          generateAdminSessionId = Raft.Admin.randomSessionId
         }
 
 -- | This value needs to be kept in sync with 'Control.Distributed.Process.Raft'.
