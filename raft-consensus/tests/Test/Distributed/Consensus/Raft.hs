@@ -52,6 +52,7 @@ import Distributed.Consensus.Raft
     RPC,
     RPCResult,
     RaftTrace (..),
+    SessionError (..),
     Snapshot,
     Term,
     runRaftServer,
@@ -59,29 +60,21 @@ import Distributed.Consensus.Raft
 import qualified Distributed.Consensus.Raft as Raft
 import Distributed.Consensus.Raft.Admin
   ( AdminCommandResult (ClusterConfigurationIs),
-    AdminError (AdminNotLeader),
-    AdminImplementation
-      ( AdminImplementation,
-        receiveAdminResponse,
-        sendAdminRequest
-      ),
+    AdminImplementation (..),
     AdminRequest,
     AdminResponse,
     AdminSession,
     Microseconds,
     sessionId,
-    withAdminSession,
   )
 import qualified Distributed.Consensus.Raft.Admin as Admin
 import Distributed.Consensus.Raft.Client
-  ( ClientError (..),
-    ClientImplementation (..),
+  ( ClientImplementation (..),
     ClientRequest,
     ClientResponse,
     ClientSession,
     newRequest,
     sendClientRequest,
-    withClientSession,
   )
 import qualified Distributed.Consensus.Raft.Client as Client
 import System.Random (RandomGen, mkStdGen64, randomR, uniformR)
@@ -201,7 +194,7 @@ propClusterWith printTrace updateExplorationOptions faultInjection raceOrNot =
         race_
           (threadDelay (fromIntegral scenarioTimeUpperBound) >> fail "Possible infinite loop detected")
           ( do
-              withAdminSession harness.hAdminNode harness.hAdminSpec $ \adminSession ->
+              Admin.withSession harness.hAdminNode 0 harness.hAdminSpec $ \adminSession ->
                 -- Run servers until the clients are done interacting
                 withAsync (runServers harness adminSession) $ \_ -> do
                   withAsync (runClients harness scenarioInputs) $ \clients -> do
@@ -213,7 +206,7 @@ propClusterWith printTrace updateExplorationOptions faultInjection raceOrNot =
                               tryShutDown 0 = pure ()
                               tryShutDown attemptsLeft =
                                 Admin.shutDown adminSession
-                                  >>= Admin.sendAdminCommand adminSession scenarioInputs.electionTimeoutUpperBound node
+                                  >>= Admin.sendRequest adminSession scenarioInputs.electionTimeoutUpperBound (Just node)
                                   <&> void
                                   >>= either (const (tryShutDown (attemptsLeft - 1))) pure
                            in tryShutDown 3
@@ -265,11 +258,11 @@ propClusterWith printTrace updateExplorationOptions faultInjection raceOrNot =
 
                   threadDelay (fromIntegral waitToJoin)
                   untilJoined adminSession contact requestTimeout betweenAttempts node $
-                    Admin.joinCluster adminSession contact >>= Admin.sendAdminCommand adminSession maxBound node
+                    Admin.joinCluster adminSession contact >>= Admin.sendRequest adminSession maxBound (Just node)
 
                   threadDelay (fromIntegral waitToLeave)
                   untilLeft adminSession contact requestTimeout betweenAttempts node $
-                    Admin.leaveCluster adminSession >>= Admin.sendAdminCommand adminSession maxBound node
+                    Admin.leaveCluster adminSession >>= Admin.sendRequest adminSession maxBound (Just node)
 
                   putMVar isDone ()
               )
@@ -282,7 +275,7 @@ propClusterWith printTrace updateExplorationOptions faultInjection raceOrNot =
       IOSim s ()
     runClients harness scenarioInputs =
       forConcurrently_ (IntMap.toList harness.hClients) $ \(clientNode, clientImplementation) ->
-        withClientSession (fromIntegral clientNode) clientImplementation $ \runClientAction ->
+        Client.withSession (fromIntegral clientNode) 0 clientImplementation $ \runClientAction ->
           runClient
             (fromIntegral clientNode)
             runClientAction
@@ -326,22 +319,13 @@ propClusterWith printTrace updateExplorationOptions faultInjection raceOrNot =
               where
                 attempt payload nodeSet remaining target = do
                   threadDelay (fromIntegral clientRetryTick)
-                  sendClientRequest session maxTime target payload
+                  Client.sendRequest session maxTime payload
                     >>= \case
                       Left Timeout ->
                         giveUp $
                           "no response at all within "
                             <> show (toInteger maxTime)
                             <> " microseconds"
-                      -- Command needs to be retried but on another target
-                      (Left err@(Redirect otherNode))
-                        | remaining <= clientRetryTick ->
-                            giveUp $
-                              "retried for "
-                                <> show (toInteger retryBudget)
-                                <> " microseconds, last response was "
-                                <> show err
-                        | otherwise -> attempt payload (Set.insert otherNode nodeSet) (remaining - clientRetryTick) otherNode
                       (Left err@NoKnownLeader)
                         | remaining <= clientRetryTick ->
                             giveUp $
@@ -351,8 +335,9 @@ propClusterWith printTrace updateExplorationOptions faultInjection raceOrNot =
                                 <> show err
                         | otherwise -> case nextCandidate target nodeSet of
                             Nothing -> giveUp "No known nodes to query"
-                            Just candidate -> attempt payload nodeSet (remaining - clientRetryTick) candidate
-                      (Right (_, result)) -> pure (Just result)
+                            Just candidate -> Client.setLeader session candidate >> attempt payload nodeSet (remaining - clientRetryTick) candidate
+                      Left UnexpectedResponse -> giveUp "Unexpected response"
+                      (Right result) -> pure (Just result)
                   where
                     giveUp why =
                       case faultInjection of
@@ -542,17 +527,15 @@ untilMembership direction adminSession initialContact requestTimeout betweenAtte
             ( Admin.getClusterConfiguration adminSession
                 -- using a 'maxBound' timeout here because timing out is managed
                 -- one level up (in 'attempt').
-                -- TODO: refactor this whole thing to rely on the 'sendAdminCommand'
+                -- TODO: refactor this whole thing to rely on the 'sendRequest'
                 --       timeout
-                >>= Admin.sendAdminCommand adminSession maxBound contact
+                >>= Admin.sendRequest adminSession maxBound (Just contact)
             )
             >>= \case
               -- Settled: the configuration says what we wanted it to say.
               Just (Right (ClusterConfigurationIs (Simple cluster)))
                 | isDone cluster -> pure ()
               Just (Right (ClusterConfigurationIs (Simple _))) -> attempt command >> waitAndRetry contact
-              Just (Left (AdminNotLeader (Just leader)))
-                | leader /= contact -> go (attemptsLeft - 1) leader
               _ -> waitAndRetry contact
       where
         waitAndRetry c = do
@@ -753,10 +736,10 @@ testHarness
 
       clientSpec network clientNode =
         ClientImplementation
-          { sendRequest = send network.requestsMailbox network.topologyConstraints clientNode,
-            receiveResponse =
+          { sendClientRequest = send network.requestsMailbox network.topologyConstraints clientNode,
+            receiveClientResponse =
               receive network.responsesMailbox clientNode,
-            Client.generateSessionId = \node -> do
+            generateClientSessionId = \node -> do
               -- That's the simplest way I know how to introduce randomness in IOSim
               now <- getMonotonicTimeNSec
               pure $ sessionId now $ fromIntegral node
@@ -766,7 +749,7 @@ testHarness
         AdminImplementation
           { sendAdminRequest = send network.adminMailbox network.topologyConstraints adminNode,
             receiveAdminResponse = receive network.adminResponsesMailbox adminNode,
-            Admin.generateSessionId = pure . sessionId maxBound . fromIntegral
+            generateAdminSessionId = pure . sessionId maxBound . fromIntegral
           }
 
       networkPartitioner network = go (mkStdGen64 pSeed)

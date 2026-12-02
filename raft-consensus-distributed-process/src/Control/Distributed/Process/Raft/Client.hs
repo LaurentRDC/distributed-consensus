@@ -1,12 +1,39 @@
 {-# LANGUAGE ImportQualifiedPost #-}
 
 module Control.Distributed.Process.Raft.Client
-  ( withClientSession,
-    sendClientRequest,
-    Microseconds,
-    ClientError (..),
-    newRequest,
+  ( -- * Interface
+    withSession,
+    ClientSession,
+
+    -- ** Session information
     Raft.Client.clientSessionId,
+    Raft.Client.lowestUnacknowledgedSequenceNum,
+    Raft.Client.setLeader,
+
+    -- ** Creating requests
+    newRequest,
+
+    -- ** Sending requests
+    sendRequest,
+    SessionError (..),
+
+    -- ** Configuration
+    ClientImplementation (..),
+
+    -- ** Messaging
+    ClientRequest,
+    Raft.Client.Request (..),
+    Raft.Client.RequestPayload (..),
+    Raft.Client.ClientResponse,
+    Raft.Client.Response (..),
+    Raft.Client.ResponsePayload (..),
+
+    -- * Other exports
+    Raft.Client.SessionId,
+    sessionId,
+    Raft.Client.SequenceNum,
+    Microseconds,
+    Raft.Client.ClientRequestId (..),
   )
 where
 
@@ -29,28 +56,30 @@ import Control.Distributed.Process.Serializable (Serializable)
 import Control.Monad (forever)
 import Control.Monad.IO.Class (liftIO)
 import Distributed.Consensus.Raft.Client
-  ( ClientError,
-    ClientImplementation (..),
+  ( ClientImplementation (..),
     ClientRequest,
     ClientSession,
     Microseconds,
+    SessionError (..),
     newRequest,
     sessionId,
   )
 import Distributed.Consensus.Raft.Client qualified as Raft.Client
 import System.Random.Stateful (randomIO)
 
--- | Send a request to a Raft cluster.
+-- | Open a client session, and run an action with a handle to this session.
 --
 -- It is perfectly safe, and encouraged, to send separate requests in
--- separate threads.
+-- separate threads. However, you should call 'withSession' only once.
 --
--- See 'request' to build an appropriate request.
-withClientSession ::
+-- See 'newRequest' to build a request, and 'sendRequest' to send it.
+withSession ::
   (Serializable entry, Serializable result) =>
+  -- | At least one node part of the cluster
+  NodeId ->
   (ClientSession entry NodeId result Process -> Process b) ->
   Process b
-withClientSession f = do
+withSession clusterMember f = do
   recvQueue <- liftIO newTQueueIO
 
   mailPid <-
@@ -67,13 +96,13 @@ withClientSession f = do
 
   thisNodeId <- getSelfNode
 
-  Raft.Client.withClientSession thisNodeId (impl recvQueue) f <* exit mailPid "Completed"
+  Raft.Client.withSession thisNodeId clusterMember (impl recvQueue) f <* exit mailPid "Completed"
   where
     impl recvQueue =
       ClientImplementation
-        { sendRequest = (`nsendRemote` serverMailboxProcessName),
-          receiveResponse = liftIO $ atomically $ readTQueue recvQueue,
-          generateSessionId =
+        { sendClientRequest = (`nsendRemote` serverMailboxProcessName),
+          receiveClientResponse = liftIO $ atomically $ readTQueue recvQueue,
+          generateClientSessionId =
             const $
               liftIO $
                 sessionId <$> randomIO <*> randomIO
@@ -85,29 +114,27 @@ clientMailboxProcessName = "raft-consensus-client-inbox"
 serverMailboxProcessName :: String
 serverMailboxProcessName = "raft-consensus-server-inbox"
 
--- | Send a request to a Raft cluster.
+-- | Send a client request to a Raft cluster, and wait for its result.
 --
--- The user must take care to handle the possible 'ClientError's.
+-- The user must take care to handle the possible 'SessionError's, and be
+-- ready to retry with the same request.
 --
--- First, it is quite likely that the server will redirect requests
--- via @'Redirect' otherServer@. 'request' does not follow that redirect,
--- as you may want to control delays and retries.
+-- Redirections are handled automatically, until the timeout expires.
 --
--- Second, there is an unlikely, but real, possibility that the server
+-- There is an unlikely, but real, possibility that the server
 -- replies with 'NoKnownLeader'. In this case, you should try two things:
 --
 -- * Retry the request, which may resolve itself
--- * If retrying doesn't work, you should try to send the request to another server.
---   It may be beneficial to keep a memory of all servers ever contacted for this
---   particular purpose.
+-- * If retrying doesn't work, you should try another server using
+--   'Raft.Client.setLeader'. It may be beneficial to keep a memory of all
+--   servers ever contacted for this particular purpose.
 --
 -- It is perfectly safe, and encouraged, to send separate requests in
--- separate threads. However, you should call 'withClientSession' only once.
-sendClientRequest ::
+-- separate threads.
+sendRequest ::
   ClientSession entry NodeId result Process ->
   Microseconds ->
-  NodeId ->
   ClientRequest entry NodeId ->
   Process
-    (Either (ClientError entry NodeId) (NodeId, result))
-sendClientRequest = Raft.Client.sendClientRequest
+    (Either SessionError result)
+sendRequest = Raft.Client.sendRequest

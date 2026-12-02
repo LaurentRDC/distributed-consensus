@@ -2,12 +2,27 @@
 
 module Distributed.Consensus.Raft.Messaging
   ( Request (..),
+    RequestPayload (..),
+    request,
     Response (..),
+    ResponsePayload (..),
   )
 where
 
 import Data.Binary (Binary)
+import Distributed.Consensus.Raft.Domain (SequenceNum)
 import GHC.Generics (Generic)
+
+data RequestPayload request
+  = Heartbeat
+  | RequestPayload !request
+  deriving (Eq, Show, Generic)
+
+request :: RequestPayload request -> Maybe request
+request (RequestPayload req) = Just req
+request _ = Nothing
+
+instance (Binary request) => Binary (RequestPayload request)
 
 -- | Request incoming to the Raft cluster.
 --
@@ -15,19 +30,31 @@ import GHC.Generics (Generic)
 -- needs to be processed end-to-end.
 data Request id node payload
   = MkRequest
-  { requestId :: !id,
+  { -- | Identifies the request, and its response.
+    requestId :: !id,
+    -- | The node to send the response to.
     requestOriginator :: !node,
-    requestPayload :: !payload
+    -- | Lowest sequence number for a request whose response has been received.
+    requestOldestOutstanding :: !SequenceNum,
+    requestPayload :: !(RequestPayload payload)
   }
   deriving (Eq, Show, Generic)
 
 instance (Binary id, Binary node, Binary payload) => Binary (Request id node payload)
 
+data ResponsePayload response
+  = HeartbeatEcho
+  | NotLeader
+  | ResponsePayload !response
+  deriving (Eq, Show, Generic)
+
+instance (Binary response) => Binary (ResponsePayload response)
+
 data Response id node payload
   = MkResponse
   { responseRequestId :: !id,
     responseClusterLeader :: !(Maybe node),
-    responsePayload :: !payload
+    responsePayload :: !(ResponsePayload payload)
   }
   deriving (Eq, Show, Generic)
 

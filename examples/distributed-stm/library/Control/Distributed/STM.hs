@@ -29,7 +29,11 @@ import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar)
 import qualified Control.Concurrent.STM as STM
 import Control.Distributed.Process (NodeId, Process, getSelfNode, link, spawnLocal)
 import qualified Control.Distributed.Process.Raft as Process
-import Control.Distributed.Process.Raft.Client (clientSessionId, newRequest, sendClientRequest, withClientSession)
+import Control.Distributed.Process.Raft.Client
+  ( clientSessionId,
+    newRequest,
+  )
+import qualified Control.Distributed.Process.Raft.Client as Client
 import Control.Distributed.STM.Internal
   ( DVarId (..),
     Store,
@@ -57,8 +61,18 @@ import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, listToMaybe)
 import qualified Data.Set as Set
-import Distributed.Consensus.Raft (ClusterState (..), Config (..), Implementation (..), Persistence, SessionId, ephemeralPersistence, nullTracer, runRaftServer, simpleConfig)
-import Distributed.Consensus.Raft.Client (ClientError (..))
+import Distributed.Consensus.Raft
+  ( ClusterState (..),
+    Config (..),
+    Implementation (..),
+    Persistence,
+    SessionError (..),
+    SessionId,
+    ephemeralPersistence,
+    nullTracer,
+    runRaftServer,
+    simpleConfig,
+  )
 import GHC.Generics (Generic)
 
 data Cluster = MkCluster
@@ -104,7 +118,7 @@ withDSTMOpts ::
 withDSTMOpts persist localConfig peers body = do
   spawnLocal (serverProcess persist localConfig peers) >>= link
   nid <- getSelfNode
-  cs <- cluster (fromMaybe nid $ listToMaybe peers) (nid : peers)
+  cs <- cluster (fromMaybe nid $ listToMaybe peers)
   body (runAtomically cs)
 
 serverProcess ::
@@ -129,11 +143,11 @@ serverProcess persist localConfig peers = do
         }
     )
 
-cluster :: NodeId -> [NodeId] -> Process Cluster
-cluster leader known = do
+cluster :: NodeId -> Process Cluster
+cluster leader = do
   clientVar <- liftIO newEmptyMVar
   clientSessionProcess <- spawnLocal $ do
-    withClientSession $ \session -> do
+    Client.withSession leader $ \session -> do
       let sid = clientSessionId session
       liftIO (putMVar clientVar (session, sid))
       forever $ liftIO (threadDelay 1_000_000)
@@ -142,33 +156,24 @@ cluster leader known = do
 
   (session, sess) <- liftIO (readMVar clientVar)
 
-  -- We add logic to run redirects and keep track of
-  -- current leader here
-  currentLeader <- liftIO (STM.newTVarIO leader)
   let callClient command = do
         -- We re-use the same request until success. In the future,
         -- client requests will be de-duplicated, in which case
         -- re-using the request buys us safety for free
         req <- newRequest session command
         let send = do
-              lid <- liftIO $ STM.readTVarIO currentLeader
-              sendClientRequest session 1_000_000 lid req
+              Client.sendRequest session 1_000_000 req
                 >>= \case
-                  Left (Redirect actualLeader) -> do
-                    liftIO $ STM.atomically $ STM.writeTVar currentLeader actualLeader
-                    send
                   Left NoKnownLeader -> do
                     -- TODO: proper retrying
                     liftIO (threadDelay 100_000)
                     send
                   Left Timeout -> do
-                    -- Rotate through known nodes to find another to contact
-                    let next = fromMaybe lid $ listToMaybe $ drop 1 (dropWhile (/= lid) known) ++ known
-                    liftIO $ STM.atomically $ STM.writeTVar currentLeader next
+                    -- TODO: proper retrying
+                    liftIO (threadDelay 100_000)
                     send
-                  Right (actualLeader, x) -> do
-                    liftIO $ STM.atomically $ STM.writeTVar currentLeader actualLeader
-                    pure x
+                  Left UnexpectedResponse -> liftIO $ throwIO $ userError "Unexpected response"
+                  Right x -> pure x
 
         send
 

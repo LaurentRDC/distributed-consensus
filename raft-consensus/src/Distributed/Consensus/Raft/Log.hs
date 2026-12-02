@@ -37,7 +37,7 @@ import qualified Data.Sequence as Seq
 import Distributed.Consensus.Raft.Domain (LogIndex, SnapshotMetadata (..), Term)
 import GHC.Generics (Generic)
 
--- | 'RelativeIndex' is a relative position within the 'Log'. It is
+-- | 'RelativeLogIndex' is a relative position within the 'Log'. It is
 -- specified with respect to the snapshot.
 newtype RelativeLogIndex = RelativeLogIndex LogIndex
   deriving stock (Generic, Eq, Ord, Show)

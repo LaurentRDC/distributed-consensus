@@ -7,9 +7,7 @@ module Distributed.Consensus.Raft.Domain.Client
     SequenceNum,
     ClientRequestId (..),
     ClientRequest,
-    ClientPayload (..),
     ClientResponse,
-    ClientResult (..),
   )
 where
 
@@ -28,26 +26,10 @@ data ClientRequestId
 
 instance Binary ClientRequestId
 
-data ClientPayload entry
-  = MkClientPayload
-  { cpEntry :: entry,
-    cpOldestOutstandingSequenceNum :: !SequenceNum
-  }
-  deriving (Eq, Ord, Show, Generic)
-
-instance (Binary entry) => Binary (ClientPayload entry)
-
 type ClientRequest entry node =
   Request
     ClientRequestId
     node
-    (ClientPayload entry)
+    entry
 
-data ClientResult result
-  = Success !result
-  | NotLeader
-  deriving (Eq, Show, Generic)
-
-instance (Binary result) => Binary (ClientResult result)
-
-type ClientResponse node result = Response ClientRequestId node (ClientResult result)
+type ClientResponse node result = Response ClientRequestId node result

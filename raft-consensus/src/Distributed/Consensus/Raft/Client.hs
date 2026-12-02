@@ -1,10 +1,4 @@
-{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedRecordDot #-}
-{-# LANGUAGE TemplateHaskell #-}
-{-# LANGUAGE TupleSections #-}
-
--- I like <&>
-{- HLINT ignore "Functor law" -}
 
 -- |
 -- Module:      $module
@@ -17,35 +11,41 @@
 --
 -- The key piece of information to use this module effectively is that
 -- interactions are done in /sessions/. A client starts a session
--- by calling 'withClientSession', and all requests will have to originate
--- by using the handle to a 'ClientSession'.
+-- by calling 'withSession', and all requests originate from the
+-- resulting 'ClientSession' handle.
 --
 -- Try to keep sessions open as long as possible -- ideally for the length
 -- of a client's lifetime.
 --
 -- Clients create requests using 'newRequest', and send those requests
--- to a cluster via 'sendClientRequest'. Interacting with a cluster may
--- require retrying or redirecting requests; reuse requests as much as possible.
--- To keep the implementation flexible, retrying and redirecting is something
--- you need to do yourself.
+-- to a cluster via 'sendRequest'.
 module Distributed.Consensus.Raft.Client
   ( -- * Interface
-    withClientSession,
+    withSession,
     ClientSession,
 
     -- ** Session information
     clientSessionId,
     lowestUnacknowledgedSequenceNum,
+    setLeader,
 
     -- ** Creating requests
     newRequest,
 
     -- ** Sending requests
-    sendClientRequest,
-    ClientError (..),
+    sendRequest,
+    SessionError (..),
 
     -- ** Configuration
     ClientImplementation (..),
+
+    -- ** Messaging
+    ClientRequest,
+    Request (..),
+    RequestPayload (..),
+    ClientResponse,
+    Response (..),
+    ResponsePayload (..),
 
     -- * Other exports
     SessionId,
@@ -53,227 +53,181 @@ module Distributed.Consensus.Raft.Client
     SequenceNum,
     Microseconds,
     ClientRequestId (..),
-    ClientRequest,
-    ClientPayload (..),
-    Request (..),
-    ClientResponse,
-    Response (..),
-    ClientResult (..),
   )
 where
 
 import Control.Concurrent.Class.MonadSTM
   ( MonadSTM,
     STM,
-    TMVar,
-    TVar,
-    atomically,
-    check,
-    modifyTVar',
-    newEmptyTMVar,
-    newTVarIO,
-    orElse,
-    readTMVar,
-    readTVar,
-    stateTVar,
-    tryPutTMVar,
   )
-import Control.Monad (forever, void)
-import Control.Monad.Class.MonadAsync (MonadAsync, link, withAsync)
+import Control.Monad.Class.MonadAsync (MonadAsync)
 import Control.Monad.Class.MonadFork (MonadFork)
-import Control.Monad.Class.MonadThrow (MonadMask, bracket)
-import Control.Monad.Class.MonadTimer (MonadTimer, registerDelay)
-import Data.Foldable (traverse_)
-import Data.Functor ((<&>))
-import Data.Map.Strict (Map)
-import qualified Data.Map.Strict as Map
-import Data.Set (Set)
-import qualified Data.Set as Set
+import Control.Monad.Class.MonadThrow (MonadMask)
+import Control.Monad.Class.MonadTimer (MonadTimer)
 import Distributed.Consensus.Raft.Domain.Client
-  ( ClientPayload (..),
-    ClientRequest,
+  ( ClientRequest,
     ClientRequestId (..),
     ClientResponse,
-    ClientResult (..),
     SequenceNum,
     SessionId,
     sessionId,
   )
-import Distributed.Consensus.Raft.Messaging (Request (..), Response (..))
+import Distributed.Consensus.Raft.Session
+  ( Request (..),
+    RequestPayload (..),
+    Response (..),
+    ResponsePayload (..),
+    Session,
+    SessionError (..),
+    SessionImplementation (..),
+  )
+import qualified Distributed.Consensus.Raft.Session as Session
 import Distributed.Consensus.Raft.Timer (Microseconds)
-import Lens.Micro.Platform (makeLenses)
 
 -- | Implementation of communication between a client and a cluster.
+--
+-- Besides the requests you create with 'newRequest', a session sends requests
+-- with a 'Heartbeat' payload to the leader periodically
 --
 -- See the @raft-consensus-distributed-process@ package for an example
 -- implementation for the Cloud Haskell ecosystem.
 data ClientImplementation entry node result m = ClientImplementation
-  { sendRequest :: node -> ClientRequest entry node -> m (),
-    receiveResponse :: m (ClientResponse node result),
-    -- | Generate a globally-unique session ID.
-    generateSessionId :: node -> m SessionId
+  { -- | Send a request to a node.
+    sendClientRequest :: node -> ClientRequest entry node -> m (),
+    -- | Receive the next response, from any node. This should block until
+    -- a response is available.
+    receiveClientResponse :: m (ClientResponse node result),
+    -- | Generate a globally-unique session ID, typically from
+    -- two random words using 'sessionId'.
+    generateClientSessionId :: node -> m SessionId
   }
+
+clientToSessionImplementation ::
+  ClientImplementation entry node result m ->
+  SessionImplementation
+    ClientRequestId
+    node
+    entry
+    result
+    m
+clientToSessionImplementation clientImpl =
+  SessionImplementation
+    { implSendRequest = clientImpl.sendClientRequest,
+      implReceiveResponse = clientImpl.receiveClientResponse,
+      implGenerateSessionId = clientImpl.generateClientSessionId,
+      implMakeRequestId = MkClientRequestId
+    }
 
 -- | Open a client session, and run an action with with a handle
 -- to this session (of type 'ClientSession').
 --
--- The typical way you would use 'withClientSession' is like so:
+-- The typical way you would use 'withSession' is like so:
 --
 -- @
--- 'withClientSession' nodeId $ \\session-> do
---     req <- 'newRequest' session someRequest
+-- 'withSession' self lastKnownLeader impl $ \\session -> do
+--     req <- 'newRequest' session entry
 --
---     let go serverNode =
---             'sendClientRequest' session 1000000 serverNode req >>= \case
---                Left ('Redirect' otherServerNode) -> go otherServerNode
---                Left _ -> go serverNode -- infinite retries
---                Right resp -> pure resp
+--     let go = do
+--             result <- 'sendRequest' session 1_000_000 req
+--             case result of
+--                 Left 'Timeout' -> go -- retry
+--                 Left 'NoKnownLeader' -> go -- retry
+--                 Left 'UnexpectedResponse' -> error "protocol mismatch"
+--                 Right r -> pure r
 --
---     go lastKnownLeader
+--     go
 -- @
 --
 -- It is perfectly fine to either share the 'ClientSession' across threads,
--- or launch requests in their own thread using 'async'.
-withClientSession ::
+-- or send requests from their own threads.
+withSession ::
   ( MonadAsync m,
     MonadFork m,
-    MonadMask m
+    MonadMask m,
+    MonadTimer m
   ) =>
   -- | self identification
+  node ->
+  -- | Initial guess for the cluster leader. This is corrected automatically
+  -- from the responses of the cluster.
   node ->
   -- | Client implementation details
   ClientImplementation entry node result m ->
   (ClientSession entry node result m -> m a) ->
   m a
-withClientSession self impl withSession = do
-  session <-
-    MkClientSession self
-      <$> generateSessionId impl self
-      <*> newTVarIO 0
-      <*> newTVarIO mempty
-      <*> pure impl
-      <*> newTVarIO mempty
+withSession self leader impl f =
+  Session.withSession self leader (clientToSessionImplementation impl) (f . MkClientSession)
 
-  let recvLoop = forever $ do
-        receiveResponse impl >>= \resp -> do
-          atomically $ do
-            readTVar (mailbox session)
-              -- Using 'tryPutTMVar' here in case a response is duplicated
-              >>= traverse_ (void . (`tryPutTMVar` resp))
-                . Map.lookup (responseRequestId resp)
-
-  withAsync
-    recvLoop
-    $ \thread -> do
-      link thread
-      withSession session
-
-data ClientSession entry node result m
-  = MkClientSession
-  { node :: !node,
-    currentSessionId :: !SessionId,
-    nextSequenceNum :: !(TVar m SequenceNum),
-    outstanding :: !(TVar m (Set SequenceNum)),
-    implementation :: ClientImplementation entry node result m,
-    mailbox :: TVar m (Map ClientRequestId (TMVar m (ClientResponse node result)))
-  }
+-- | Handle to an open client session. See 'withSession'.
+newtype ClientSession entry node result m
+  = MkClientSession (Session ClientRequestId node entry result m)
 
 -- | Read the current session ID. This helper can be useful if you need
 -- to pin information to the current client
 clientSessionId :: ClientSession entry node result m -> SessionId
-clientSessionId = currentSessionId
+clientSessionId (MkClientSession session) = Session.sessionId session
 
 -- | Returns the smallest unacknowledged 'SequenceNum' for outstanding requests.
 lowestUnacknowledgedSequenceNum :: (MonadSTM m) => ClientSession entry node result m -> STM m SequenceNum
-lowestUnacknowledgedSequenceNum session =
-  readTVar (outstanding session)
-    <&> Set.lookupMin
-    >>= maybe (readTVar (nextSequenceNum session)) pure
+lowestUnacknowledgedSequenceNum (MkClientSession session) = Session.lowestUnacknowledgedSequenceNum session
 
-makeLenses ''ClientImplementation
-
--- | Possible client errors
-data ClientError entry node
-  = -- | The client should make the request to another node
-    Redirect node
-  | Timeout
-  | NoKnownLeader
-  deriving (Eq, Show, Ord)
-
-newRequest :: (MonadSTM m) => ClientSession entry node result m -> entry -> m (ClientRequest entry node)
-newRequest session entry = do
-  (seqNum, oldestOutstanding) <- atomically $ do
-    nextSeqNum <- stateTVar (nextSequenceNum session) (\n -> (n, succ n))
-    modifyTVar' (outstanding session) (Set.insert nextSeqNum)
-    (nextSeqNum,) <$> lowestUnacknowledgedSequenceNum session
-
-  pure $
-    MkRequest
-      { requestId = MkClientRequestId (currentSessionId session) seqNum,
-        requestOriginator = node session,
-        requestPayload =
-          MkClientPayload
-            { cpEntry = entry,
-              cpOldestOutstandingSequenceNum =
-                oldestOutstanding
-            }
-      }
-
--- | Send a request to a Raft cluster.
+-- | Force-set a leader to this session.
 --
--- The user must take care to handle the possible 'ClientError's, and be
--- ready to retry.
+-- This should only be used in case no leader is known by any of the
+-- cluster nodes, for example to try another node after 'sendRequest'
+-- returned 'NoKnownLeader'.
+setLeader :: (MonadSTM m) => ClientSession entry node result m -> node -> m ()
+setLeader (MkClientSession session) = Session.setLeader session
+
+-- | Create a request to apply an entry to the replicated state machine.
 --
--- First, it is quite likely that the server will redirect requests
--- via @'Redirect' otherServer@. 'request' does not follow that redirect,
--- as you may want to control delays and retries.
+-- Creating a request does not send anything; use 'sendRequest'. Each call creates
+-- a distinct request, even for equal entries. See also the notes on retrying
+-- in the module documentation.
+newRequest ::
+  (MonadSTM m) =>
+  ClientSession entry node result m ->
+  entry ->
+  m (ClientRequest entry node)
+newRequest (MkClientSession session) payload =
+  Session.newRequest session (RequestPayload payload)
+
+-- | Send a client request to a Raft cluster, and wait for its result.
 --
--- Second, there is an unlikely, but real, possibility that the server
+-- The request is sent to the leader the session currently knows about. If
+-- a node replies that it is not the leader and names the leader, the request is
+-- sent to that leader instead, until the timeout expires.
+--
+-- The user must take care to handle the possible 'SessionError's, and be
+-- ready to retry with the same request.
+--
+-- There is an unlikely, but real, possibility that the server
 -- replies with 'NoKnownLeader'. In this case, you should try two things:
 --
 -- * Retry the request, which may resolve itself
--- * If retrying doesn't work, you should try to send the request to another server.
+-- * If retrying doesn't work, you should try another server using 'setLeader'.
 --   It may be beneficial to keep a memory of all servers ever contacted for this
 --   particular purpose.
 --
 -- It is perfectly safe, and encouraged, to send separate requests in
--- separate threads. However, you should call 'withClientSession' only once.
-sendClientRequest ::
+-- separate threads. However, you should call 'withSession' only once.
+--
+-- The timeout covers the whole call, redirections included. Because
+-- 'Microseconds' is a 32-bit integer, timeouts are limited to about 35 minutes.
+sendRequest ::
   (MonadTimer m, MonadMask m) =>
   ClientSession entry node result m ->
   -- | Maximum time to wait for a response.
   Microseconds ->
-  node ->
   ClientRequest entry node ->
   m
     ( Either
-        (ClientError entry node)
-        (node, result)
+        SessionError
+        result
     )
-sendClientRequest session timeout lastKnownLeader req@(MkRequest reqId@(MkClientRequestId _ seqNum) _ _) = do
-  expired <- registerDelay (fromIntegral timeout)
-
-  bracket
-    register
-    deregister
-    ( \resultVar -> do
-        session.implementation.sendRequest lastKnownLeader req
-        atomically $
-          (Just <$> readTMVar resultVar <* acknowledge)
-            `orElse` (Nothing <$ (readTVar expired >>= check))
-    )
-    >>= \case
-      Nothing -> pure $ Left Timeout
-      Just (MkResponse _ (Just actualLeaderId) NotLeader) -> pure $ Left $ Redirect actualLeaderId
-      Just (MkResponse _ (Just leader) (Success result)) -> pure $ Right (leader, result)
-      -- TODO: what if leader is @Nothing@ but response is `Success`??
-      Just (MkResponse _ Nothing _) -> pure $ Left NoKnownLeader
-  where
-    register = atomically $ do
-      resultVar <- newEmptyTMVar
-      modifyTVar' (mailbox session) (Map.insert reqId resultVar)
-      pure resultVar
-
-    deregister _ = atomically $ modifyTVar' session.mailbox (Map.delete reqId)
-
-    acknowledge = modifyTVar' session.outstanding (Set.delete seqNum)
+sendRequest (MkClientSession session) timeout =
+  Session.sendRequest
+    (\(MkClientRequestId _ seqNum) -> seqNum)
+    session
+    timeout
+    Nothing -- clients always send requests to the leader

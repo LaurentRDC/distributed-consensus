@@ -5,7 +5,6 @@ module Distributed.Consensus.Raft.Domain.Admin
   ( AdminRequestId (..),
     AdminRequest,
     AdminResponse,
-    AdminPayload (..),
     AdminCommand (..),
     AdminCommandResult (..),
   )
@@ -36,25 +35,17 @@ data AdminRequestId
 
 instance Binary AdminRequestId
 
-data AdminPayload node
-  = MkAdminPayload
-  { apCommand :: AdminCommand node,
-    apOldestOutstandingSequenceNum :: !SequenceNum
-  }
-  deriving (Eq, Ord, Show, Generic)
-
-instance (Binary entry) => Binary (AdminPayload entry)
-
-type AdminRequest node = Request AdminRequestId node (AdminPayload node)
+type AdminRequest node =
+  Request
+    AdminRequestId
+    node
+    (AdminCommand node)
 
 data AdminCommandResult node
   = JoinInitiated
   | LeaveInitiated
   | ShutdownInitiated
   | ClusterConfigurationIs !(ClusterConfiguration node)
-  | -- | The contacted node isn't the leader. The 'Maybe' contains the
-    -- | node believed to be the current leader, if known.
-    NotLeader !(Maybe node)
   deriving (Eq, Show, Generic)
 
 instance (Binary node) => Binary (AdminCommandResult node)

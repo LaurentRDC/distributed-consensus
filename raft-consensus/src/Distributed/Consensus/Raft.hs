@@ -132,7 +132,10 @@ module Distributed.Consensus.Raft
 
     -- ** Messaging
     Request (..),
+    RequestPayload (..),
     Response (..),
+    ResponsePayload (..),
+    SessionError (..),
 
     -- ** Event tracing
     Event (..),
@@ -186,10 +189,8 @@ import Distributed.Consensus.Raft.Implementation
     nullTracer,
   )
 import Distributed.Consensus.Raft.Log (Log)
-import Distributed.Consensus.Raft.Messaging
-  ( Request (..),
-    Response (..),
-  )
+import Distributed.Consensus.Raft.Messaging (Request (..), RequestPayload (..), Response (..), ResponsePayload (..))
+import Distributed.Consensus.Raft.Session (SessionError (..))
 import Distributed.Consensus.Raft.Timer (Microseconds (..))
 import Distributed.Consensus.Raft.Transformer
   ( ClusterState (..),

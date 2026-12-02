@@ -123,6 +123,7 @@ runSend ::
   RaftT entry node result state m ()
 runSend act = ask >>= lift . void . async . runReaderT act
 
+-- | How a server starts up with respect to a cluster.
 data ClusterState node
   = -- | Lone node, not in a cluster. This 'ClusterState' is useful if you want
     -- to start up a Raft server and have it join an existing cluster.
@@ -135,9 +136,9 @@ data FollowerState
   = MkFollowerState
   { _nextIndex :: !LogIndex,
     _matchIndex :: !LogIndex,
-    -- | Whether the follower has acked at least an 'AppendEntries' in this term.
+    -- | Whether the follower has acked at least an @AppendEntries@ in this term.
     -- If this is the case, then we can assume that the follower is live and
-    -- advance 'nextIndex' optimistically.
+    -- advance @nextIndex@ optimistically.
     _replicating :: !Bool
   }
 
@@ -172,7 +173,7 @@ data RaftState entry node result state = MkRaftState
     -- when a heartbeat counts to acknowledge a read-only request (or was already
     -- in-flight, for example)
     _readOnlySequenceNum :: !ReadOnlySequenceNum,
-    -- | Value of '_readOnlySequenceNum' when an 'AppendEntries' RPC or heartbeat was last
+    -- | Value of '_readOnlySequenceNum' when an @AppendEntries@ RPC or heartbeat was last
     -- broadcast.
     _readOnlySeqBroadcast :: !ReadOnlySequenceNum,
     -- | 'True' if a snapshot is currently being written to storage, which is done asynchronously.

@@ -46,6 +46,7 @@ library
                       Distributed.Consensus.Raft.Implementation
                       Distributed.Consensus.Raft.Log
                       Distributed.Consensus.Raft.Messaging
+                      Distributed.Consensus.Raft.Session
                       Distributed.Consensus.Raft.Transformer
                       Distributed.Consensus.Raft.Transformer.Definition
                       Distributed.Consensus.Raft.Timer

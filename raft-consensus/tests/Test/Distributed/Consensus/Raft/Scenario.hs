@@ -47,8 +47,7 @@ import Distributed.Consensus.Raft
     Request (..),
     Term,
   )
-import Distributed.Consensus.Raft.Admin (AdminCommand (..), AdminPayload (..))
-import Distributed.Consensus.Raft.Client (ClientResult)
+import Distributed.Consensus.Raft.Admin (AdminCommand (..), RequestPayload (..))
 import Test.Tasty.QuickCheck (Property, counterexample)
 
 type Scenario entry node result state =
@@ -106,19 +105,19 @@ commandReceived = predicate $ \case
   (CommandReceived ctx reqId entry) -> Just (ctx, reqId, entry)
   _ -> Nothing
 
-commandResponded :: Predicate (RaftTrace entry node result state) (EventContext node, CommandResponse node (ClientResult result))
+commandResponded :: Predicate (RaftTrace entry node result state) (EventContext node, CommandResponse node result)
 commandResponded = predicate $ \case
   (CommandResultResponded ctx response) -> Just (ctx, response)
   _ -> Nothing
 
 joinClusterCommandReceived :: Predicate (RaftTrace entry node result state) (EventContext node)
 joinClusterCommandReceived = predicate $ \case
-  (AdminRequestReceived ctx (MkRequest _ _ (MkAdminPayload (JoinCluster _) _))) -> Just ctx
+  (AdminRequestReceived ctx (MkRequest _ _ _ (RequestPayload (JoinCluster _)))) -> Just ctx
   _ -> Nothing
 
 leaveClusterCommandReceived :: Predicate (RaftTrace entry node result state) (EventContext node)
 leaveClusterCommandReceived = predicate $ \case
-  (AdminRequestReceived ctx (MkRequest _ _ (MkAdminPayload LeaveCluster _))) -> Just ctx
+  (AdminRequestReceived ctx (MkRequest _ _ _ (RequestPayload LeaveCluster))) -> Just ctx
   _ -> Nothing
 
 joinedCluster :: Predicate (RaftTrace entry node result state) (EventContext node)

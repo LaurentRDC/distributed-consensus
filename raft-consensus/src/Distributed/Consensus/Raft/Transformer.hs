@@ -75,12 +75,11 @@ import Data.Functor (($>), (<&>))
 import Data.List.NonEmpty (NonEmpty)
 import qualified Data.List.NonEmpty as NonEmpty
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromJust, fromMaybe, isJust)
+import Data.Maybe (catMaybes, fromJust, fromMaybe, isJust)
 import Data.Sequence (ViewR (..))
 import qualified Data.Sequence as Seq
 import Data.Set (Set)
 import qualified Data.Set as Set
-import Data.Traversable (for)
 import Distributed.Consensus.Raft.Domain
   ( ClusterConfiguration (..),
     LogIndex,
@@ -93,12 +92,12 @@ import Distributed.Consensus.Raft.Domain
     hasQuorum,
   )
 import Distributed.Consensus.Raft.Domain.Admin (AdminResponse)
-import Distributed.Consensus.Raft.Domain.Client (ClientPayload (..), ClientRequest, ClientRequestId, ClientResponse, ClientResult (..))
+import Distributed.Consensus.Raft.Domain.Client (ClientRequest, ClientResponse)
 import Distributed.Consensus.Raft.Implementation hiding (sendAdminResponse, sendClientResponse, sendRPC, sendRPCResult)
 import qualified Distributed.Consensus.Raft.Implementation as Impl
 import Distributed.Consensus.Raft.Log (Lookup (..), absoluteIndex, logEntries)
 import qualified Distributed.Consensus.Raft.Log as Log
-import Distributed.Consensus.Raft.Messaging (Request (..), Response (..))
+import Distributed.Consensus.Raft.Messaging (Request (..), RequestPayload (..), Response (..), ResponsePayload (..))
 import Distributed.Consensus.Raft.Timer (Microseconds, resetTimer)
 import Distributed.Consensus.Raft.Transformer.Definition
 import Lens.Micro.Platform
@@ -426,8 +425,16 @@ applyCommittedEntries = do
             Nothing -> pure () -- TODO: isn't this unexpected?
             Just requester -> do
               for_ responses $ \response -> do
-                runSend $ sendClientResponse requester (MkResponse reqId (Just leaderId) (Success response))
-                trace (`CommandResultResponded` MkCommandResponse (Success response) reqId)
+                runSend $
+                  sendClientResponse
+                    requester
+                    ( MkResponse
+                        { responseRequestId = reqId,
+                          responseClusterLeader = Just leaderId,
+                          responsePayload = ResponsePayload response
+                        }
+                    )
+                trace (`CommandResultResponded` MkCommandResponse response reqId)
               currentClientRequests %= Map.delete reqId
 
     view configuration <&> maxLogLength >>= \case
@@ -496,11 +503,14 @@ updateMatchIndex responder ackedIndex = do
       )
 
 -- | Set up a callback for a client request
+--
+-- Non-command requests (e.g. heartbeats) are handled here,
+-- such that the length of the output may not match the length of the input
 acceptClientRequests ::
-  (MonadMVar m) =>
+  (MonadMVar m, MonadAsync m) =>
   -- | Client node
   NonEmpty (ClientRequest entry node) ->
-  RaftT entry node result state m (NonEmpty ClientRequestId)
+  RaftT entry node result state m [Command entry]
 acceptClientRequests requests = do
   -- The term is part of the request ID. Our internal counter is volatile and
   -- restarts from zero whenever we boot, so without the term an entry stamped
@@ -512,28 +522,42 @@ acceptClientRequests requests = do
   s <- self
   -- TODO: handle lowestOutstandingSeqNum, clearing session state related to
   --       older requests
-  for requests $ \(MkRequest clientReqId clientId (MkClientPayload entry _lowestOutstandingSeqNum)) -> do
-    case sm entry of
-      -- Read-only requests don't go to the log, and so
-      -- we need to persist more information about them.
-      Read runRead -> do
-        readOnlySequenceNum += 1
-        rseq <- use readOnlySequenceNum
-        pendingReadRequests
-          %= Map.insert
-            clientReqId
-            ( MkPendingRead
-                { _pendingReadTerm = ourTerm,
-                  _pendingReadLogIndex = ci,
-                  _pendingReadClient = clientId,
-                  _pendingReadLeaderAcknowledgedBy = Set.singleton s,
-                  _pendingReadProjection = runRead,
-                  _pendingReadSequenceNum = rseq
-                }
-            )
-        trace (\ctx -> ReadOnlyQueryQueued ctx ci entry)
-      Transition _ -> currentClientRequests %= Map.insert clientReqId clientId
-    pure clientReqId
+  forMaybeM requests $ \(MkRequest clientReqId clientId _lowestOutstandingSeqNum payload) -> do
+    case payload of
+      -- TODO: handle session control messages
+      Heartbeat ->
+        -- TODO: update session state
+        runSend
+          ( sendClientResponse
+              clientId
+              (MkResponse clientReqId (Just s) HeartbeatEcho)
+          )
+          $> Nothing
+      RequestPayload entry -> do
+        -- TODO: update session state
+        case sm entry of
+          -- Read-only requests don't go to the log, and so
+          -- we need to persist more information about them.
+          Read runRead -> do
+            readOnlySequenceNum += 1
+            rseq <- use readOnlySequenceNum
+            pendingReadRequests
+              %= Map.insert
+                clientReqId
+                ( MkPendingRead
+                    { _pendingReadTerm = ourTerm,
+                      _pendingReadLogIndex = ci,
+                      _pendingReadClient = clientId,
+                      _pendingReadLeaderAcknowledgedBy = Set.singleton s,
+                      _pendingReadProjection = runRead,
+                      _pendingReadSequenceNum = rseq
+                    }
+                )
+            trace (\ctx -> ReadOnlyQueryQueued ctx ci entry)
+          Transition _ -> currentClientRequests %= Map.insert clientReqId clientId
+        pure $ Just $ Command clientReqId entry
+  where
+    forMaybeM xs f = fmap catMaybes (mapM f (NonEmpty.toList xs))
 
 currentSnapshot :: (Monad m) => RaftT entry node result state m (Snapshot node state)
 currentSnapshot = do
@@ -628,9 +652,14 @@ serveReadOnlyQueries = whenRole Leader $ do
     runSend $
       sendClientResponse
         (request ^. pendingReadClient)
-        (MkResponse reqId (Just leaderId) (Success result))
+        ( MkResponse
+            { responseRequestId = reqId,
+              responseClusterLeader = Just leaderId,
+              responsePayload = ResponsePayload result
+            }
+        )
 
-    trace (`CommandResultResponded` MkCommandResponse (Success result) reqId)
+    trace (`CommandResultResponded` MkCommandResponse result reqId)
 
   pendingReadRequests .= notReady
 
@@ -848,7 +877,6 @@ leaderStepDown mNewLeader = whenRole Leader $ do
   clientReqs <- use currentClientRequests
   for_ (Map.toList clientReqs) $ \(reqId, requester) -> do
     runSend $ sendClientResponse requester (MkResponse reqId mNewLeader NotLeader)
-    trace (`CommandResultResponded` MkCommandResponse NotLeader reqId)
 
   currentClientRequests .= mempty
 
@@ -858,7 +886,6 @@ leaderStepDown mNewLeader = whenRole Leader $ do
       sendClientResponse
         (request ^. pendingReadClient)
         (MkResponse reqId mNewLeader NotLeader)
-    trace (`CommandResultResponded` MkCommandResponse NotLeader reqId)
 
   pendingReadRequests .= mempty
 

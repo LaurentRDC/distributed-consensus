@@ -36,8 +36,8 @@ import Distributed.Consensus.Raft.Domain
     StateMachineStep (..),
     Term,
   )
-import Distributed.Consensus.Raft.Domain.Admin (AdminCommand (..), AdminPayload (..), AdminRequest)
-import Distributed.Consensus.Raft.Domain.Client (ClientPayload (cpEntry), ClientRequest, ClientResult (..))
+import Distributed.Consensus.Raft.Domain.Admin (AdminCommand (..), AdminRequest)
+import Distributed.Consensus.Raft.Domain.Client (ClientRequest)
 import Distributed.Consensus.Raft.Implementation
   ( AppendEntries (..),
     AppendEntriesResult (..),
@@ -60,7 +60,7 @@ import Distributed.Consensus.Raft.Implementation
 import qualified Distributed.Consensus.Raft.Implementation as Impl
 import Distributed.Consensus.Raft.Log (Lookup (..), lastLogIndex, (!?))
 import qualified Distributed.Consensus.Raft.Log as Log
-import Distributed.Consensus.Raft.Messaging (Request (..), Response (..))
+import Distributed.Consensus.Raft.Messaging (Request (..), RequestPayload (..), Response (..), ResponsePayload (..))
 import Distributed.Consensus.Raft.Transformer
   ( Config (..),
     PersistenceBatch (..),
@@ -266,19 +266,19 @@ handleClientRequest requests = do
   use role >>= \case
     NonMember ->
       runSend $ do
-        for_ requests $ \(MkRequest reqId clientId _) ->
+        for_ requests $ \(MkRequest reqId clientId _ _) ->
           Transformer.sendClientResponse clientId (MkResponse reqId mLeaderId NotLeader)
     Candidate ->
       runSend $
-        for_ requests $ \(MkRequest reqId clientId _) ->
+        for_ requests $ \(MkRequest reqId clientId _ _) ->
           Transformer.sendClientResponse clientId (MkResponse reqId mLeaderId NotLeader)
     Follower ->
       runSend $
-        for_ requests $ \(MkRequest reqId clientId _) ->
+        for_ requests $ \(MkRequest reqId clientId _ _) ->
           Transformer.sendClientResponse clientId (MkResponse reqId mLeaderId NotLeader)
     Leader -> do
-      reqIds <- acceptClientRequests requests
-      let commands = NonEmpty.zipWith Command reqIds (cpEntry . requestPayload <$> requests)
+      commands <- acceptClientRequests requests
+
       -- TODO: trace in separate thread?
       for_ commands $ \(Command rid entry) ->
         trace (\ctx -> CommandReceived ctx rid entry)
@@ -296,7 +296,7 @@ handleClientRequest requests = do
       ourTerm <- use term
       traverse_
         (appendLogEntries . fmap (\c -> (ourTerm, LogEntryCommand c)))
-        (NonEmpty.nonEmpty $ NonEmpty.filter isNotReadOnly commands)
+        (NonEmpty.nonEmpty $ filter isNotReadOnly commands)
 
       broadcastForPendingReads
 
@@ -664,13 +664,13 @@ handleClusterMembershipRequest request = do
         ClusterMembershipJoinRequest r -> (r, ClusterMembershipJoinResult)
         ClusterMembershipLeaveRequest r -> (r, ClusterMembershipLeaveResult)
   use role >>= \case
-    NonMember -> self >>= \s -> runSend $ Transformer.sendRPCResult requester (CMR (resultCtor (Left (NoKnownLeader s))))
-    Candidate -> self >>= \s -> runSend $ Transformer.sendRPCResult requester (CMR (resultCtor (Left (NoKnownLeader s))))
+    NonMember -> self >>= \s -> runSend $ Transformer.sendRPCResult requester (CMR (resultCtor (Left (ClusterMembershipNoKnownLeader s))))
+    Candidate -> self >>= \s -> runSend $ Transformer.sendRPCResult requester (CMR (resultCtor (Left (ClusterMembershipNoKnownLeader s))))
     Follower ->
       use currentLeader >>= \case
         Nothing -> do
           s <- self
-          runSend $ Transformer.sendRPCResult requester (CMR (resultCtor (Left (NoKnownLeader s))))
+          runSend $ Transformer.sendRPCResult requester (CMR (resultCtor (Left (ClusterMembershipNoKnownLeader s))))
         Just leader -> runSend $ Transformer.sendRPC leader (CM request) -- forward to leader
     Leader -> do
       s <- self
@@ -731,22 +731,30 @@ handleClusterMembershipResult = \case
   ClusterMembershipLeaveResult (Left _) -> pure ()
 
 handleAdminRequest :: (MonadMVar m, MonadAsync m) => AdminRequest node -> RaftT entry node result state m ()
-handleAdminRequest req@(MkRequest reqId adminId (MkAdminPayload command _lowestOutstandingSeqNum)) = do
-  -- TODO: handle lowestOutstandingSeqNum
+-- TODO: handle lowestOutstandingSeqNum
+handleAdminRequest (MkRequest reqId adminId _lowestOutstandingSeqNum Heartbeat) =
+  use currentLeader >>= \mLeader ->
+    runSend (Transformer.sendAdminResponse adminId (MkResponse reqId mLeader HeartbeatEcho))
+handleAdminRequest req@(MkRequest reqId adminId _lowestOutstandingSeqNum (RequestPayload command)) = do
   trace (`AdminRequestReceived` req)
   mLeaderId <- use currentLeader
   case command of
     ShutDown -> do
       view exitLock >>= lift . (`putMVar` ())
-      runSend $ Transformer.sendAdminResponse adminId (MkResponse reqId mLeaderId Admin.ShutdownInitiated)
+      runSend $ Transformer.sendAdminResponse adminId (MkResponse reqId mLeaderId (ResponsePayload Admin.ShutdownInitiated))
     GetClusterConfiguration ->
       use role >>= \case
-        Leader -> use clusterConfiguration >>= \conf -> runSend $ Transformer.sendAdminResponse adminId (MkResponse reqId mLeaderId (Admin.ClusterConfigurationIs conf))
-        _ -> runSend $ Transformer.sendAdminResponse adminId (MkResponse reqId mLeaderId (Admin.NotLeader mLeaderId))
+        Leader ->
+          use clusterConfiguration >>= \conf ->
+            runSend $
+              Transformer.sendAdminResponse
+                adminId
+                (MkResponse reqId mLeaderId (ResponsePayload $ Admin.ClusterConfigurationIs conf))
+        _ -> runSend $ Transformer.sendAdminResponse adminId (MkResponse reqId mLeaderId NotLeader)
     (JoinCluster target) -> do
       self >>= runSend . Transformer.sendRPC target . CM . ClusterMembershipJoinRequest
-      runSend $ Transformer.sendAdminResponse adminId (MkResponse reqId mLeaderId Admin.JoinInitiated)
+      runSend $ Transformer.sendAdminResponse adminId (MkResponse reqId mLeaderId (ResponsePayload Admin.JoinInitiated))
     LeaveCluster -> do
       s <- self
       enqueueEvent (EventRPC (CM (ClusterMembershipLeaveRequest s)))
-      runSend $ Transformer.sendAdminResponse adminId (MkResponse reqId mLeaderId Admin.LeaveInitiated)
+      runSend $ Transformer.sendAdminResponse adminId (MkResponse reqId mLeaderId (ResponsePayload Admin.LeaveInitiated))
