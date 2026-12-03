@@ -83,7 +83,7 @@ main = do
       binaryWALCodec
       $ \persist ->
         runRaftServer
-          ( MkConfig
+          ( Config
               { nodeId = nid,
                 electionTimeoutRange = (150_000, 300_000),
                 heartBeatTimeout = 50_000,

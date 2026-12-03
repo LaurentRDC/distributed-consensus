@@ -2,8 +2,7 @@
 {-# LANGUAGE DerivingStrategies #-}
 
 module Distributed.Consensus.Raft.Domain.Client
-  ( SessionId,
-    sessionId,
+  ( SessionId (..),
     SequenceNum,
     ClientRequestId (..),
     ClientRequest,
@@ -12,14 +11,14 @@ module Distributed.Consensus.Raft.Domain.Client
 where
 
 import Data.Binary (Binary)
-import Distributed.Consensus.Raft.Domain (SequenceNum, SessionId, sessionId)
+import Distributed.Consensus.Raft.Domain (SequenceNum, SessionId (..))
 import Distributed.Consensus.Raft.Messaging (Request (..), Response (..))
 import GHC.Generics (Generic)
 
 -- | Client-sourced request ID. This allows to correlate multiple client
 -- side-responses.
 data ClientRequestId
-  = MkClientRequestId
+  = ClientRequestId
       SessionId
       SequenceNum
   deriving stock (Generic, Eq, Ord, Show)

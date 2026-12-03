@@ -31,11 +31,11 @@ newtype Version = Version Clock
   deriving (Eq, Ord, Show, Enum, Bounded)
   deriving newtype (Binary)
 
-newtype Clock = MkClock Word64
+newtype Clock = Clock Word64
   deriving (Eq, Ord, Enum, Show, Bounded, Num)
   deriving newtype (Binary)
 
-data Cell = MkCell
+data Cell = Cell
   { cVersion :: !Version,
     cValue :: !StrictByteString
   }
@@ -44,12 +44,12 @@ data Cell = MkCell
 instance Binary Cell
 
 -- | Uniquely identifies a DVar.
-data DVarId = MkDVarId SessionId Word64
+data DVarId = DVarId SessionId Word64
   deriving (Eq, Ord, Show, Generic)
 
 instance Binary DVarId
 
-data Store = MkStore
+data Store = Store
   { sClock :: !Clock,
     sVars :: !(Map DVarId Cell)
   }
@@ -58,7 +58,7 @@ data Store = MkStore
 instance Binary Store
 
 emptyStore :: Store
-emptyStore = MkStore 0 mempty
+emptyStore = Store 0 mempty
 
 data Write
   = Create StrictByteString
@@ -121,7 +121,7 @@ applyWrites now writeSet st
           (Update {}, False) -> (tid, NoSuchDVar) : acc
           _ -> acc
 
-    fresh = Map.map (MkCell (Version now) . writePayload) writeSet
+    fresh = Map.map (Cell (Version now) . writePayload) writeSet
 
 writePayload :: Write -> StrictByteString
 writePayload (Create bytes) = bytes

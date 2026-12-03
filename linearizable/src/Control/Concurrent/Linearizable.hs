@@ -39,7 +39,7 @@ import qualified Data.Set as Set
 -- parameter tracks both what was the input to the state machine,
 -- as well as what was the result of the input.
 data Event timestamp operation
-  = MkEvent
+  = Event
   { timestampReq :: timestamp,
     timestampAck :: timestamp,
     operation :: operation
@@ -75,20 +75,20 @@ data Event timestamp operation
 -- In particular, note how the model returns @'Nothing'@ in case the state is
 -- inconsistent with the experimental history.
 data Model state operation
-  = MkModel
+  = Model
   { initialState :: state,
     apply :: operation -> state -> Maybe state
   }
 
 data Possibility node state timestamp operation
-  = MkPossibility
+  = Possibility
   { state :: state,
     queues :: Map node (Seq (Event timestamp operation))
   }
   deriving (Eq, Ord)
 
 data Checker node state timestamp operation
-  = MkChecker
+  = Checker
   { model :: Model state operation,
     possibilities :: Set (Possibility node state timestamp operation)
   }
@@ -131,9 +131,9 @@ linearizable m events =
     stillActive = drop 1 (scanr (Set.insert . fst) Set.empty sortedEvents)
 
     checker ns =
-      MkChecker m $
+      Checker m $
         Set.singleton
-          MkPossibility
+          Possibility
             { state = initialState m,
               queues =
                 Map.fromList

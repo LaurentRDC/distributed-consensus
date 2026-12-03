@@ -373,7 +373,7 @@ payloadP = do
 -- which we must keep in sync with a 'Handle'
 data WALHandle = WALHandle !FHandle !OsPath
 
-newtype Segment = MkSegment Word32
+newtype Segment = Segment Word32
   deriving (Show, Eq)
   deriving newtype (Ord, Enum, Integral, Real, Num, Read)
 
@@ -384,7 +384,7 @@ segSuffix :: OsString
 segSuffix = [osp|.log|]
 
 segmentPath :: Segment -> OsPath
-segmentPath (MkSegment n) = unsafeEncodeUtf $ printf "wal-%06d.log" (fromIntegral n :: Int)
+segmentPath (Segment n) = unsafeEncodeUtf $ printf "wal-%06d.log" (fromIntegral n :: Int)
 
 listSegmentsFromDir :: (MonadIO m) => OsPath -> m [(Segment, OsPath)]
 listSegmentsFromDir dir =

@@ -30,8 +30,7 @@ import qualified Control.Concurrent.STM as STM
 import Control.Distributed.Process (NodeId, Process, getSelfNode, link, spawnLocal)
 import qualified Control.Distributed.Process.Raft as Process
 import Control.Distributed.Process.Raft.Client
-  ( clientSessionId,
-    newRequest,
+  ( newRequest,
   )
 import qualified Control.Distributed.Process.Raft.Client as Client
 import Control.Distributed.STM.Internal
@@ -75,7 +74,7 @@ import Distributed.Consensus.Raft
   )
 import GHC.Generics (Generic)
 
-data Cluster = MkCluster
+data Cluster = Cluster
   { clusterCall :: TxCommand -> Process TxResult,
     clusterSession :: SessionId,
     clusterNextLocalId :: STM.TVar Word64
@@ -148,7 +147,7 @@ cluster leader = do
   clientVar <- liftIO newEmptyMVar
   clientSessionProcess <- spawnLocal $ do
     Client.withSession leader $ \session -> do
-      let sid = clientSessionId session
+      let sid = Client.sessionId session
       liftIO (putMVar clientVar (session, sid))
       forever $ liftIO (threadDelay 1_000_000)
 
@@ -177,9 +176,9 @@ cluster leader = do
 
         send
 
-  MkCluster callClient sess <$> liftIO (STM.newTVarIO 0)
+  Cluster callClient sess <$> liftIO (STM.newTVarIO 0)
 
-data TxLog = MkTxLog
+data TxLog = TxLog
   { txReads :: Map DVarId (Version, StrictByteString),
     txWrites :: Map DVarId Write
   }
@@ -240,7 +239,7 @@ runAtomically :: Cluster -> DSTM a -> Process a
 runAtomically cs (DSTM body) = attempt
   where
     attempt = do
-      (r, tx) <- runReaderT (runStateT (runExceptT body) (MkTxLog mempty mempty)) cs
+      (r, tx) <- runReaderT (runStateT (runExceptT body) (TxLog mempty mempty)) cs
       case r of
         -- TODO: performance optimization by awaiting a change in one of the DVars
         --       involved in 'tx'.
@@ -265,7 +264,7 @@ newDVar x = do
   c <- ask
   localIdVar <- asks clusterNextLocalId
   counter <- DSTM $ liftIO $ STM.readTVarIO localIdVar
-  let tid = MkDVarId (clusterSession c) counter
+  let tid = DVarId (clusterSession c) counter
   modify' $ \tx -> tx {txWrites = Map.insert tid (Create (BS.toStrict $ Binary.encode x)) (txWrites tx)}
   DSTM $ liftIO $ STM.atomically $ STM.modifyTVar' localIdVar succ
   pure $ DVar tid

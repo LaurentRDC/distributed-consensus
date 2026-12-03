@@ -117,7 +117,7 @@ data State
 
 model :: Model State Op
 model =
-  MkModel
+  Model
     { initialState = Known Nothing,
       apply = \op s -> case op of
         Put x -> pure (Known (Just x))
@@ -131,13 +131,13 @@ model =
 type Timestamp = Int
 
 get :: Maybe Int -> Timestamp -> Timestamp -> Event Timestamp Op
-get expectation req ack = MkEvent req ack (Get expectation)
+get expectation req ack = Event req ack (Get expectation)
 
 put :: Int -> Timestamp -> Timestamp -> Event Timestamp Op
-put value req ack = MkEvent req ack (Put value)
+put value req ack = Event req ack (Put value)
 
 failed :: Timestamp -> Timestamp -> Event Timestamp Op
-failed req ack = MkEvent req ack Failed
+failed req ack = Event req ack Failed
 
 data Op
   = Put Int
@@ -154,7 +154,7 @@ genValidHistory = do
   clients <- vectorOf n (chooseInt (0, 5))
   pure $ zipWith3 makeEvent [0 ..] clients ops
   where
-    makeEvent i client op = (client, MkEvent i (i + 30) op)
+    makeEvent i client op = (client, Event i (i + 30) op)
 
 genValidOps :: Int -> Gen [Op]
 genValidOps n = go n Nothing

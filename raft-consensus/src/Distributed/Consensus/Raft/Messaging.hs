@@ -29,7 +29,7 @@ instance (Binary request) => Binary (RequestPayload request)
 -- This is an envelope that collects things that any request
 -- needs to be processed end-to-end.
 data Request id node payload
-  = MkRequest
+  = Request
   { -- | Identifies the request, and its response.
     requestId :: !id,
     -- | The node to send the response to.
@@ -51,7 +51,7 @@ data ResponsePayload response
 instance (Binary response) => Binary (ResponsePayload response)
 
 data Response id node payload
-  = MkResponse
+  = Response
   { responseRequestId :: !id,
     responseClusterLeader :: !(Maybe node),
     responsePayload :: !(ResponsePayload payload)

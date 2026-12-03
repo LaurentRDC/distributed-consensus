@@ -200,7 +200,7 @@ server = do
       labelThisThread "persistence"
       let write = impl.persistence.writeLogEntry node
       forever $ do
-        MkPersistenceBatch t lastLogIx entries <-
+        PersistenceBatch t lastLogIx entries <-
           atomically
             -- I don't know how much this is expected to happen, but in case
             -- multiple writes are queued up, we batch them into a group commit
@@ -266,16 +266,16 @@ handleClientRequest requests = do
   use role >>= \case
     NonMember ->
       runSend $ do
-        for_ requests $ \(MkRequest reqId clientId _ _) ->
-          Transformer.sendClientResponse clientId (MkResponse reqId mLeaderId NotLeader)
+        for_ requests $ \(Request reqId clientId _ _) ->
+          Transformer.sendClientResponse clientId (Response reqId mLeaderId NotLeader)
     Candidate ->
       runSend $
-        for_ requests $ \(MkRequest reqId clientId _ _) ->
-          Transformer.sendClientResponse clientId (MkResponse reqId mLeaderId NotLeader)
+        for_ requests $ \(Request reqId clientId _ _) ->
+          Transformer.sendClientResponse clientId (Response reqId mLeaderId NotLeader)
     Follower ->
       runSend $
-        for_ requests $ \(MkRequest reqId clientId _ _) ->
-          Transformer.sendClientResponse clientId (MkResponse reqId mLeaderId NotLeader)
+        for_ requests $ \(Request reqId clientId _ _) ->
+          Transformer.sendClientResponse clientId (Response reqId mLeaderId NotLeader)
     Leader -> do
       commands <- acceptClientRequests requests
 
@@ -732,16 +732,16 @@ handleClusterMembershipResult = \case
 
 handleAdminRequest :: (MonadMVar m, MonadAsync m) => AdminRequest node -> RaftT entry node result state m ()
 -- TODO: handle lowestOutstandingSeqNum
-handleAdminRequest (MkRequest reqId adminId _lowestOutstandingSeqNum Heartbeat) =
+handleAdminRequest (Request reqId adminId _lowestOutstandingSeqNum Heartbeat) =
   use currentLeader >>= \mLeader ->
-    runSend (Transformer.sendAdminResponse adminId (MkResponse reqId mLeader HeartbeatEcho))
-handleAdminRequest req@(MkRequest reqId adminId _lowestOutstandingSeqNum (RequestPayload command)) = do
+    runSend (Transformer.sendAdminResponse adminId (Response reqId mLeader HeartbeatEcho))
+handleAdminRequest req@(Request reqId adminId _lowestOutstandingSeqNum (RequestPayload command)) = do
   trace (`AdminRequestReceived` req)
   mLeaderId <- use currentLeader
   case command of
     ShutDown -> do
       view exitLock >>= lift . (`putMVar` ())
-      runSend $ Transformer.sendAdminResponse adminId (MkResponse reqId mLeaderId (ResponsePayload Admin.ShutdownInitiated))
+      runSend $ Transformer.sendAdminResponse adminId (Response reqId mLeaderId (ResponsePayload Admin.ShutdownInitiated))
     GetClusterConfiguration ->
       use role >>= \case
         Leader ->
@@ -749,12 +749,12 @@ handleAdminRequest req@(MkRequest reqId adminId _lowestOutstandingSeqNum (Reques
             runSend $
               Transformer.sendAdminResponse
                 adminId
-                (MkResponse reqId mLeaderId (ResponsePayload $ Admin.ClusterConfigurationIs conf))
-        _ -> runSend $ Transformer.sendAdminResponse adminId (MkResponse reqId mLeaderId NotLeader)
+                (Response reqId mLeaderId (ResponsePayload $ Admin.ClusterConfigurationIs conf))
+        _ -> runSend $ Transformer.sendAdminResponse adminId (Response reqId mLeaderId NotLeader)
     (JoinCluster target) -> do
       self >>= runSend . Transformer.sendRPC target . CM . ClusterMembershipJoinRequest
-      runSend $ Transformer.sendAdminResponse adminId (MkResponse reqId mLeaderId (ResponsePayload Admin.JoinInitiated))
+      runSend $ Transformer.sendAdminResponse adminId (Response reqId mLeaderId (ResponsePayload Admin.JoinInitiated))
     LeaveCluster -> do
       s <- self
       enqueueEvent (EventRPC (CM (ClusterMembershipLeaveRequest s)))
-      runSend $ Transformer.sendAdminResponse adminId (MkResponse reqId mLeaderId (ResponsePayload Admin.LeaveInitiated))
+      runSend $ Transformer.sendAdminResponse adminId (Response reqId mLeaderId (ResponsePayload Admin.LeaveInitiated))

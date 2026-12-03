@@ -220,7 +220,7 @@ data LogEntry entry node
 instance (Binary node, Binary entry) => Binary (LogEntry entry node)
 
 data CommandResponse node result
-  = MkCommandResponse
+  = CommandResponse
       !result
       !ClientRequestId
   deriving (Eq, Show, Ord, Generic)

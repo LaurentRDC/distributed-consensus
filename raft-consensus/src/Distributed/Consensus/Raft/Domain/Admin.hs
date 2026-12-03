@@ -28,7 +28,7 @@ data AdminCommand node
 instance (Binary node) => Binary (AdminCommand node)
 
 data AdminRequestId
-  = MkAdminRequestId
+  = AdminRequestId
       SessionId
       SequenceNum
   deriving stock (Generic, Eq, Ord, Show)

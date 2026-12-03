@@ -42,7 +42,7 @@ checkLinearizability trace' =
     checkLinearizabilityOnKey key =
       let history =
             [ (effectiveNode, event)
-            | (ix, MkRaftClientTrace (Node node) event) <- zip [0 :: Int ..] clientEvents,
+            | (ix, RaftClientTrace (Node node) event) <- zip [0 :: Int ..] clientEvents,
               commandKey (fst $ operation event) == key,
               -- There's a problem with requests that never get a response.
               -- I consider that they may apply at any time after the request
@@ -76,7 +76,7 @@ checkLinearizability trace' =
     --       To do this, 'RaftClientTrace' would have to be extended to represent 'Maybe result'
     model :: Model State (Command, Maybe Result)
     model =
-      MkModel
+      Model
         { initialState = mempty :: State,
           apply = \(command, observedResult) state ->
             let (newState, expectedResult) = runStateMachineStep (Test.StateMachine.step command) state
@@ -99,7 +99,7 @@ raftClientTrace =
     )
 
 data RaftClientTrace entry node result
-  = MkRaftClientTrace
+  = RaftClientTrace
   { rctNode :: node,
     rctEvent :: Linearizable.Event Word64 (entry, Maybe result)
   }

@@ -1,8 +1,11 @@
 # Revision history for raft-consensus-distributed-process
 
-## 0.1.2.0 -- Unreleased
+## 0.2.0.0 -- Unreleased
 
-* Support for `raft-consensus-0.2.0.0`
+### Breaking changes
+
+* Support for `raft-consensus-0.2.0.0`.
+* Client and admin interfaces are now session-based: use `withSession` and `sendRequest`
 
 ## 0.1.1.0 -- 2026-11-30
 

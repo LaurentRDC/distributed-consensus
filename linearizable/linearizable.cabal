@@ -1,6 +1,6 @@
 cabal-version:      3.4
 name:               linearizable
-version:            0.1.0.0
+version:            0.2.0.0
 synopsis:           Linearizability checker
 description:        Linearizability checker for experimental event histories. This is useful for testing
                     the properties of a distributed system given, for example.

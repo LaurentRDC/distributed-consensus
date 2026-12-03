@@ -45,7 +45,6 @@ import Distributed.Consensus.Raft.Client
     SessionError (..),
     newRequest,
     sendClientRequest,
-    sessionId,
   )
 import qualified Distributed.Consensus.Raft.Client as Client
 import GHC.Generics (Generic)
@@ -211,7 +210,7 @@ data ScenarioInputs
   deriving (Eq, Show)
 
 data Server
-  = MkServer
+  = Server
   { sConfig :: Config Node,
     sSpec :: Implementation Command Node Result State IO
   }
@@ -229,9 +228,9 @@ mkServer ::
   Node ->
   Server
 mkServer storage network fabric hbto etolb etoub seed node =
-  MkServer
+  Server
     { sConfig =
-        MkConfig
+        Config
           { nodeId = node,
             electionTimeoutRange = (etolb, etoub),
             heartBeatTimeout = hbto,
@@ -248,7 +247,7 @@ mkServer storage network fabric hbto etolb etoub seed node =
     }
 
 data Harness
-  = MkHarness
+  = Harness
   { clusterServers :: IntMap Server,
     -- | Open a client session and run an action with it. One session serves
     -- the whole benchmark.
@@ -283,7 +282,7 @@ benchHarness
         mkServer' = mkServer storage network networkFabric hb etlb etup
 
     pure $
-      MkHarness
+      Harness
         { clusterServers =
             IntMap.fromList $
               map (\(serverSeed, n) -> (n, mkServer' serverSeed (fromIntegral n))) serverNodesWithSeeds,
@@ -309,7 +308,7 @@ benchHarness
               receive fabric.responsesMailbox clientNode,
             -- We should generate a random session ID in normal circumstances,
             -- but for a benchmark this doesn't matter
-            generateClientSessionId = pure . sessionId 0 . fromIntegral
+            generateClientSessionId = Client.randomSessionId
           }
 
 send :: Int -> IntMap (TQueue a) -> Node -> a -> IO ()
@@ -387,7 +386,7 @@ networkingImplementation node network fabric =
         }
 
 data NetworkFabric
-  = MkNetworkFabric
+  = NetworkFabric
   { rpcMailbox :: Mailbox (RPC Command Node State),
     rpcResultsMailbox :: Mailbox (RPCResult Node Result),
     requestsMailbox :: Mailbox (ClientRequest Command Node),
@@ -398,7 +397,7 @@ data NetworkFabric
 
 newNetworkFabric :: Set Node -> IO NetworkFabric
 newNetworkFabric nodes =
-  MkNetworkFabric
+  NetworkFabric
     <$> newMailbox
     <*> newMailbox
     <*> newMailbox

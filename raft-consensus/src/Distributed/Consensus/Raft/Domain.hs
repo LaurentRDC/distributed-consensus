@@ -11,9 +11,7 @@ module Distributed.Consensus.Raft.Domain
     LogIndex,
 
     -- * Sessions and sequences
-    SessionId,
-    sessionId,
-    sessionIdWords,
+    SessionId (..),
     SequenceNum,
 
     -- ** Read-only sequences
@@ -68,28 +66,21 @@ instance (Binary node) => Binary (ClusterConfiguration node)
 
 -- | Uniquely identifies a session between a cluster and a client or admin, globally. This
 -- value should be generated at random.
-data SessionId = MkSessionId Word64 Word64
+data SessionId = SessionId Word64 Word64
   deriving (Eq, Show, Ord, Generic)
 
 instance Binary SessionId
 
 instance Uniform SessionId
 
-sessionId :: Word64 -> Word64 -> SessionId
-sessionId = MkSessionId
-
--- | The two words a 'SessionId' was built from; the inverse of 'sessionId'.
-sessionIdWords :: SessionId -> (Word64, Word64)
-sessionIdWords (MkSessionId hi lo) = (hi, lo)
-
 -- | Incrementing sequence number for every client or admin request
 -- in the same session.
-newtype SequenceNum = MkSequenceNum Word64
+newtype SequenceNum = SequenceNum Word64
   deriving stock (Eq, Ord)
   deriving newtype (Show, Real, Num, Enum, Bounded, Integral, Binary)
 
 -- | Incrementing counter for each round of approval for a read-only query.
-newtype ReadOnlySequenceNum = MkReadOnlySequenceNum Word64
+newtype ReadOnlySequenceNum = ReadOnlySequenceNum Word64
   deriving stock (Eq, Ord)
   deriving newtype (Show, Real, Num, Enum, Bounded, Integral, Binary)
 

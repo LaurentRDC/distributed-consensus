@@ -77,7 +77,7 @@ testAdminCommands getTransport = testCase "Tests that admin commands are communi
       sendAdminResponse
         serverNetwork
         (requestOriginator req)
-        ( MkResponse
+        ( Response
             { responseRequestId = requestId req,
               responseClusterLeader = Nothing,
               responsePayload = response
