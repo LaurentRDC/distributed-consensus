@@ -204,8 +204,16 @@ data SessionError
     Timeout
   | -- | The node contacted is not the leader, and does not know who is.
     NoKnownLeader
+  | -- | This session is expired; either its ID has been re-used,
+    -- or no heartbeat was received by the cluster for too long.
+    --
+    -- Once a 'SessionExpired' has been received, all future
+    -- requests will receive the same answer. The current session
+    -- should be closed, and a new one should be opened.
+    ExpiredSession SessionId
   | -- | The cluster responded with a kind of response which does not
-    -- answer this kind of request. This should never happen.
+    -- answer this kind of request. This should never happen, and
+    -- is grounds for an exception.
     UnexpectedResponse
   deriving (Eq, Show, Ord)
 
@@ -284,6 +292,7 @@ exchange session timeout mContact req@(Request reqId _ _ _) = do
                 True -> pure $ Left Timeout
                 False -> attempt Nothing -- leader will have been updated by 'updateLeader'
             Just (Response _ Nothing NotLeader) -> pure $ Left NoKnownLeader
+            Just (Response _ _ SessionExpired) -> pure $ Left $ ExpiredSession (sessionId session)
             Just (Response _ mLeader payload) -> pure $ Right (mLeader, payload)
 
   attempt mContact

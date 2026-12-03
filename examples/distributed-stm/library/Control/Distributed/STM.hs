@@ -171,6 +171,7 @@ cluster leader = do
                     -- TODO: proper retrying
                     liftIO (threadDelay 100_000)
                     send
+                  Left (ExpiredSession _) -> liftIO $ throwIO $ userError "Unexpected response"
                   Left UnexpectedResponse -> liftIO $ throwIO $ userError "Unexpected response"
                   Right x -> pure x
 

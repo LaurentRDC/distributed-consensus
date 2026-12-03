@@ -45,6 +45,7 @@ instance (Binary id, Binary node, Binary payload) => Binary (Request id node pay
 data ResponsePayload response
   = HeartbeatEcho
   | NotLeader
+  | SessionExpired
   | ResponsePayload !response
   deriving (Eq, Show, Generic)
 

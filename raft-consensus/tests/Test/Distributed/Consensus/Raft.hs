@@ -336,7 +336,8 @@ propClusterWith printTrace updateExplorationOptions faultInjection raceOrNot =
                         | otherwise -> case nextCandidate target nodeSet of
                             Nothing -> giveUp "No known nodes to query"
                             Just candidate -> Client.setLeader session candidate >> attempt payload nodeSet (remaining - clientRetryTick) candidate
-                      Left UnexpectedResponse -> giveUp "Unexpected response"
+                      Left (ExpiredSession _) -> fail "Expired session"
+                      Left UnexpectedResponse -> fail "Unexpected response"
                       (Right result) -> pure (Just result)
                   where
                     giveUp why =
