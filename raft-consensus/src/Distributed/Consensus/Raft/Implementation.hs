@@ -69,6 +69,9 @@ nullTracer _ = pure ()
 --
 -- See @raft-consensus-distributed-process@ for an implementation that fits
 -- in the Cloud Haskell ecosystem.
+--
+-- If you want to implement your own 'Networking', you might want to use serialization
+-- instances provided in other helper packages, such as @raft-consensus-serialise-instances@.
 data Networking entry node result state m = Networking
   { -- | Send a remote procedure call to another Raft node.
     --
@@ -118,6 +121,9 @@ data Networking entry node result state m = Networking
 --
 -- This is broken out into its own type so that it can be provided cleanly by
 -- third-party packages. For example, see the @raft-consensus-wal@ package.
+--
+-- If you want to implement your own 'Persistence', you might want to use serialization
+-- instances provided in other helper packages, such as @raft-consensus-serialise-instances@.
 data Persistence entry node state m = Persistence
   { -- | Read log entries, starting from and including, a given 'LogIndex'
     readLogEntriesFrom :: node -> LogIndex -> m [(Term, LogIndex, LogEntry entry node)],

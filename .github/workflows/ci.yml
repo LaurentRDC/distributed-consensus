@@ -94,6 +94,7 @@ jobs:
           cabal test raft-consensus --test-options="-j1 --schedule-bound=10 --branching-factor=2 --num-racy-tests=2"
           cabal test raft-consensus-wal
           cabal test raft-consensus-distributed-process
+          cabal test raft-consensus-serialise-instances
           cabal test wal
           cabal test linearizable
 

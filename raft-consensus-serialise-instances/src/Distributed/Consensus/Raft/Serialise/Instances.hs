@@ -1,26 +1,22 @@
-{-# LANGUAGE DeriveGeneric #-}
 {-# LANGUAGE LambdaCase #-}
 {-# OPTIONS_GHC -Wno-orphans #-}
 
--- This module exists for a single purpose: to show that all of the
--- types required to write an 'Implementation' are exported by
--- "Distributed.Consensus.Raft".
+-- |
+-- Module:      $module
+-- Copyright:   (c) Laurent P. René de Cotret
+-- License:     BSD 3-Clause
 --
--- To ensure this, we implement de/serialisation via the
--- @serialise@ package
-module Interface.Server
-  ( implementation,
-    CounterOp (..),
-    Node,
-    Result,
-  )
-where
+-- 'Serialise' instances for the types of "Distributed.Consensus.Raft".
+--
+-- This module exports nothing but instances; import it with @import Distributed.Consensus.Raft.Serialise.Instances ()@.
+--
+-- Encodings are written by hand rather than derived through 'GHC.Generics.Generic',
+-- so that they do not change when constructors or fields are reordered.
+module Distributed.Consensus.Raft.Serialise.Instances () where
 
-import Codec.Serialise (Serialise (..), deserialise, serialise)
+import Codec.Serialise (Serialise (..))
 import Codec.Serialise.Decoding (Decoder, decodeListLen, decodeListLenOf, decodeWord, decodeWord64)
 import Codec.Serialise.Encoding (Encoding, encodeListLen, encodeWord, encodeWord64)
-import qualified Data.ByteString.Lazy as BSL
-import Data.Functor ((<&>))
 import Distributed.Consensus.Raft
   ( AdminCommand (..),
     AdminCommandResult (..),
@@ -32,14 +28,12 @@ import Distributed.Consensus.Raft
     ClusterMembershipError (..),
     ClusterMembershipRequest (..),
     ClusterMembershipResult (..),
-    Command (Command),
-    Implementation (..),
+    Command (..),
+    CommandResponse (..),
     InstallSnapshot (..),
     InstallSnapshotResult (..),
     LogEntry (..),
     LogIndex,
-    Networking (..),
-    Persistence (..),
     RPC (..),
     RPCResult (..),
     ReadOnlySequenceNum,
@@ -49,61 +43,13 @@ import Distributed.Consensus.Raft
     RequestVoteResult (..),
     Response (..),
     ResponsePayload (..),
+    Role (..),
     SequenceNum,
     SessionId (..),
     Snapshot (..),
     SnapshotMetadata (..),
-    StateMachineStep (..),
     Term,
-    nullTracer,
   )
-import GHC.Generics (Generic)
-
-type State = Int
-
-type Result = Int
-
-type Node = Int
-
-data CounterOp = ReadCounter | Increment | Decrement
-  deriving (Generic)
-
-instance Serialise CounterOp
-
-implementation :: Implementation CounterOp Node Result State IO
-implementation =
-  Implementation
-    { persistence =
-        Persistence
-          { readLogEntriesFrom = \_ _ -> BSL.getContents <&> deserialise,
-            writeLogEntry = \_ -> BSL.putStr . serialise,
-            truncateLogEntriesFrom = \_ _ -> pure (),
-            readTerm = \_ -> BSL.getContents <&> deserialise,
-            writeTerm = \_ -> BSL.putStr . serialise,
-            readVotedFor = \_ _ -> BSL.getContents <&> deserialise,
-            writeVotedFor = \_ _ _ -> pure (),
-            readSnapshot = \_ -> BSL.getContents <&> deserialise,
-            writeSnapshot = \_ -> BSL.putStr . serialise,
-            readCommitIndex = \_ -> BSL.getContents <&> deserialise,
-            writeCommitIndex = \_ _ -> pure ()
-          },
-      stateMachine = \case
-        ReadCounter -> Read id
-        Increment -> Transition $ \st -> (succ st, succ st)
-        Decrement -> Transition $ \st -> (pred st, pred st),
-      networking =
-        Networking
-          { sendRPC = \_ -> BSL.putStr . serialise,
-            sendRPCResult = \_ -> BSL.putStr . serialise,
-            sendClientResponse = \_ -> BSL.putStr . serialise,
-            sendAdminResponse = \_ -> BSL.putStr . serialise,
-            receiveRPC = BSL.getContents <&> deserialise,
-            receiveRPCResult = BSL.getContents <&> deserialise,
-            receiveClientRequests = BSL.getContents <&> deserialise,
-            receiveAdminRequest = BSL.getContents <&> deserialise
-          },
-      tracer = nullTracer
-    }
 
 instance Serialise Term where
   encode = encodeIntegral
@@ -120,6 +66,19 @@ instance Serialise SequenceNum where
 instance Serialise ReadOnlySequenceNum where
   encode = encodeIntegral
   decode = decodeIntegral
+
+instance Serialise Role where
+  encode = \case
+    Leader -> variant 0 []
+    Follower -> variant 1 []
+    Candidate -> variant 2 []
+    NonMember -> variant 3 []
+  decode = decodeVariant $ \case
+    0 -> pure Leader
+    1 -> pure Follower
+    2 -> pure Candidate
+    3 -> pure NonMember
+    t -> unknownTag t
 
 instance Serialise SessionId where
   encode (SessionId hi lo) = fields [encodeWord64 hi, encodeWord64 lo]
@@ -146,11 +105,13 @@ instance (Serialise r) => Serialise (ResponsePayload r) where
   encode = \case
     HeartbeatEcho -> variant 0 []
     NotLeader -> variant 1 []
-    ResponsePayload r -> variant 2 [encode r]
+    SessionExpired -> variant 2 []
+    ResponsePayload r -> variant 3 [encode r]
   decode = decodeVariant $ \case
     0 -> pure HeartbeatEcho
     1 -> pure NotLeader
-    2 -> ResponsePayload <$> decode
+    2 -> pure SessionExpired
+    3 -> ResponsePayload <$> decode
     t -> unknownTag t
 
 instance (Serialise i, Serialise n, Serialise p) => Serialise (Request i n p) where
@@ -215,13 +176,21 @@ instance (Ord node, Serialise node, Serialise state) => Serialise (Snapshot node
   encode s = fields [encode (sMetadata s), encode (sData s), encode (sCluster s)]
   decode = decodeFields 3 (Snapshot <$> decode <*> decode <*> decode)
 
+instance (Serialise entry) => Serialise (Command entry) where
+  encode (Command rid e) = fields [encode rid, encode e]
+  decode = decodeFields 2 (Command <$> decode <*> decode)
+
+instance (Serialise result) => Serialise (CommandResponse node result) where
+  encode (CommandResponse r rid) = fields [encode r, encode rid]
+  decode = decodeFields 2 (CommandResponse <$> decode <*> decode)
+
 instance (Ord node, Serialise node, Serialise entry) => Serialise (LogEntry entry node) where
   encode = \case
-    LogEntryCommand (Command rid e) -> variant 0 [encode rid, encode e]
+    LogEntryCommand c -> variant 0 [encode c]
     LogEntryLeaderChange -> variant 1 []
     LogEntryMembershipChange c -> variant 2 [encode c]
   decode = decodeVariant $ \case
-    0 -> (\rid e -> LogEntryCommand (Command rid e)) <$> decode <*> decode
+    0 -> LogEntryCommand <$> decode
     1 -> pure LogEntryLeaderChange
     2 -> LogEntryMembershipChange <$> decode
     t -> unknownTag t

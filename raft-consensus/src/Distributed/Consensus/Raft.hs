@@ -58,6 +58,10 @@
 -- These pieces are bundled in an 'Implementation'. Once this is done, you are ready to start individual
 -- nodes of your cluster using 'runRaftServer' or 'withRaftServer'.
 --
+-- If you wish to implement your own networking and/or persistence, you will need to
+-- implement your own serialization and deserialization. To help with this, check out other
+-- supporting packages such as @raft-consensus-serialise-instances@.
+--
 -- === How does one interact with a @raft-consensus@-based cluster?
 --
 -- There are two ways to interact with a cluster:
