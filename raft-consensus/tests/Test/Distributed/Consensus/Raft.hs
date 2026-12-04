@@ -16,7 +16,7 @@ where
 
 import Control.Applicative ((<|>))
 import Control.Concurrent.Class.MonadMVar (MVar, newEmptyMVar, putMVar, takeMVar)
-import Control.Concurrent.Class.MonadSTM (MonadSTM, TQueue, TVar, atomically, flushTQueue, newTQueueIO, newTVarIO, readTQueue, readTVar, readTVarIO, retry, writeTQueue, writeTVar)
+import Control.Concurrent.Class.MonadSTM (MonadSTM, TQueue, TVar, atomically, flushTQueue, modifyTVar', newTQueueIO, newTVarIO, readTQueue, readTVar, readTVarIO, retry, writeTQueue, writeTVar)
 import qualified Control.Concurrent.Linearizable as Linearizable
 import Control.Exception (Exception)
 import Control.Monad (replicateM, unless, void, when)
@@ -623,7 +623,7 @@ mkServer debug resources hbto etolb etoub faultProb seed node =
                   readVotedFor = readVotedForTest resources.votePersistence,
                   writeVotedFor = writeVotedForTest resources.votePersistence,
                   readSnapshot = readTest resources.snapshotPersistence,
-                  writeSnapshot = \self snapshot -> writeTest resources.snapshotPersistence self (Just snapshot),
+                  writeSnapshot = writeSnapshotTest resources.snapshotPersistence resources.logPersistence,
                   readCommitIndex = readTest resources.commitIndexPersistence,
                   writeCommitIndex = writeTest resources.commitIndexPersistence
                 },
@@ -770,10 +770,12 @@ writeLogEntryTest ::
   m ()
 writeLogEntryTest storage self batch = case IntMap.lookup (fromIntegral self) storage of
   Nothing -> error $ "Persistence badly configured: missing node " <> show self
-  Just var -> atomically $ do
-    log' <- readTVar var
-    -- Overwriting the log with new conflicting entries is important to ensure below
-    writeTVar var (Map.fromList [(ix, (term, entry)) | (term, ix, entry) <- batch] <> log')
+  Just var ->
+    atomically $
+      modifyTVar'
+        var
+        -- Overwriting the log with new conflicting entries is important to ensure below
+        (Map.fromList [(ix, (term, entry)) | (term, ix, entry) <- batch] <>)
 
 truncateLogEntriesTest ::
   (MonadSTM m) =>
@@ -783,9 +785,7 @@ truncateLogEntriesTest ::
   m ()
 truncateLogEntriesTest storage self truncateFrom = case IntMap.lookup (fromIntegral self) storage of
   Nothing -> error $ "Persistence badly configured: missing node " <> show self
-  Just var -> atomically $ do
-    log' <- readTVar var
-    writeTVar var (log' `Map.restrictKeys` Set.fromAscList [0 .. pred truncateFrom])
+  Just var -> atomically $ modifyTVar' var (`Map.restrictKeys` Set.fromDistinctAscList [0 .. pred truncateFrom])
 
 readLogEntriesFromTest :: (MonadSTM m) => IntMap (TVar m (Map LogIndex (Term, LogEntry Command Node))) -> Node -> LogIndex -> m [(Term, LogIndex, LogEntry Command Node)]
 readLogEntriesFromTest storage self logIndex = case IntMap.lookup (fromIntegral self) storage of
@@ -795,9 +795,7 @@ readLogEntriesFromTest storage self logIndex = case IntMap.lookup (fromIntegral 
 writeVotedForTest :: (MonadSTM m) => IntMap (TVar m (Map Term Node)) -> Node -> Term -> Maybe Node -> m ()
 writeVotedForTest storage self term value = case IntMap.lookup (fromIntegral self) storage of
   Nothing -> error $ "Persistence badly configured: missing node " <> show self
-  Just var -> atomically $ do
-    m <- readTVar var
-    writeTVar var (Map.alter (const value) term m)
+  Just var -> atomically $ modifyTVar' var (Map.alter (const value) term)
 
 readVotedForTest :: (MonadSTM m) => IntMap (TVar m (Map Term Node)) -> Node -> Term -> m (Maybe Node)
 readVotedForTest storage self term = case IntMap.lookup (fromIntegral self) storage of
@@ -813,6 +811,20 @@ readTest :: (MonadSTM m) => IntMap (TVar m a) -> Node -> m a
 readTest storage self = case IntMap.lookup (fromIntegral self) storage of
   Nothing -> error $ "Persistence badly configured: missing node " <> show self
   Just var -> readTVarIO var
+
+writeSnapshotTest ::
+  (MonadSTM m) =>
+  IntMap (TVar m (Maybe (Snapshot Node State))) ->
+  IntMap (TVar m (Map LogIndex (Term, LogEntry Command Node))) ->
+  Node ->
+  Snapshot Node State ->
+  m ()
+writeSnapshotTest snapshots logs self snapshot =
+  case (IntMap.lookup (fromIntegral self) snapshots, IntMap.lookup (fromIntegral self) logs) of
+    (Just snapshotVar, Just logVar) -> atomically $ do
+      writeTVar snapshotVar (Just snapshot)
+      modifyTVar' logVar (Map.dropWhileAntitone (<= snapshot.sMetadata.smLastIncludedIndex))
+    _ -> error $ "writeSnapshotTest: the impossible happened! Missing node " <> show self
 
 send ::
   (MonadSTM m) =>
