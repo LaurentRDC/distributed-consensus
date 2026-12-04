@@ -1,5 +1,9 @@
 # Revision history for raft-consensus
 
+## 0.2.1.0
+
+* Fixed an issue where server threads spawned from `Distributed.Process.Raft.runRaftServer` would not get cleaned up properly following a crash.
+
 ## 0.2.0.0
 
 ### Breaking changes

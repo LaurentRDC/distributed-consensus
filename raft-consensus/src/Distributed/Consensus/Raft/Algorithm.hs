@@ -13,11 +13,12 @@ where
 import Control.Concurrent.Class.MonadMVar (MonadMVar, putMVar)
 import Control.Concurrent.Class.MonadSTM (atomically, flushTQueue, readTQueue, retry, tryPeekTQueue, writeTQueue)
 import Control.Monad (forever, unless, void, when)
-import Control.Monad.Class.MonadAsync (MonadAsync, async, cancel, link)
+import Control.Monad.Class.MonadAsync (MonadAsync, link, withAsync)
 import Control.Monad.Class.MonadFork (MonadFork, labelThisThread)
 import Control.Monad.Class.MonadThrow (MonadMask)
 import Control.Monad.Class.MonadTimer (MonadDelay)
 import Control.Monad.Trans.Class (lift)
+import qualified Control.Monad.Trans.RWS.CPS as RWS
 import Data.Foldable (for_, toList, traverse_)
 import Data.Function ((&))
 import Data.Functor ((<&>))
@@ -136,46 +137,50 @@ server = do
   queue <- view eventQueue
   writeQueue <- view persistenceQueue
 
-  t1 <- lift $ async $ receiveRPCsThread impl queue
-  t2 <- lift $ async $ receiveRPCResultsThread impl queue
-  t3 <- lift $ async $ receiveClientRequestsThread impl queue
-  t4 <- lift $ async $ receiveAdminRequestsThread impl queue
-  let receiveLoops = [t1, t2, t3, t4]
-  for_ receiveLoops (lift . link)
-
   s <- self
-  w <- lift $ async $ persistenceThread s impl queue writeQueue
-  lift $ link w
+  env <- RWS.ask
+  st <- RWS.get
 
-  -- There are some initialization steps which require the configuration.
-  -- Instead of coupling 'initialRaftState' with the configuration,
-  -- we perform some initialization here.
-  ps <- peers
-  followerProgress .= Map.fromSet (const (newFollowerState 0)) ps
+  let withAsyncLinked outer inner =
+        withAsync outer (\tid -> link tid >> inner)
 
-  restoreState
-
-  -- NonMembers don't participate in elections, but also don't hold elections
-  -- for themselves. This prevents a NonMember from electing itself as the leader
-  -- of its own trivial cluster
-  r <- use role
-  unless (r == NonMember) $ do
-    resetHeartBeatTimer
-    resetElectionTimer
-
-  let loop = do
-        dequeueEvent >>= \case
-          Nothing -> pure () -- shutdown
-          Just ev -> do
-            trace (`EventReceived` ev)
-            handleEvent ev
-            loop
-
-  loop
-
-  for_ receiveLoops (lift . cancel)
-  trace GracefulShutdown
+  lift $
+    withAsyncLinked (receiveRPCsThread impl queue) $
+      withAsyncLinked (receiveRPCResultsThread impl queue) $
+        withAsyncLinked (receiveClientRequestsThread impl queue) $
+          withAsyncLinked (receiveAdminRequestsThread impl queue) $
+            withAsyncLinked (persistenceThread s impl queue writeQueue) $
+              fst <$> RWS.evalRWST serverMain env st
   where
+    serverMain = do
+      -- There are some initialization steps which require the configuration.
+      -- Instead of coupling 'initialRaftState' with the configuration,
+      -- we perform some initialization here.
+      ps <- peers
+      followerProgress .= Map.fromSet (const (newFollowerState 0)) ps
+
+      restoreState
+
+      -- NonMembers don't participate in elections, but also don't hold elections
+      -- for themselves. This prevents a NonMember from electing itself as the leader
+      -- of its own trivial cluster
+      r <- use role
+      unless (r == NonMember) $ do
+        resetHeartBeatTimer
+        resetElectionTimer
+
+      let loop = do
+            dequeueEvent >>= \case
+              Nothing -> pure () -- shutdown
+              Just ev -> do
+                trace (`EventReceived` ev)
+                handleEvent ev
+                loop
+
+      loop
+
+      trace GracefulShutdown
+
     receiveRPCsThread impl queue = do
       labelThisThread "receiceRPCs"
       let recv = impl.networking.receiveRPC
