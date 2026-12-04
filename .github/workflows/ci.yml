@@ -7,6 +7,7 @@ on:
       - 'hie.yaml'
       - '*.md'
       - '.helix/*/**'
+      - '.github/workflows/endurance.yaml'
     branches: [master]
   pull_request:
 

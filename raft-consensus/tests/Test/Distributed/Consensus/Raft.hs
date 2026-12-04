@@ -19,18 +19,18 @@ import Control.Concurrent.Class.MonadMVar (MVar, newEmptyMVar, putMVar, takeMVar
 import Control.Concurrent.Class.MonadSTM (MonadSTM, TQueue, TVar, atomically, flushTQueue, modifyTVar', newTQueueIO, newTVarIO, readTQueue, readTVar, readTVarIO, retry, writeTQueue, writeTVar)
 import qualified Control.Concurrent.Linearizable as Linearizable
 import Control.Exception (Exception)
-import Control.Monad (replicateM, unless, void, when)
+import Control.Monad (replicateM, unless, void)
 import Control.Monad.Class.MonadAsync (async, asyncThreadId, concurrently_, forConcurrently_, race_, wait, waitCatch, withAsync)
 import Control.Monad.Class.MonadFork (ThreadId, throwTo)
 import Control.Monad.Class.MonadTest (exploreRaces)
 import Control.Monad.Class.MonadTime (getMonotonicTimeNSec)
 import Control.Monad.Class.MonadTimer (threadDelay, timeout)
-import Control.Monad.IOSim (ExplorationOptions, IOSim, ScheduleControl (ControlDefault), controlSimTrace, exploreSimTrace, traceM)
+import Control.Monad.IOSim (ExplorationOptions, IOSim, ScheduleControl (ControlDefault), controlSimTrace, exploreSimTrace, runSimTrace, traceM)
 import Data.Functor ((<&>))
 import Data.IntMap (IntMap)
 import qualified Data.IntMap.Strict as IntMap
 import qualified Data.IntSet as IntSet
-import Data.List (genericLength, zip4)
+import Data.List (zip4)
 import Data.List.NonEmpty (NonEmpty, nonEmpty)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -56,6 +56,7 @@ import Distributed.Consensus.Raft
     Snapshot,
     Term,
     runRaftServer,
+    simpleConfig,
   )
 import qualified Distributed.Consensus.Raft as Raft
 import Distributed.Consensus.Raft.Admin
@@ -78,22 +79,27 @@ import Distributed.Consensus.Raft.Client
   )
 import qualified Distributed.Consensus.Raft.Client as Client
 import System.Random (RandomGen, mkStdGen64, randomR, uniformR)
+import System.Random.Stateful (runStateGen, uniformDoublePositive01M)
 import Test.Distributed.Consensus.Raft.Client (RaftClientTrace (..), checkLinearizability)
-import Test.Distributed.Consensus.Raft.Options (PrintTrace (..), setNumRacyTests, withExplorationOptions, withPrintTraceOption)
+import Test.Distributed.Consensus.Raft.Options (EnduranceDuration (EnduranceDuration), PrintTrace (..), setNumRacyTests, withEnduranceDurationOption, withExplorationOptions, withPrintTraceOption)
 import Test.Distributed.Consensus.Raft.Properties (FaultInjection (..), allProperties)
 import Test.Distributed.Consensus.Raft.Scenario (checkScenario)
 import qualified Test.Distributed.Consensus.Raft.Session as Session
-import Test.StateMachine (Command, Node (Node), Result, State, step)
-import Test.Tasty (TestTree, testGroup)
+import Test.StateMachine (Command, Node (Node), Result, State, randomCommands, step)
+import Test.Tasty (TestTree, localOption, testGroup)
 import Test.Tasty.QuickCheck
   ( Arbitrary (arbitrary),
     Gen,
     Property,
+    QuickCheckTests (QuickCheckTests),
     Testable (property),
     chooseBoundedIntegral,
     counterexample,
     elements,
     forAll,
+    forAllBlind,
+    ioProperty,
+    label,
     testProperty,
     vectorOf,
   )
@@ -115,7 +121,10 @@ tests =
             "With fault injection"
             [ testClusterWithoutRaces FaultInjection,
               testClusterWithRaces FaultInjection
-            ]
+            ],
+          testGroup
+            "Endurance"
+            [enduranceTest]
         ],
       testGroup
         "Session tests"
@@ -171,6 +180,65 @@ propClusterWith printTrace scheduling faultInjection =
       PrintTrace False -> id
       PrintTrace True -> Debug.traceShowId
 
+enduranceTest :: TestTree
+enduranceTest =
+  withPrintTraceOption $ \printTrace ->
+    withEnduranceDurationOption $ \(EnduranceDuration seconds) ->
+      -- This is a single very long test
+      localOption (QuickCheckTests 1) $
+        testProperty "Endurance test" $
+          propEndurance printTrace seconds
+
+data EnduranceRunSummary = EnduranceRunSummary
+  { requestsIssued :: !Int,
+    requestsServed :: !Int,
+    elapsedSimulatedTime :: !Word64
+  }
+
+instance Show EnduranceRunSummary where
+  show summary =
+    mconcat
+      [ show summary.requestsIssued,
+        " requests issued, ",
+        show summary.requestsServed,
+        " requests served, in ",
+        show (summary.elapsedSimulatedTime `div` 1_000_000_000),
+        " simulated seconds"
+      ]
+
+propEndurance :: PrintTrace -> Int -> Property
+propEndurance printTrace seconds = ioProperty $ do
+  config <- simpleConfig (Node 0) -- just to get reasonable timings. The node isn't used
+  pure $
+    forAllBlind (genEnduranceInputs config (1_000_000_000 * fromIntegral seconds)) $ \scenarioInputs ->
+      counterexample (Text.unpack $ pShow scenarioInputs) $
+        checkScenario
+          (allProperties @Command @Node @Result @State FaultInjection)
+          summarizeRequest
+          (EnduranceRunSummary 0 0 0)
+          (\summary -> label (show summary) True)
+          ( runSimTrace $
+              runScenario
+                ( case printTrace of
+                    PrintTrace False -> id
+                    PrintTrace True -> Debug.traceShowId
+                )
+                FaultInjection
+                (pure ()) -- no racing
+                scenarioInputs
+          )
+  where
+    summarizeRequest (EnduranceRunSummary issued served elapsed) (RaftClientTrace _ event) =
+      EnduranceRunSummary
+        { requestsIssued = succ issued,
+          requestsServed =
+            maybe
+              served
+              (const (succ served))
+              (snd (Linearizable.operation event)),
+          elapsedSimulatedTime = max elapsed (Linearizable.timestampReq event)
+        }
+
 runScenario ::
   forall s.
   (forall a. (Show a) => a -> a) ->
@@ -204,29 +272,47 @@ runScenario debug faultInjection raceOrNot scenarioInputs =
                 forConcurrently_ harness.clusterServers $ \server ->
                   shutDownNode server.sConfig.nodeId
     race_
-      (threadDelay (fromIntegral scenarioTimeUpperBound) >> fail "Possible infinite loop detected")
+      (threadDelay scenarioTimeUpperBound >> fail "Possible infinite loop detected")
       scenario
   where
     -- In order to detect infinite loops, especially in CI,
     -- we use a *very generous* scenario timeout.
-    timeStep = max clientRetryTick scenarioInputs.electionTimeoutUpperBound
+    timeStep = fromIntegral (max clientRetryTick scenarioInputs.electionTimeoutUpperBound)
+    scenarioTimeUpperBound :: Int
     scenarioTimeUpperBound =
-      10 * timeStep -- Baseline
-      -- To ensure all lone nodes have time to join, and then leave
+      10
+        * timeStep -- Baseline
+        -- To ensure all lone nodes have time to join, and then leave
         + 3
-          * maybe 0 maximum (nonEmpty $ sum <$> scenarioInputs.loneNodesWait)
+          * maximum
+            ( 0
+                : [ fromIntegral beforeJoin + fromIntegral beforeLeave
+                  | (beforeJoin, beforeLeave) <- scenarioInputs.loneNodesWait
+                  ]
+            )
         -- To ensure all client requests have time to be served, we wait
         -- for the client with the most commands as if ever command
         -- was retried for the maximum number of times.
-        + maybe 0 maximum (nonEmpty $ genericLength <$> IntMap.elems scenarioInputs.commands)
-          * ( clientRequestTimeout scenarioInputs
-                + clientRetryBudget scenarioInputs
-                + clientRetryTick
-            )
+        + clientsTimeUpperBound
         -- To ensure membership changes have time to land
         + 3
           * 6 -- 6 attempts
           * timeStep
+
+    clientsTimeUpperBound :: Int
+    clientsTimeUpperBound = case scenarioInputs.commands of
+      FixedCommands cmds ->
+        maybe 0 maximum (nonEmpty $ length <$> IntMap.elems cmds)
+          * requestTimeUpperBound
+      CommandsUntil _ end ->
+        fromIntegral (end `div` 1_000) -- 1000 == nanoseconds to microseconds
+          + requestTimeUpperBound
+
+    requestTimeUpperBound :: Int
+    requestTimeUpperBound =
+      fromIntegral (clientRequestTimeout scenarioInputs)
+        + fromIntegral (clientRetryBudget scenarioInputs)
+        + fromIntegral clientRetryTick
 
     runServers ::
       Harness s ->
@@ -279,6 +365,16 @@ runScenario debug faultInjection raceOrNot scenarioInputs =
               (runServerWithFaults server Raft.LoneNode)
         )
 
+    clientsDone :: Word64 -> Bool
+    clientsDone now = case scenarioInputs.commands of
+      FixedCommands _ -> False
+      CommandsUntil _ end -> now >= end
+
+    clientCommands :: Int -> [Command]
+    clientCommands client = case scenarioInputs.commands of
+      FixedCommands cmds -> cmds IntMap.! client
+      CommandsUntil seed _ -> randomCommands (mkStdGen64 (seed + fromIntegral client))
+
     runClients ::
       Harness s ->
       IOSim s ()
@@ -294,7 +390,7 @@ runScenario debug faultInjection raceOrNot scenarioInputs =
             -- receives a reply (due to a bug)
             (clientRequestTimeout scenarioInputs)
             (clientRetryBudget scenarioInputs)
-            (scenarioInputs.commands IntMap.! (clientNode - minClientNode))
+            (clientCommands (clientNode - minClientNode))
       where
         minClientNode = IntSet.findMin $ IntMap.keysSet harness.hClients
 
@@ -307,12 +403,16 @@ runScenario debug faultInjection raceOrNot scenarioInputs =
           Microseconds ->
           [Command] ->
           IOSim s ()
-        runClient clientNode session maxTime retryBudget = go (Set.singleton (0 :: Node))
+        runClient clientNode session maxTime retryBudget = continue (Set.singleton (0 :: Node))
           where
             -- \| Given a node, and a set of known nodes, deterministically pick another
             -- node from the set.
             nextCandidate :: Node -> Set Node -> Maybe Node
             nextCandidate failed known = Set.lookupGT failed known <|> Set.lookupMin known
+
+            continue knownNodes remaining = do
+              now <- getMonotonicTimeNSec
+              unless (clientsDone now) $ go knownNodes remaining
 
             go _ [] = pure ()
             go knownNodes (command : rest) = do
@@ -324,7 +424,7 @@ runScenario debug faultInjection raceOrNot scenarioInputs =
                   traceM (RaftClientTrace clientNode (Linearizable.Event start end (command, Just result)))
                 Nothing ->
                   traceM (RaftClientTrace clientNode (Linearizable.Event start maxBound (command, Nothing @Result)))
-              go knownNodes rest
+              continue knownNodes rest
               where
                 attempt payload nodeSet remaining target = do
                   threadDelay (fromIntegral clientRetryTick)
@@ -382,8 +482,17 @@ data ScenarioInputs
     numClientNodes :: Int,
     loneNodesWait :: [(Microseconds, Microseconds)],
     -- | Zero-indexed commands per client node.
-    commands :: IntMap [Command]
+    commands :: ClientWorkload
   }
+  deriving (Eq, Show)
+
+data ClientWorkload
+  = FixedCommands (IntMap [Command])
+  | CommandsUntil
+      -- | Random seed
+      Word64
+      -- | Until this simulated time in nanoseconds
+      Word64
   deriving (Eq, Show)
 
 genScenarioInputs :: FaultInjection -> Gen ScenarioInputs
@@ -428,10 +537,37 @@ genScenarioInputs faultInjection = do
         numClientNodes = numClients,
         loneNodesWait = loneWaits,
         commands =
-          IntMap.fromList $
-            zip
-              [0 .. numClients - 1]
-              cmds
+          FixedCommands $
+            IntMap.fromList $
+              zip
+                [0 .. numClients - 1]
+                cmds
+      }
+
+genEnduranceInputs :: Config Node -> Word64 -> Gen ScenarioInputs
+genEnduranceInputs config end = do
+  let clusterSize = 5
+      numClients = 2
+      faultProb = replicate clusterSize 0.001
+      pProb = 0.01
+
+  ss <- vectorOf clusterSize (chooseBoundedIntegral (0, 1_000_000_000_000))
+  pSeed <- chooseBoundedIntegral (0, 1_000_000_000)
+  commandSeed <- chooseBoundedIntegral (0, 1_000_000_000)
+  pure $
+    ScenarioInputs
+      { heartbeatTimeout = config.heartBeatTimeout,
+        electionTimeoutLowerBound = fst config.electionTimeoutRange,
+        electionTimeoutUpperBound = snd config.electionTimeoutRange,
+        seeds = ss,
+        faultProbabilities = faultProb,
+        partitionSeed = pSeed,
+        partitionProbability = pProb,
+        numInitialClusterNodes = clusterSize,
+        numInitialLoneNodes = 0, -- TODO: also exercise a node joining
+        numClientNodes = numClients,
+        loneNodesWait = [],
+        commands = CommandsUntil commandSeed end
       }
 
 data TestFault = TestFault deriving (Show)
@@ -662,13 +798,24 @@ faultInjector ::
   Word64 ->
   TVar (IOSim s) (Maybe (ThreadId (IOSim s))) ->
   IOSim s ()
-faultInjector faultProb seed tidVar = go (mkStdGen64 seed)
+faultInjector faultProb seed tidVar
+  | faultProb <= 0 = pure ()
+  | otherwise = go (mkStdGen64 seed)
   where
     go gen = do
-      threadDelay 10_000
-      let (failProb, nextGen) = uniformR @Double (0, 1) gen
+      -- We want to check for a fault injection every 10ms.
+      -- However, it's very hard on the simulation to wait 10ms
+      -- over and over.
+      -- Instead, let's simulate in how many 10ms tick the next fault is,
+      -- and wait that long!
+      --
+      -- Look up the geometric distribution
+      let (u, nextGen) = runStateGen gen uniformDoublePositive01M
+          ticksToWait = max 1 (ceiling (logBase (1 - faultProb) u))
+
+      threadDelay (ticksToWait * 10_000)
       tid <- atomically $ readTVar tidVar >>= maybe retry pure
-      when (failProb <= faultProb) (throwTo tid TestFault)
+      throwTo tid TestFault
       go nextGen
 
 data Harness s
