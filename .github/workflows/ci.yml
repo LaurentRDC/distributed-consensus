@@ -143,6 +143,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: extractions/setup-just@v3
+
       - uses: haskell-actions/setup@v2
         id: setup
         with:
@@ -169,7 +171,7 @@ jobs:
             ${{ runner.os }}-ghc-${{ env.GHC_VERSION }}-benchmark
 
       - name: Build
-        run: cabal haddock all --haddock-for-hackage
+        run: just gen-docs
 
       - name: Upload Haddock artifacts
         if: ${{ github.ref == 'refs/heads/master' }}
@@ -200,3 +202,25 @@ jobs:
               cabal check
               cd $GITHUB_WORKSPACE
           done
+
+  release-artifacts:
+    needs:
+      - test
+      - cabal-check
+
+    runs-on: ubuntu-24.04
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Build release artifacts
+      run : |
+        cabal sdist all
+
+    - name: Upload build artifacts
+      uses: actions/upload-artifact@v4
+      if: github.ref == 'refs/heads/master'
+      with:
+        name: ${{ runner.os }}-release-artifact
+        path: dist-newstyle/sdist/*
+        retention-days: 7

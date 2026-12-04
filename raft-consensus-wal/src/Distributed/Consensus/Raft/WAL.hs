@@ -7,6 +7,9 @@
 module Distributed.Consensus.Raft.WAL
   ( withPersistence,
 
+    -- * Types
+    RaftRecord (..),
+
     -- * Codecs
     WALCodec (..),
 
@@ -28,7 +31,7 @@ import Data.Functor ((<&>))
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List.NonEmpty (nonEmpty)
 import qualified Data.Map.Strict as Map
-import Distributed.Consensus.Raft (LogEntry, LogIndex, Persistence (..), Snapshot, Term)
+import Distributed.Consensus.Raft (LogEntry (..), LogIndex, Persistence (..), Snapshot (..), Term)
 import GHC.Generics (Generic)
 import System.File.OsPath (withBinaryFile)
 import qualified System.File.OsPath as IO

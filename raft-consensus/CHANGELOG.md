@@ -1,6 +1,6 @@
 # Revision history for raft-consensus
 
-## 0.2.0.0 -- Unreleased
+## 0.2.0.0
 
 ### Breaking changes
 
@@ -10,7 +10,7 @@
 * Data constructors no longer have a `Mk` prefix.
 * `SessionId` and the types needed to serialize requests and responses are now exported.
 
-## 0.1.1.0 -- 2026-11-30
+## 0.1.1.0
 
 * Improved that latency of service read-only requests. In version 0.1.0.0, a read-only request
   could never be served faster than a heartbeat period. Starting with version 0.1.1.0, read-only
@@ -21,6 +21,6 @@
 * Persisting log entries and replicating across the cluster is now performed in parallel, which can
   increase throughput by a factor of 2x under load (#15).
 
-## 0.1.0.0 -- 2026-11-26
+## 0.1.0.0
 
 * First version. Released on an unsuspecting world.

@@ -1,6 +1,6 @@
 cabal-version:      3.4
 name:               raft-consensus-wal
-version:            0.1.0.1
+version:            0.1.1.0
 synopsis:           Write-ahead log support for the raft-consensus library
 -- description:
 homepage:           https://github.com/LaurentRDC/distributed-consensus

@@ -30,6 +30,27 @@ gen-docs:
     # that we want the documentation for the main library
     cabal haddock --haddock-for-hackage raft-consensus-distributed-process:lib:raft-consensus-distributed-process
 
+
+# Download the Github Actions artifacts associated with the current HEAD
+download-artifacts:
+    #!/bin/sh
+    set -eu
+
+    run_id=$(gh run list \
+        --branch master \
+        --commit "$(git rev-parse HEAD)" \
+        --limit 1 \
+        --json databaseId \
+        --jq '.[0].databaseId // empty')
+
+    if [ -z "$run_id" ]; then
+        echo "No GitHub Actions run found for HEAD on master" >&2
+        exit 1
+    fi
+
+    gh run download "$run_id" \
+        -D artifacts
+
 [group('example: distfs')]
 distfs-servers n="5" keep-state="false":
     ./examples/distributed-filesystem/run-servers.sh {{n}} {{ if keep-state == "true" { "--keep-state" } else { "" } }}

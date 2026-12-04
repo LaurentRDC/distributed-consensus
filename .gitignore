@@ -29,3 +29,5 @@ cabal.profiling.project.local~
 # For temporary files used by local examples
 .distfs/
 .dstm/
+# For downloaded artifacts from Github actions
+artifacts/
