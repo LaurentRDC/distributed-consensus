@@ -339,9 +339,22 @@ logMatchingProperty = go mempty mempty <?> "Conflicting entries appended at the 
                 "Expecting a contiguous log"
                 (logIndex == 1 || Map.member (pred logIndex) prefix)
 
+              -- Performance optimization: comparing prefix and prefix'
+              -- scales linearly with the runtime of the simulation, since prefix and prefix'
+              -- grow. This is bad for long-running simulations.
+              --
+              -- However, if you look below, we only ever append to the internal state. This means that
+              -- prefix and prefix' can only differ if:
+              --   * init prefix and init prefix' differ OR
+              --   * lookupMax prefix and lookupMax prefix' differ
+              --
+              -- The key here is that every element in the prefix will go through this
+              -- assertion, so it's safe to only look at, and store, the tip of the prefix. And
+              -- now the comparison is O(1), letting us run this property forever
+              let prefixTip = Map.lookupMax prefix
               case Map.lookup (term, logIndex) seen of
                 Nothing -> pure ()
-                Just (entry', prefix') -> do
+                Just (entry', prefixTip') -> do
                   assert "Different entries for the same term and log index" (entry == entry')
                   assert
                     ( "Log prefix before term "
@@ -350,16 +363,23 @@ logMatchingProperty = go mempty mempty <?> "Conflicting entries appended at the 
                         <> Text.show logIndex
                         <> " differs"
                     )
-                    (prefix == prefix')
+                    (prefixTip == prefixTip')
 
               go
                 (Map.insert node (Map.insert logIndex term prefix) logs)
-                (Map.insertWith (\_ old -> old) (term, logIndex) (entry, prefix) seen)
+                (Map.insertWith (\_ old -> old) (term, logIndex) (entry, prefixTip) seen)
             -- A snapshot is special because it serves as the log prefix
             SnapshotApplied (EventContext _ node) (SnapshotMetadata lastLogIndex lastTerm) -> do
               let thisNode = Map.findWithDefault mempty node logs
-              case Map.lookup (lastTerm, lastLogIndex) seen of
-                Nothing -> do
+              if Map.member (lastTerm, lastLogIndex) seen
+                then
+                  let following
+                        | Map.lookup lastLogIndex thisNode == Just lastTerm = snd (Map.split lastLogIndex thisNode)
+                        | otherwise = mempty
+                   in go
+                        (Map.insert node (Map.insert lastLogIndex lastTerm following) logs)
+                        seen
+                else do
                   assert
                     ( "Expecting a snapshot at term "
                         <> Text.show lastTerm
@@ -368,13 +388,6 @@ logMatchingProperty = go mempty mempty <?> "Conflicting entries appended at the 
                     )
                     False
                   go logs seen
-                Just (_, prefix) ->
-                  let following
-                        | Map.lookup lastLogIndex thisNode == Just lastTerm = snd (Map.split lastLogIndex thisNode)
-                        | otherwise = mempty
-                   in go
-                        (Map.insert node (Map.insert lastLogIndex lastTerm prefix <> following) logs)
-                        seen
             _ -> go logs seen
         )
 
