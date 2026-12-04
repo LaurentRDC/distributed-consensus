@@ -2,10 +2,12 @@ module Test.Distributed.Consensus.Raft.Options
   ( setNumRacyTests,
     withExplorationOptions,
     withPrintTraceOption,
+    withEnduranceDurationOption,
     NumRacyTests,
     ScheduleBound,
     BranchingFactor,
     PrintTrace (..),
+    EnduranceDuration (..),
   )
 where
 
@@ -90,3 +92,16 @@ instance IsOption PrintTrace where
   parseValue = fmap PrintTrace . safeReadBool
   optionHelp = Tagged "Print the execution trace. This is generally only useful for a specific test replay."
   optionCLParser = mkFlagCLParser mempty (PrintTrace True)
+
+withEnduranceDurationOption :: (EnduranceDuration -> TestTree) -> TestTree
+withEnduranceDurationOption = askOption
+
+newtype EnduranceDuration
+  = EnduranceDuration Int -- seconds
+  deriving (Eq, Ord, Show)
+
+instance IsOption EnduranceDuration where
+  defaultValue = EnduranceDuration 10
+  parseValue = fmap EnduranceDuration . safeRead
+  optionName = Tagged "endurance-seconds"
+  optionHelp = Tagged "How many seconds to run the deterministic endurance simulation test."

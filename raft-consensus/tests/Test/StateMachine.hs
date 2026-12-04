@@ -5,14 +5,17 @@ module Test.StateMachine
     State,
     Key (..),
     Command (..),
+    randomCommands,
     Result (..),
     step,
   )
 where
 
+import Data.List (unfoldr)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Distributed.Consensus.Raft (StateMachineStep (..))
+import System.Random (RandomGen, uniformR)
 import Test.Tasty.QuickCheck (Arbitrary (arbitrary), chooseInt, elements, oneof)
 
 -- Simple key-value store
@@ -39,6 +42,18 @@ instance Arbitrary Command where
             Delete <$> elements possibleKeys,
             Get <$> elements possibleKeys
           ]
+
+-- | Lazy, infinite list of random commands from a generator
+randomCommands :: (RandomGen g) => g -> [Command]
+randomCommands = unfoldr (Just . randomCommand)
+  where
+    randomCommand g0 =
+      let (constructor, g1) = uniformR (0 :: Int, 2) g0
+          (key, g2) = uniformR (fromEnum (minBound :: Key), fromEnum (maxBound :: Key)) g1
+       in case constructor of
+            0 -> let (value, g3) = uniformR (0, 10) g2 in (Insert (toEnum key) value, g3)
+            1 -> (Delete (toEnum key), g2)
+            _ -> (Get (toEnum key), g2)
 
 data Result
   = Value Int
