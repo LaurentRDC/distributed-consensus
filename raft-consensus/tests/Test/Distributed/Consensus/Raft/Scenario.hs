@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
@@ -27,8 +28,23 @@ module Test.Distributed.Consensus.Raft.Scenario
   )
 where
 
-import Control.Monad.IOSim (SimEvent, SimEventType (EventLog), SimResult, Trace, selectTraceEvents)
-import Control.Monitor (Monitor, Predicate, ppReasonsWithTrace, predicate, runMonitor)
+import Control.Applicative ((<|>))
+import Control.Monad.IOSim
+  ( SimEvent,
+    SimEventType (EventLog),
+    SimResult (MainReturn),
+    Trace (..),
+    traceSelectTraceEvents,
+  )
+import Control.Monitor
+  ( Monitor,
+    Predicate,
+    endMonitor,
+    feedMonitor,
+    ppReasonsWithTrace,
+    predicate,
+    runMonitor,
+  )
 import Data.Dynamic (Typeable, fromDynamic)
 import Data.Set (Set)
 import qualified Data.Text as Text
@@ -48,42 +64,54 @@ import Distributed.Consensus.Raft
     Term,
   )
 import Distributed.Consensus.Raft.Admin (AdminCommand (..), RequestPayload (..))
-import Test.Tasty.QuickCheck (Property, counterexample)
+import Test.Distributed.Consensus.Raft.Client (RaftClientTrace)
+import Test.Tasty.QuickCheck (Property, counterexample, (.&&.))
 
 type Scenario entry node result state =
   Monitor (RaftTrace entry node result state) ()
 
 -- | Check a scenario over a 'Trace'.
+--
+-- This is done in a streaming fashion, so in principle 'checkScenario' can
+-- run over very large traces.
 checkScenario ::
+  forall entry node result state acc a.
   ( Show entry,
     Show result,
     Show node,
     Show state,
+    Show a,
     Typeable entry,
     Typeable result,
     Typeable node,
     Typeable state
   ) =>
   Scenario entry node result state ->
+  (acc -> RaftClientTrace entry node result -> acc) ->
+  acc ->
+  (acc -> Property) ->
   Trace (SimResult a) SimEvent ->
   Property
-checkScenario scenario trace' =
-  let evs = raftTrace trace'
-   in case runMonitor scenario evs of
-        (Left errs) -> counterexample (Text.unpack $ ppReasonsWithTrace Text.show 3 (zip [0 ..] evs) errs) False
-        -- There have been instances in the past of tests trivially passing
-        -- because no events were emitted!
-        (Right _) -> counterexample "No events emitted" (not (null evs))
+checkScenario scenario foldClientRequests initial checkClientRequests =
+  go 0 [] scenario initial . traceSelectTraceEvents select
+  where
+    select _ (EventLog dyn) = (Right <$> fromDynamic dyn) <|> (Left <$> fromDynamic dyn)
+    select _ _ = Nothing -- internal io-sim event
+    go !ix !recent !monitor !acc = \case
+      -- client event
+      Cons (Left other) rest -> go ix recent monitor (foldClientRequests acc other) rest
+      Cons (Right ev) rest -> case feedMonitor ix ev monitor of
+        Left errs -> failure ((ix, ev) : recent) errs
+        Right monitor' -> go (succ ix) (keepRecent ((ix, ev) : recent)) monitor' acc rest
+      Nil MainReturn {} -> case endMonitor monitor of
+        Left errs -> failure recent errs
+        Right _ -> counterexample "No events emitted" (ix > 0) .&&. checkClientRequests acc
+      Nil result -> counterexample ("Simulation did not complete normally: " <> show result) False
 
-raftTrace ::
-  (Typeable entry, Typeable result, Typeable node, Typeable state) =>
-  Trace (SimResult a) SimEvent -> [RaftTrace entry node result state]
-raftTrace =
-  selectTraceEvents
-    ( \_ ev -> case ev of
-        EventLog dyn -> fromDynamic dyn
-        _ -> Nothing -- internal io-sim event
-    )
+    failure recent errs =
+      counterexample (Text.unpack $ ppReasonsWithTrace Text.show 3 (reverse recent) errs) False
+
+    keepRecent evs = let kept = take 3 evs in length kept `seq` kept
 
 stateRestored :: Predicate (RaftTrace entry node result state) (EventContext node, Maybe node, Log (LogEntry entry node) node)
 stateRestored = predicate $ \case

@@ -10,8 +10,6 @@ where
 
 import Control.Concurrent.Linearizable (Model (..), linearizable, operation, timestampReq)
 import qualified Control.Concurrent.Linearizable as Linearizable
-import Control.Monad.IOSim (SimEvent, SimEventType (EventLog), SimResult, Trace, selectTraceEvents)
-import Data.Dynamic (Typeable, fromDynamic)
 import Data.Function ((&))
 import Data.List (foldl', sortOn)
 import Data.Word (Word64)
@@ -21,8 +19,8 @@ import Distributed.Consensus.Raft
 import Test.StateMachine (Command (..), Key, Node (..), Result, State, step)
 import Test.Tasty.QuickCheck (Property, counterexample, property, (.&&.))
 
-checkLinearizability :: Trace (SimResult a) SimEvent -> Property
-checkLinearizability trace' =
+checkLinearizability :: [RaftClientTrace Command Node Result] -> Property
+checkLinearizability clientEvents =
   -- In order to reduce the state space of the linearizability checker,
   -- we check the linearizability of events related to each
   -- individual key independently.
@@ -36,8 +34,6 @@ checkLinearizability trace' =
         : (checkLinearizabilityOnKey <$> enumFromTo minBound maxBound)
     )
   where
-    (clientEvents :: [RaftClientTrace Command Node Result]) = raftClientTrace trace'
-
     checkLinearizabilityOnKey :: Key -> Property
     checkLinearizabilityOnKey key =
       let history =
@@ -87,16 +83,6 @@ checkLinearizability trace' =
                     | result == expectedResult -> Just newState
                     | otherwise -> Nothing
         }
-
-raftClientTrace ::
-  (Typeable entry, Typeable result, Typeable node) =>
-  Trace (SimResult a) SimEvent -> [RaftClientTrace entry node result]
-raftClientTrace =
-  selectTraceEvents
-    ( \_ ev -> case ev of
-        EventLog dyn -> fromDynamic dyn
-        _ -> Nothing -- internal io-sim event
-    )
 
 data RaftClientTrace entry node result
   = RaftClientTrace

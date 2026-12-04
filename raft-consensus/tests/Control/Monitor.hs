@@ -12,6 +12,10 @@ module Control.Monitor
     -- ** Running the 'Monitor'
     runMonitor,
 
+    -- *** Streaming a 'Monitor'
+    feedMonitor,
+    endMonitor,
+
     -- ** Defining 'Monitor's
     label,
     (<?>),
@@ -115,18 +119,33 @@ runMonitor = go 0
   where
     go !_ (Done a) _ = Right a
     go !ix (Fail r) _ = Left (markPosition (Just ix) Nothing r)
-    go !_ (Step end _) [] = either (Left . markPosition Nothing Nothing) Right end
+    go !_ m@(Step {}) [] = endMonitor m
     go !ix (Step _ continue) (ev : rest) = case continue ev of
       Fail r -> Left (markPosition (Just ix) (Just ev) r)
       m -> go (succ ix) m rest
 
-    markPosition mix mEvent = Reasons . fmap markOneReason . unReasons
-      where
-        markOneReason r =
-          r
-            { reasonIndex = reasonIndex r <|> mix,
-              reasonEvent = reasonEvent r <|> mEvent
-            }
+-- | Incrementally feed the event at a particular index to a 'Monitor'.
+feedMonitor :: Int -> e -> Monitor e a -> Either (Reasons e) (Monitor e a)
+feedMonitor ix ev (Step _ continue) = case continue ev of
+  Fail r -> Left (markPosition (Just ix) (Just ev) r)
+  m -> Right m
+feedMonitor ix _ (Fail r) = Left (markPosition (Just ix) Nothing r)
+feedMonitor _ _ m@(Done {}) = Right m
+
+-- | Conclude a monitor once there are no more events
+endMonitor :: Monitor e a -> Either (Reasons e) a
+endMonitor (Done a) = Right a
+endMonitor (Fail r) = Left r
+endMonitor (Step end _) = either (Left . markPosition Nothing Nothing) Right end
+
+markPosition :: Maybe Int -> Maybe event -> Reasons event -> Reasons event
+markPosition mix mEvent = Reasons . fmap markOneReason . unReasons
+  where
+    markOneReason r =
+      r
+        { reasonIndex = reasonIndex r <|> mix,
+          reasonEvent = reasonEvent r <|> mEvent
+        }
 
 onEnd :: Monitor e a -> Either (Reasons e) a
 onEnd (Done r) = Right r

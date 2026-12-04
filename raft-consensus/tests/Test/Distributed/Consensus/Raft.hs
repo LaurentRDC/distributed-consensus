@@ -25,7 +25,7 @@ import Control.Monad.Class.MonadFork (ThreadId, throwTo)
 import Control.Monad.Class.MonadTest (exploreRaces)
 import Control.Monad.Class.MonadTime (getMonotonicTimeNSec)
 import Control.Monad.Class.MonadTimer (threadDelay, timeout)
-import Control.Monad.IOSim (ExplorationOptions, IOSim, exploreSimTrace, traceM)
+import Control.Monad.IOSim (ExplorationOptions, IOSim, ScheduleControl (ControlDefault), controlSimTrace, exploreSimTrace, traceM)
 import Data.Functor ((<&>))
 import Data.IntMap (IntMap)
 import qualified Data.IntMap.Strict as IntMap
@@ -96,7 +96,6 @@ import Test.Tasty.QuickCheck
     forAll,
     testProperty,
     vectorOf,
-    (.&&.),
   )
 import Text.Pretty.Simple (pShow)
 import Prelude hiding (read)
@@ -128,11 +127,7 @@ testClusterWithoutRaces :: FaultInjection -> TestTree
 testClusterWithoutRaces faultInjection =
   withPrintTraceOption $ \printOrNot ->
     testProperty "Cluster properties without schedule exploration" $
-      propClusterWith
-        printOrNot
-        id -- exploration options don't apply to non-racy simulations
-        faultInjection
-        (pure ())
+      propClusterWith printOrNot Default faultInjection
 
 testClusterWithRaces :: FaultInjection -> TestTree
 testClusterWithRaces faultInjection =
@@ -140,83 +135,98 @@ testClusterWithRaces faultInjection =
     setNumRacyTests $
       withExplorationOptions $ \updateExplorationOptions ->
         testProperty "Cluster properties with schedule exploration" $
-          propClusterWith printOrNote updateExplorationOptions faultInjection exploreRaces
+          propClusterWith printOrNote (Explore updateExplorationOptions) faultInjection
+
+data ScheduleExploration
+  = Default -- No race exploration
+  | Explore (ExplorationOptions -> ExplorationOptions)
 
 propClusterWith ::
   PrintTrace ->
-  (ExplorationOptions -> ExplorationOptions) ->
+  ScheduleExploration ->
   FaultInjection ->
-  (forall s. IOSim s ()) ->
   Property
-propClusterWith printTrace updateExplorationOptions faultInjection raceOrNot =
+propClusterWith printTrace scheduling faultInjection =
   property $
     forAll (genScenarioInputs faultInjection) $
       \scenarioInputs ->
-        counterexample
-          (Text.unpack $ pShow scenarioInputs)
-          $ exploreSimTrace
-            updateExplorationOptions
-            (scenario scenarioInputs)
-            ( \_ trace ->
-                checkScenario
-                  (allProperties @Command @Node @Result @State faultInjection)
-                  trace
-                  .&&. checkLinearizability trace
-            )
+        let scenario :: IOSim s () -> IOSim s ()
+            scenario raceOrNot = runScenario debug faultInjection raceOrNot scenarioInputs
+
+            check =
+              checkScenario
+                (allProperties @Command @Node @Result @State faultInjection)
+                -- we accumulate client events in reverse order for performance reasons
+                (flip (:))
+                []
+                (checkLinearizability . reverse)
+         in counterexample (Text.unpack $ pShow scenarioInputs) $
+              case scheduling of
+                Default -> check (controlSimTrace Nothing ControlDefault (scenario (pure ())))
+                Explore updateExplorationOptions ->
+                  exploreSimTrace updateExplorationOptions (scenario exploreRaces) (const check)
   where
     debug :: forall a. (Show a) => a -> a
     debug = case printTrace of
       PrintTrace False -> id
       PrintTrace True -> Debug.traceShowId
-    scenario scenarioInputs =
-      testHarness debug scenarioInputs $ \(harness :: Harness s) -> do
-        -- In order to detect infinite loops, especially in CI,
-        -- we use a *very generous* scenario timeout.
-        let timeStep = max clientRetryTick scenarioInputs.electionTimeoutUpperBound
-            scenarioTimeUpperBound =
-              10 * timeStep -- Baseline
-              -- To ensure all lone nodes have time to join, and then leave
-                + 3
-                  * maybe 0 maximum (nonEmpty $ sum <$> scenarioInputs.loneNodesWait)
-                -- To ensure all client requests have time to be served, we wait
-                -- for the client with the most commands as if ever command
-                -- was retried for the maximum number of times.
-                + maybe 0 maximum (nonEmpty $ genericLength <$> IntMap.elems scenarioInputs.commands)
-                  * ( clientRequestTimeout scenarioInputs
-                        + clientRetryBudget scenarioInputs
-                        + clientRetryTick
-                    )
-                -- To ensure membership changes have time to land
-                + 3
-                  * 6 -- 6 attempts
-                  * timeStep
 
-        race_
-          (threadDelay (fromIntegral scenarioTimeUpperBound) >> fail "Possible infinite loop detected")
-          ( do
-              Admin.withSession harness.hAdminNode 0 harness.hAdminSpec $ \adminSession ->
-                -- Run servers until the clients are done interacting
-                withAsync (runServers harness adminSession) $ \_ -> do
-                  withAsync (runClients harness scenarioInputs) $ \clients -> do
-                    wait clients
-                    -- We give an opportunity to all lone servers to leave the cluster
-                    -- properly before we shut everyone down.
-                    let shutDownNode node =
-                          let tryShutDown :: Int -> IOSim s ()
-                              tryShutDown 0 = pure ()
-                              tryShutDown attemptsLeft =
-                                Admin.shutDown adminSession
-                                  >>= Admin.sendRequest adminSession scenarioInputs.electionTimeoutUpperBound (Just node)
-                                  <&> void
-                                  >>= either (const (tryShutDown (attemptsLeft - 1))) pure
-                           in tryShutDown 3
+runScenario ::
+  forall s.
+  (forall a. (Show a) => a -> a) ->
+  FaultInjection ->
+  IOSim s () ->
+  ScenarioInputs ->
+  IOSim s ()
+runScenario debug faultInjection raceOrNot scenarioInputs =
+  testHarness debug scenarioInputs $ \(harness :: Harness s) -> do
+    let scenario =
+          Admin.withSession harness.hAdminNode 0 harness.hAdminSpec $ \adminSession ->
+            -- Run servers until the clients are done interacting
+            withAsync (runServers harness adminSession) $ \_ -> do
+              withAsync (runClients harness) $ \clients -> do
+                wait clients
+                -- We give an opportunity to all lone servers to leave the cluster
+                -- properly before we shut everyone down.
+                let shutDownNode node =
+                      let tryShutDown :: Int -> IOSim s ()
+                          tryShutDown 0 = pure ()
+                          tryShutDown attemptsLeft =
+                            Admin.shutDown adminSession
+                              >>= Admin.sendRequest adminSession scenarioInputs.electionTimeoutUpperBound (Just node)
+                              <&> void
+                              >>= either (const (tryShutDown (attemptsLeft - 1))) pure
+                       in tryShutDown 3
 
-                    forConcurrently_ harness.loneServers $ \(server, isDone, _, _) -> do
-                      takeMVar isDone
-                      shutDownNode server.sConfig.nodeId
-                    forConcurrently_ harness.clusterServers $ \server ->
-                      shutDownNode server.sConfig.nodeId
-          )
+                forConcurrently_ harness.loneServers $ \(server, isDone, _, _) -> do
+                  takeMVar isDone
+                  shutDownNode server.sConfig.nodeId
+                forConcurrently_ harness.clusterServers $ \server ->
+                  shutDownNode server.sConfig.nodeId
+    race_
+      (threadDelay (fromIntegral scenarioTimeUpperBound) >> fail "Possible infinite loop detected")
+      scenario
+  where
+    -- In order to detect infinite loops, especially in CI,
+    -- we use a *very generous* scenario timeout.
+    timeStep = max clientRetryTick scenarioInputs.electionTimeoutUpperBound
+    scenarioTimeUpperBound =
+      10 * timeStep -- Baseline
+      -- To ensure all lone nodes have time to join, and then leave
+        + 3
+          * maybe 0 maximum (nonEmpty $ sum <$> scenarioInputs.loneNodesWait)
+        -- To ensure all client requests have time to be served, we wait
+        -- for the client with the most commands as if ever command
+        -- was retried for the maximum number of times.
+        + maybe 0 maximum (nonEmpty $ genericLength <$> IntMap.elems scenarioInputs.commands)
+          * ( clientRequestTimeout scenarioInputs
+                + clientRetryBudget scenarioInputs
+                + clientRetryTick
+            )
+        -- To ensure membership changes have time to land
+        + 3
+          * 6 -- 6 attempts
+          * timeStep
 
     runServers ::
       Harness s ->
@@ -271,9 +281,8 @@ propClusterWith printTrace updateExplorationOptions faultInjection raceOrNot =
 
     runClients ::
       Harness s ->
-      ScenarioInputs ->
       IOSim s ()
-    runClients harness scenarioInputs =
+    runClients harness =
       forConcurrently_ (IntMap.toList harness.hClients) $ \(clientNode, clientImplementation) ->
         Client.withSession (fromIntegral clientNode) 0 clientImplementation $ \runClientAction ->
           runClient
