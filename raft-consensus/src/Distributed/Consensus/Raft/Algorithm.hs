@@ -16,7 +16,7 @@ import Control.Monad (forever, unless, void, when)
 import Control.Monad.Class.MonadAsync (MonadAsync, link, withAsync)
 import Control.Monad.Class.MonadFork (MonadFork, labelThisThread)
 import Control.Monad.Class.MonadThrow (MonadMask)
-import Control.Monad.Class.MonadTimer (MonadDelay)
+import Control.Monad.Class.MonadTimer (MonadTimer)
 import Control.Monad.Trans.Class (lift)
 import qualified Control.Monad.Trans.RWS.CPS as RWS
 import Data.Foldable (for_, toList, traverse_)
@@ -129,7 +129,7 @@ server ::
     MonadFork m,
     MonadMVar m,
     MonadAsync m,
-    MonadDelay m
+    MonadTimer m
   ) =>
   RaftT entry node result state m ()
 server = do
@@ -217,11 +217,11 @@ server = do
 
 handleEvent ::
   ( Ord node,
-    MonadDelay m,
     MonadMask m,
     MonadFork m,
     MonadAsync m,
-    MonadMVar m
+    MonadMVar m,
+    MonadTimer m
   ) =>
   Event entry node result state -> RaftT entry node result state m ()
 handleEvent EventElectionTimeout = do
@@ -311,7 +311,7 @@ handleAppendEntries ::
     MonadAsync m,
     MonadMask m,
     MonadFork m,
-    MonadDelay m
+    MonadTimer m
   ) =>
   AppendEntries entry node ->
   RaftT entry node result state m ()
@@ -418,7 +418,7 @@ handleAppendEntriesResult ::
     MonadAsync m,
     MonadMask m,
     MonadFork m,
-    MonadDelay m
+    MonadTimer m
   ) =>
   AppendEntriesResult node result ->
   RaftT entry node result state m ()
@@ -481,10 +481,8 @@ handleAppendEntriesResult (AppendEntriesResult responderTerm responderNode respo
 -- our term.
 handleTermNumber ::
   ( MonadMVar m,
-    MonadDelay m,
-    MonadFork m,
-    MonadMask m,
-    MonadAsync m
+    MonadAsync m,
+    MonadTimer m
   ) =>
   Term -> RaftT entry node result state m Ordering
 handleTermNumber newTerm = do
@@ -504,9 +502,7 @@ handleRequestVote ::
   ( Ord node,
     MonadMVar m,
     MonadAsync m,
-    MonadMask m,
-    MonadFork m,
-    MonadDelay m
+    MonadTimer m
   ) =>
   RequestVote node ->
   RaftT entry node result state m ()
@@ -595,10 +591,8 @@ handleRequestVote (RequestVote candidateTerm candidateNode candidateLastLogIndex
 handleRequestVoteResult ::
   ( Ord node,
     MonadAsync m,
-    MonadMask m,
-    MonadFork m,
     MonadMVar m,
-    MonadDelay m
+    MonadTimer m
   ) =>
   RequestVoteResult node -> RaftT entry node result state m ()
 handleRequestVoteResult (RequestVoteResult voter voterTerm votedForUs) = do
@@ -616,7 +610,7 @@ handleRequestVoteResult (RequestVoteResult voter voterTerm votedForUs) = do
             trace (`VoteDeniedFrom` voter)
 
 handleInstallSnapshot ::
-  (MonadMVar m, MonadAsync m, MonadMask m, MonadFork m, MonadDelay m) =>
+  (MonadMVar m, MonadAsync m, MonadTimer m) =>
   InstallSnapshot node state -> RaftT entry node result state m ()
 handleInstallSnapshot (InstallSnapshot leaderTerm leaderNode snapshot) =
   handleTermNumber leaderTerm >>= \case
@@ -642,9 +636,7 @@ handleInstallSnapshotResult ::
   ( Ord node,
     MonadMVar m,
     MonadAsync m,
-    MonadMask m,
-    MonadFork m,
-    MonadDelay m
+    MonadTimer m
   ) =>
   InstallSnapshotResult node -> RaftT entry node result state m ()
 handleInstallSnapshotResult (InstallSnapshotResult responderTerm responderNode (SnapshotMetadata lastIncludedIndex _)) = do
@@ -720,11 +712,9 @@ handleClusterMembershipRequest request = do
                   proposeClusterMembership (Joint cluster (Set.delete requester cluster))
 
 handleClusterMembershipResult ::
-  ( MonadDelay m,
-    MonadMVar m,
-    MonadFork m,
-    MonadMask m,
-    MonadAsync m
+  ( MonadMVar m,
+    MonadAsync m,
+    MonadTimer m
   ) =>
   ClusterMembershipResult node -> RaftT entry node result state m ()
 handleClusterMembershipResult = \case

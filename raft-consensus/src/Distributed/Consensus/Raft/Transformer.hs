@@ -66,7 +66,7 @@ import Control.Monad.Class.MonadAsync (MonadAsync, async, mapConcurrently_)
 import Control.Monad.Class.MonadFork (MonadFork)
 import Control.Monad.Class.MonadSTM (MonadSTM)
 import Control.Monad.Class.MonadThrow (MonadMask)
-import Control.Monad.Class.MonadTimer (MonadDelay)
+import Control.Monad.Class.MonadTimer (MonadDelay, MonadTimer)
 import Control.Monad.Trans.Class (lift)
 import Data.Foldable (for_, traverse_)
 import qualified Data.Foldable as Foldable
@@ -98,7 +98,7 @@ import qualified Distributed.Consensus.Raft.Implementation as Impl
 import Distributed.Consensus.Raft.Log (Lookup (..), absoluteIndex, logEntries)
 import qualified Distributed.Consensus.Raft.Log as Log
 import Distributed.Consensus.Raft.Messaging (Request (..), RequestPayload (..), Response (..), ResponsePayload (..))
-import Distributed.Consensus.Raft.Timer (Microseconds, resetTimer)
+import Distributed.Consensus.Raft.Timer (Microseconds, awaitTimer, resetTimer)
 import Distributed.Consensus.Raft.Transformer.Definition
 import Lens.Micro.Platform
   ( assign,
@@ -138,7 +138,16 @@ dequeueEvent :: (MonadMVar m, MonadAsync m) => RaftT entry node result state m (
 dequeueEvent = do
   queue <- view eventQueue
   lock <- view exitLock
-  lift $ atomically $ (Nothing <$ readTMVar lock) `orElse` (Just <$> readTQueue queue)
+  el <- view electionTimer
+  ht <- view heartBeatTimer
+  lift $
+    atomically $
+      -- Note the priority here: exiting, elections, and timeouts are checked before
+      -- any request is dequeued
+      (Nothing <$ readTMVar lock)
+        `orElse` (Just EventElectionTimeout <$ awaitTimer el)
+        `orElse` (Just EventHeartBeatTimeout <$ awaitTimer ht)
+        `orElse` (Just <$> readTQueue queue)
 
 enqueueEvent :: (MonadSTM m) => Event entry node result state -> RaftT entry node result state m ()
 enqueueEvent event = do
@@ -190,11 +199,9 @@ whenRole r action = do
 -- This function also resets the heartbeat timer.
 sendHeartbeat ::
   ( Ord node,
-    MonadDelay m,
     MonadMVar m,
-    MonadFork m,
-    MonadMask m,
-    MonadAsync m
+    MonadAsync m,
+    MonadTimer m
   ) =>
   RaftT entry node result state m ()
 sendHeartbeat =
@@ -833,11 +840,9 @@ unifyCluster = do
 
 becomeLeader ::
   ( Ord node,
-    MonadDelay m,
     MonadMVar m,
-    MonadFork m,
-    MonadMask m,
-    MonadAsync m
+    MonadAsync m,
+    MonadTimer m
   ) =>
   RaftT entry node result state m ()
 becomeLeader = do
@@ -889,7 +894,10 @@ leaderStepDown mNewLeader = whenRole Leader $ do
   pendingReadRequests .= mempty
 
 becomeFollower ::
-  (MonadMVar m, MonadDelay m, MonadFork m, MonadMask m, MonadAsync m) =>
+  ( MonadMVar m,
+    MonadAsync m,
+    MonadTimer m
+  ) =>
   -- | Leader if known
   Maybe node ->
   RaftT entry node result state m ()
@@ -907,10 +915,8 @@ becomeFollower mLeaderNodeId = do
 becomeCandidate ::
   ( Ord node,
     MonadAsync m,
-    MonadMask m,
-    MonadFork m,
     MonadMVar m,
-    MonadDelay m
+    MonadTimer m
   ) =>
   RaftT entry node result state m ()
 becomeCandidate = do
@@ -951,10 +957,8 @@ becomeCandidate = do
 checkElection ::
   ( Ord node,
     MonadAsync m,
-    MonadMask m,
-    MonadFork m,
     MonadMVar m,
-    MonadDelay m
+    MonadTimer m
   ) =>
   RaftT entry node result state m ()
 checkElection = do
@@ -974,10 +978,8 @@ becomeNonMember = do
 
 resetHeartBeatTimer ::
   ( MonadAsync m,
-    MonadMask m,
-    MonadFork m,
     MonadMVar m,
-    MonadDelay m
+    MonadTimer m
   ) =>
   RaftT entry node result state m ()
 resetHeartBeatTimer = do
@@ -986,10 +988,8 @@ resetHeartBeatTimer = do
 
 resetElectionTimer ::
   ( MonadAsync m,
-    MonadMask m,
-    MonadFork m,
     MonadMVar m,
-    MonadDelay m
+    MonadTimer m
   ) =>
   RaftT entry node result state m ()
 resetElectionTimer = do

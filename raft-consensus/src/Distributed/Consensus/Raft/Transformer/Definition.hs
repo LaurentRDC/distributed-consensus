@@ -75,8 +75,7 @@ module Distributed.Consensus.Raft.Transformer.Definition
   )
 where
 
-import Control.Concurrent.Class.MonadMVar (MonadMVar)
-import Control.Concurrent.Class.MonadSTM (TMVar, TQueue, atomically, newEmptyTMVarIO, newTQueueIO, writeTQueue)
+import Control.Concurrent.Class.MonadSTM (TMVar, TQueue, newEmptyTMVarIO, newTQueueIO)
 import Control.Monad (void)
 import Control.Monad.Class.MonadAsync (MonadAsync, async)
 import Control.Monad.Class.MonadSTM (MonadSTM)
@@ -248,8 +247,7 @@ instance Semigroup (PersistenceBatch entry node) where
 
 runRaftT ::
   ( Ord node,
-    MonadSTM m,
-    MonadMVar m
+    MonadSTM m
   ) =>
   Config node ->
   ClusterState node ->
@@ -260,8 +258,8 @@ runRaftT ::
 runRaftT config startingState internalState impl f = do
   queue <- newTQueueIO
   persistQueue <- newTQueueIO
-  hbTimer <- newTimer (atomically $ writeTQueue queue EventHeartBeatTimeout)
-  elTimer <- newTimer (atomically $ writeTQueue queue EventElectionTimeout)
+  hbTimer <- newTimer
+  elTimer <- newTimer
   exitLock <- newEmptyTMVarIO
   let (members, initRole) = case startingState of
         LoneNode -> (mempty, NonMember)

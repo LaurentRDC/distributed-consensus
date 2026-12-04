@@ -163,7 +163,7 @@ import Control.Concurrent.Class.MonadMVar (MonadMVar)
 import Control.Monad.Class.MonadAsync (MonadAsync, link, withAsync)
 import Control.Monad.Class.MonadFork (MonadFork)
 import Control.Monad.Class.MonadThrow (MonadMask)
-import Control.Monad.Class.MonadTimer (MonadDelay)
+import Control.Monad.Class.MonadTimer (MonadTimer)
 import Distributed.Consensus.Raft.Algorithm (server)
 import Distributed.Consensus.Raft.Domain
   ( ClusterConfiguration (..),
@@ -229,9 +229,9 @@ runRaftServer ::
   ( Ord node,
     MonadMVar m,
     MonadMask m,
-    MonadDelay m,
     MonadAsync m,
-    MonadFork m
+    MonadFork m,
+    MonadTimer m
   ) =>
   Config node ->
   ClusterState node ->
@@ -248,9 +248,9 @@ withRaftServer ::
   ( Ord node,
     MonadMVar m,
     MonadMask m,
-    MonadDelay m,
     MonadAsync m,
-    MonadFork m
+    MonadFork m,
+    MonadTimer m
   ) =>
   Config node ->
   ClusterState node ->

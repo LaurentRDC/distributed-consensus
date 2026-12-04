@@ -3,6 +3,7 @@
 ## 0.2.1.0
 
 * Fixed an issue where server threads spawned from `Distributed.Process.Raft.runRaftServer` would not get cleaned up properly following a crash.
+* Improved performance by forking few threads, including for each heartbeat, which increased throughput by between 20% and 40%.
 
 ## 0.2.0.0
 
