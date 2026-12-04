@@ -59,10 +59,10 @@ module Distributed.Consensus.Raft.Transformer
   )
 where
 
-import Control.Concurrent.Class.MonadMVar (MonadMVar, takeMVar)
-import Control.Concurrent.Class.MonadSTM (atomically, check, isEmptyTQueue, readTQueue, writeTQueue)
+import Control.Concurrent.Class.MonadMVar (MonadMVar)
+import Control.Concurrent.Class.MonadSTM (atomically, check, isEmptyTQueue, orElse, readTMVar, readTQueue, writeTQueue)
 import Control.Monad (unless, void, when)
-import Control.Monad.Class.MonadAsync (MonadAsync, async, mapConcurrently_, race)
+import Control.Monad.Class.MonadAsync (MonadAsync, async, mapConcurrently_)
 import Control.Monad.Class.MonadFork (MonadFork)
 import Control.Monad.Class.MonadSTM (MonadSTM)
 import Control.Monad.Class.MonadThrow (MonadMask)
@@ -138,8 +138,7 @@ dequeueEvent :: (MonadMVar m, MonadAsync m) => RaftT entry node result state m (
 dequeueEvent = do
   queue <- view eventQueue
   lock <- view exitLock
-  lift (race (takeMVar lock) (atomically (readTQueue queue)))
-    >>= either (const (pure Nothing)) (pure . Just)
+  lift $ atomically $ (Nothing <$ readTMVar lock) `orElse` (Just <$> readTQueue queue)
 
 enqueueEvent :: (MonadSTM m) => Event entry node result state -> RaftT entry node result state m ()
 enqueueEvent event = do

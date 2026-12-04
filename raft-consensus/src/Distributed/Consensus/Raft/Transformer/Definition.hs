@@ -75,8 +75,8 @@ module Distributed.Consensus.Raft.Transformer.Definition
   )
 where
 
-import Control.Concurrent.Class.MonadMVar (MVar, MonadMVar, newEmptyMVar)
-import Control.Concurrent.Class.MonadSTM (TQueue, atomically, newTQueueIO, writeTQueue)
+import Control.Concurrent.Class.MonadMVar (MonadMVar)
+import Control.Concurrent.Class.MonadSTM (TMVar, TQueue, atomically, newEmptyTMVarIO, newTQueueIO, writeTQueue)
 import Control.Monad (void)
 import Control.Monad.Class.MonadAsync (MonadAsync, async)
 import Control.Monad.Class.MonadSTM (MonadSTM)
@@ -262,7 +262,7 @@ runRaftT config startingState internalState impl f = do
   persistQueue <- newTQueueIO
   hbTimer <- newTimer (atomically $ writeTQueue queue EventHeartBeatTimeout)
   elTimer <- newTimer (atomically $ writeTQueue queue EventElectionTimeout)
-  exitLock <- newEmptyMVar
+  exitLock <- newEmptyTMVarIO
   let (members, initRole) = case startingState of
         LoneNode -> (mempty, NonMember)
         InCluster cluster -> (Set.insert (nodeId config) cluster, Follower)
@@ -291,7 +291,7 @@ data RaftEnv entry node result state m
     -- event after the appropriate amount of time.
     _heartBeatTimer :: Timer m,
     _electionTimer :: Timer m,
-    _exitLock :: MVar m ()
+    _exitLock :: TMVar m ()
   }
 
 -- | Simplest configuration with good defaults:

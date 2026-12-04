@@ -10,8 +10,8 @@ module Distributed.Consensus.Raft.Algorithm
   )
 where
 
-import Control.Concurrent.Class.MonadMVar (MonadMVar, putMVar)
-import Control.Concurrent.Class.MonadSTM (atomically, flushTQueue, readTQueue, retry, tryPeekTQueue, writeTQueue)
+import Control.Concurrent.Class.MonadMVar (MonadMVar)
+import Control.Concurrent.Class.MonadSTM (atomically, flushTQueue, readTQueue, retry, tryPeekTQueue, tryPutTMVar, writeTQueue)
 import Control.Monad (forever, unless, void, when)
 import Control.Monad.Class.MonadAsync (MonadAsync, link, withAsync)
 import Control.Monad.Class.MonadFork (MonadFork, labelThisThread)
@@ -745,7 +745,7 @@ handleAdminRequest req@(Request reqId adminId _lowestOutstandingSeqNum (RequestP
   mLeaderId <- use currentLeader
   case command of
     ShutDown -> do
-      view exitLock >>= lift . (`putMVar` ())
+      view exitLock >>= lift . atomically . void . (`tryPutTMVar` ())
       runSend $ Transformer.sendAdminResponse adminId (Response reqId mLeaderId (ResponsePayload Admin.ShutdownInitiated))
     GetClusterConfiguration ->
       use role >>= \case
