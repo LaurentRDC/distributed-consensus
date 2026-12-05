@@ -41,7 +41,7 @@ module Distributed.Consensus.Raft.Client
 
     -- ** Configuration
     ClientImplementation (..),
-    randomSessionId,
+    randomNonce,
 
     -- ** Messaging
     ClientRequest,
@@ -53,6 +53,7 @@ module Distributed.Consensus.Raft.Client
 
     -- * Other exports
     SessionId (..),
+    Nonce (..),
     SequenceNum,
     Microseconds,
     ClientRequestId (..),
@@ -67,12 +68,15 @@ import Control.Monad.Class.MonadAsync (MonadAsync)
 import Control.Monad.Class.MonadFork (MonadFork)
 import Control.Monad.Class.MonadThrow (MonadMask)
 import Control.Monad.Class.MonadTimer (MonadTimer)
+import Data.List.NonEmpty (NonEmpty)
+import Distributed.Consensus.Raft.Domain (Nonce (..))
 import Distributed.Consensus.Raft.Domain.Client
   ( ClientRequest,
     ClientRequestId (..),
     ClientResponse,
     SequenceNum,
     SessionId (..),
+    clientRequestSequenceNum,
   )
 import Distributed.Consensus.Raft.Session
   ( Request (..),
@@ -82,7 +86,7 @@ import Distributed.Consensus.Raft.Session
     Session,
     SessionError (..),
     SessionImplementation (..),
-    randomSessionId,
+    randomNonce,
   )
 import qualified Distributed.Consensus.Raft.Session as Session
 import Distributed.Consensus.Raft.Timer (Microseconds)
@@ -100,11 +104,11 @@ data ClientImplementation entry node result m = ClientImplementation
     -- | Receive the next response, from any node. This should block until
     -- a response is available.
     receiveClientResponse :: m (ClientResponse node result),
-    -- | Generate a globally-unique session ID.
+    -- | Generate a globally-unique nonce.
     --
-    -- See 'randomSessionId' for a good default implementation if
+    -- See 'randomNonce' for a good default implementation if
     -- the underlying monad @m@ supports IO.
-    generateClientSessionId :: m SessionId
+    generateClientNonce :: m Nonce
   }
 
 clientToSessionImplementation ::
@@ -119,8 +123,9 @@ clientToSessionImplementation clientImpl =
   SessionImplementation
     { implSendRequest = clientImpl.sendClientRequest,
       implReceiveResponse = clientImpl.receiveClientResponse,
-      implGenerateSessionId = clientImpl.generateClientSessionId,
-      implMakeRequestId = ClientRequestId
+      implGenerateNonce = clientImpl.generateClientNonce,
+      implMakeRequestId = ClientRequestId,
+      implMakeRegistrationId = ClientRegistrationId
     }
 
 -- | Open a client session, and run an action with with a handle
@@ -129,7 +134,7 @@ clientToSessionImplementation clientImpl =
 -- The typical way you would use 'withSession' is like so:
 --
 -- @
--- 'withSession' self lastKnownLeader impl $ \\session -> do
+-- 'withSession' self seeds impl $ \\session -> do
 --     req <- 'newRequest' session entry
 --
 --     let go = do
@@ -153,15 +158,15 @@ withSession ::
   ) =>
   -- | self identification
   node ->
-  -- | Initial guess for the cluster leader. This is corrected automatically
+  -- | Nodes of the cluster to contact. The leader is found automatically
   -- from the responses of the cluster.
-  node ->
+  NonEmpty node ->
   -- | Client implementation details
   ClientImplementation entry node result m ->
   (ClientSession entry node result m -> m a) ->
   m a
-withSession self leader impl f =
-  Session.withSession self leader (clientToSessionImplementation impl) (f . ClientSession)
+withSession self seeds impl f =
+  Session.withSession self seeds (clientToSessionImplementation impl) (f . ClientSession)
 
 -- | Handle to an open client session. See 'withSession'.
 newtype ClientSession entry node result m
@@ -232,7 +237,7 @@ sendRequest ::
     )
 sendRequest (ClientSession session) timeout =
   Session.sendRequest
-    (\(ClientRequestId _ seqNum) -> seqNum)
+    clientRequestSequenceNum
     session
     timeout
     Nothing -- clients always send requests to the leader

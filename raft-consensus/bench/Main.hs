@@ -18,7 +18,7 @@ import Control.Monad (forever, unless, (>=>))
 import Data.Functor ((<&>))
 import Data.IntMap.Strict (IntMap)
 import qualified Data.IntMap.Strict as IntMap
-import Data.List.NonEmpty (NonEmpty, nonEmpty)
+import Data.List.NonEmpty (NonEmpty ((:|)), nonEmpty)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Set (Set)
@@ -287,7 +287,7 @@ benchHarness
             IntMap.fromList $
               map (\(serverSeed, n) -> (n, mkServer' serverSeed (fromIntegral n))) serverNodesWithSeeds,
           withClient = \clientNode useClient ->
-            Client.withSession clientNode 0 (clientSpec networkFabric clientNode) $ \session ->
+            Client.withSession clientNode (0 :| []) (clientSpec networkFabric clientNode) $ \session ->
               useClient
                 ( newRequest session
                     >=> Client.sendRequest session maxBound
@@ -308,7 +308,7 @@ benchHarness
               receive fabric.responsesMailbox clientNode,
             -- We should generate a random session ID in normal circumstances,
             -- but for a benchmark this doesn't matter
-            generateClientSessionId = Client.randomSessionId
+            generateClientNonce = Client.randomNonce
           }
 
 send :: Int -> IntMap (TQueue a) -> Node -> a -> IO ()

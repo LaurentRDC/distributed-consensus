@@ -20,6 +20,7 @@ import Control.Monad (replicateM, replicateM_, void)
 import Control.Monad.IO.Class (liftIO)
 import qualified Data.ByteString as BS
 import Data.Foldable (for_)
+import Data.List.NonEmpty (NonEmpty ((:|)))
 import Distributed.Consensus.Raft
   ( ClusterConfiguration (Simple),
     InstallSnapshot (..),
@@ -32,6 +33,7 @@ import Distributed.Consensus.Raft
     RequestVote (..),
     Response (..),
     ResponsePayload (..),
+    SessionId (..),
     Snapshot (..),
     SnapshotMetadata (..),
     requestPayload,
@@ -71,6 +73,12 @@ testAdminCommands getTransport = testCase "Tests that admin commands are communi
             (RequestPayload GetClusterConfiguration, ResponsePayload ShutdownInitiated), -- mismatch
             (RequestPayload ShutDown, ResponsePayload ShutdownInitiated)
           ]
+
+    -- First message in the mailbox will always be session registration
+    -- We need to reply immediately to it so that the Admin session is assigned
+    Request reqId originator _ (RegisterSession _) <- receiveAdminRequest serverNetwork
+    sendAdminResponse serverNetwork originator (Response reqId (Just serverNodeId) (SessionRegistered (SessionId 0 0)))
+
     for_ expectations $ \(expectation, response) -> do
       req <- receiveAdminRequest serverNetwork
       liftIO (requestPayload req @?= expectation)
@@ -90,7 +98,7 @@ testAdminCommands getTransport = testCase "Tests that admin commands are communi
     sendAdminCommands ready transport serverNodeId = do
       _ <- liftIO $ takeMVar ready
       node <- newLocalNode transport initRemoteTable
-      runProcess node $ Admin.withSession serverNodeId $ \session -> do
+      runProcess node $ Admin.withSession (serverNodeId :| []) $ \session -> do
         -- Since the helper functions e.g. 'joinCluster' automatically wait for a response,
         -- we spin up a new thread for each of them
         void $ joinCluster session arbitraryOtherNodeId >>= Admin.sendRequest session maxBound (Just serverNodeId)
@@ -110,6 +118,11 @@ testClientCommands getTransport = testCase "Tests that client commands are commu
     ( withAsync (sendClientCommands ready t serverNodeId) $ \_ -> runProcess node $ do
         serverNetwork <- networking @() @() @()
         liftIO $ putMVar ready ()
+
+        -- First message in the mailbox will always be session registration
+        -- We need to reply immediately to it so that the Client session is assigned
+        Request reqId originator _ (RegisterSession _) :| _ <- receiveClientRequests serverNetwork
+        sendClientResponse serverNetwork originator (Response reqId (Just serverNodeId) (SessionRegistered (SessionId 0 0)))
 
         let waitForAllRequests n = do
               if n == nRequests
@@ -131,7 +144,7 @@ testClientCommands getTransport = testCase "Tests that client commands are commu
     sendClientCommands ready transport serverNodeId = do
       _ <- liftIO $ takeMVar ready
       node <- newLocalNode transport initRemoteTable
-      runProcess node $ Client.withSession serverNodeId $ \(session :: ClientSession () NodeId () Process) -> do
+      runProcess node $ Client.withSession (serverNodeId :| []) $ \(session :: ClientSession () NodeId () Process) -> do
         -- To demonstrate that pipelining works, we send multiple requests from separate clients
         replicateM_ nRequests $
           spawnLocal

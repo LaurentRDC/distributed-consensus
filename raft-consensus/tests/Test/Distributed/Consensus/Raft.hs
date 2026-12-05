@@ -15,7 +15,7 @@ module Test.Distributed.Consensus.Raft
 where
 
 import Control.Applicative ((<|>))
-import Control.Concurrent.Class.MonadMVar (MVar, newEmptyMVar, putMVar, takeMVar)
+import Control.Concurrent.Class.MonadMVar (MVar, newEmptyMVar, putMVar, readMVar, takeMVar)
 import Control.Concurrent.Class.MonadSTM (MonadSTM, TQueue, TVar, atomically, flushTQueue, modifyTVar', newTQueueIO, newTVarIO, readTQueue, readTVar, readTVarIO, retry, writeTQueue, writeTVar)
 import qualified Control.Concurrent.Linearizable as Linearizable
 import Control.Exception (Exception)
@@ -48,6 +48,7 @@ import Distributed.Consensus.Raft
     LogEntry,
     LogIndex,
     Networking (..),
+    Nonce (..),
     Persistence (..),
     RPC,
     RPCResult,
@@ -66,7 +67,6 @@ import Distributed.Consensus.Raft.Admin
     AdminResponse,
     AdminSession,
     Microseconds,
-    SessionId (..),
   )
 import qualified Distributed.Consensus.Raft.Admin as Admin
 import Distributed.Consensus.Raft.Client
@@ -248,10 +248,13 @@ runScenario ::
   IOSim s ()
 runScenario debug faultInjection raceOrNot scenarioInputs =
   testHarness debug scenarioInputs $ \(harness :: Harness s) -> do
-    let scenario =
-          Admin.withSession harness.hAdminNode 0 harness.hAdminSpec $ \adminSession ->
+    let scenario = do
+          -- We need a cluster before we can register an admin session
+          adminSessionVar <- newEmptyMVar
+          withAsync (runServers harness (readMVar adminSessionVar)) $ \_ -> do
             -- Run servers until the clients are done interacting
-            withAsync (runServers harness adminSession) $ \_ -> do
+            Admin.withSession harness.hAdminNode (contactNodes harness) harness.hAdminSpec $ \adminSession -> do
+              putMVar adminSessionVar adminSession
               withAsync (runClients harness) $ \clients -> do
                 wait clients
                 -- We give an opportunity to all lone servers to leave the cluster
@@ -298,6 +301,11 @@ runScenario debug faultInjection raceOrNot scenarioInputs =
         + 3
           * 6 -- 6 attempts
           * timeStep
+        -- Generous timeout for session registration.
+        -- It needs at least 1s for the session registration, and
+        -- time for a few retries (which take 100ms right now)
+        -- TODO: do away with magic numbers
+        + scenarioInputs.numInitialClusterNodes * 2_000_000
 
     clientsTimeUpperBound :: Int
     clientsTimeUpperBound = case scenarioInputs.commands of
@@ -314,11 +322,14 @@ runScenario debug faultInjection raceOrNot scenarioInputs =
         + fromIntegral (clientRetryBudget scenarioInputs)
         + fromIntegral clientRetryTick
 
+    contactNodes :: Harness s -> NonEmpty Node
+    contactNodes harness = fromJust $ nonEmpty $ fromIntegral <$> IntMap.keys harness.clusterServers
+
     runServers ::
       Harness s ->
-      AdminSession Node (IOSim s) ->
+      IOSim s (AdminSession Node (IOSim s)) ->
       IOSim s ()
-    runServers harness adminSession = do
+    runServers harness awaitAdminSession = do
       -- This is the point where we can mark this thread "racy"
       -- (by default, it is not).
       --
@@ -353,6 +364,7 @@ runScenario debug faultInjection raceOrNot scenarioInputs =
                       requestTimeout = 3 * server.sConfig.heartBeatTimeout
 
                   threadDelay (fromIntegral waitToJoin)
+                  adminSession <- awaitAdminSession
                   untilJoined adminSession contact requestTimeout betweenAttempts node $
                     Admin.joinCluster adminSession contact >>= Admin.sendRequest adminSession maxBound (Just node)
 
@@ -380,7 +392,7 @@ runScenario debug faultInjection raceOrNot scenarioInputs =
       IOSim s ()
     runClients harness =
       forConcurrently_ (IntMap.toList harness.hClients) $ \(clientNode, clientImplementation) ->
-        Client.withSession (fromIntegral clientNode) 0 clientImplementation $ \runClientAction ->
+        Client.withSession (fromIntegral clientNode) (contactNodes harness) clientImplementation $ \runClientAction ->
           runClient
             (fromIntegral clientNode)
             runClientAction
@@ -896,17 +908,17 @@ testHarness
           { sendClientRequest = send network.requestsMailbox network.topologyConstraints clientNode,
             receiveClientResponse =
               receive network.responsesMailbox clientNode,
-            generateClientSessionId = do
+            generateClientNonce = do
               -- That's the simplest way I know how to introduce randomness in IOSim
               now <- getMonotonicTimeNSec
-              pure $ SessionId now $ fromIntegral clientNode
+              pure $ Nonce now $ fromIntegral clientNode
           }
 
       adminSpec network =
         AdminImplementation
           { sendAdminRequest = send network.adminMailbox network.topologyConstraints adminNode,
             receiveAdminResponse = receive network.adminResponsesMailbox adminNode,
-            generateAdminSessionId = pure $ SessionId maxBound (fromIntegral adminNode)
+            generateAdminNonce = pure $ Nonce maxBound (fromIntegral adminNode)
           }
 
       networkPartitioner network = go (mkStdGen64 pSeed)

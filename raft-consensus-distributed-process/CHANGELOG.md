@@ -1,5 +1,9 @@
 # Revision history for raft-consensus-distributed-process
 
+## 0.3.0.0
+
+* Support for `raft-consensus-0.3.0.0`. `withSession` now takes a non-empty list of cluster nodes to contact, rather than a single node.
+  
 ## 0.2.0.0
 
 ### Breaking changes

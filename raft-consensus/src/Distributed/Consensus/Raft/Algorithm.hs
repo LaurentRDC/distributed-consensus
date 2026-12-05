@@ -31,7 +31,9 @@ import qualified Data.Set as Set
 import qualified Distributed.Consensus.Raft.Admin as Admin
 import Distributed.Consensus.Raft.Domain
   ( ClusterConfiguration (..),
+    Nonce (..),
     Role (..),
+    SessionId (SessionId),
     Snapshot (..),
     SnapshotMetadata (..),
     StateMachineStep (..),
@@ -727,6 +729,10 @@ handleClusterMembershipResult = \case
 
 handleAdminRequest :: (MonadMVar m, MonadAsync m) => AdminRequest node -> RaftT entry node result state m ()
 -- TODO: handle lowestOutstandingSeqNum
+handleAdminRequest (Request reqId adminId _lowestOutstandingSeqNum (RegisterSession (Nonce hi lo))) =
+  -- TODO: register session and generate a session ID
+  use currentLeader >>= \mLeader ->
+    runSend (Transformer.sendAdminResponse adminId (Response reqId mLeader (SessionRegistered (SessionId hi lo))))
 handleAdminRequest (Request reqId adminId _lowestOutstandingSeqNum Heartbeat) =
   use currentLeader >>= \mLeader ->
     runSend (Transformer.sendAdminResponse adminId (Response reqId mLeader HeartbeatEcho))

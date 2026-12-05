@@ -6,17 +6,17 @@ module Test.Distributed.Consensus.Raft.Session (tests) where
 import Control.Concurrent.Class.MonadSTM (atomically, newTQueueIO, readTQueue, writeTQueue)
 import Control.Monad (replicateM, void)
 import Control.Monad.IOSim (runSimOrThrow)
+import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Maybe (fromMaybe)
 import qualified Data.Set as Set
 import Data.Traversable (for)
 import Distributed.Consensus.Raft (ClusterConfiguration (Simple), ResponsePayload (..))
-import Distributed.Consensus.Raft.Admin (AdminImplementation (..))
+import Distributed.Consensus.Raft.Admin (AdminImplementation (..), Nonce (Nonce), RequestPayload (..), SessionId (..))
 import qualified Distributed.Consensus.Raft.Admin as Admin
 import Distributed.Consensus.Raft.Client
   ( ClientImplementation (..),
     Request (..),
     Response (..),
-    SessionId (..),
     lowestUnacknowledgedSequenceNum,
     newRequest,
     sendClientRequest,
@@ -63,13 +63,16 @@ testPropClientOutstanding =
           inbox <- newTQueueIO
           let impl =
                 ClientImplementation
-                  { sendClientRequest = \leader (Request reqId _ _ _) ->
+                  { sendClientRequest = \leader (Request reqId _ _ payload) ->
                       atomically $
-                        writeTQueue inbox (Response reqId (Just leader) (ResponsePayload ())),
+                        writeTQueue inbox $
+                          Response reqId (Just leader) $ case payload of
+                            RegisterSession _ -> SessionRegistered (SessionId 0 0)
+                            _ -> ResponsePayload (),
                     receiveClientResponse = atomically (readTQueue inbox),
-                    generateClientSessionId = pure (SessionId 0 0)
+                    generateClientNonce = pure (Nonce 0 0)
                   }
-          Client.withSession (0 :: Int) 0 impl $ \session -> do
+          Client.withSession (0 :: Int) (0 :| []) impl $ \session -> do
             requests <- replicateM n (newRequest session ())
             before <- atomically $ lowestUnacknowledgedSequenceNum session
             afterEach <- for order $ \ix -> do
@@ -104,13 +107,16 @@ testPropAdminOutstanding =
           inbox <- newTQueueIO
           let impl =
                 AdminImplementation
-                  { sendAdminRequest = \leader (Request reqId _ _ _) ->
+                  { sendAdminRequest = \leader (Request reqId _ _ payload) ->
                       atomically $
-                        writeTQueue inbox (Response reqId (Just leader) (ResponsePayload $ Admin.ClusterConfigurationIs (Simple mempty))),
+                        writeTQueue inbox $
+                          Response reqId (Just leader) $ case payload of
+                            RegisterSession _ -> SessionRegistered (SessionId 0 0)
+                            _ -> ResponsePayload $ Admin.ClusterConfigurationIs (Simple mempty),
                     receiveAdminResponse = atomically (readTQueue inbox),
-                    generateAdminSessionId = pure (SessionId 0 0)
+                    generateAdminNonce = pure (Nonce 0 0)
                   }
-          Admin.withSession (0 :: Int) 0 impl $ \session -> do
+          Admin.withSession (0 :: Int) (0 :| []) impl $ \session -> do
             requests <- replicateM n (Admin.getClusterConfiguration session)
             before <- atomically $ Admin.lowestUnacknowledgedSequenceNum session
             afterEach <- for order $ \ix -> do

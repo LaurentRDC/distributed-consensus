@@ -6,6 +6,7 @@ import Control.Distributed.Process (NodeId (NodeId))
 import Control.Distributed.Process.Node (initRemoteTable, newLocalNode, runProcess)
 import qualified Control.Distributed.Process.Raft.Client as Client
 import Control.Monad.IO.Class (liftIO)
+import Data.List.NonEmpty (NonEmpty ((:|)))
 import qualified Data.Text as Text
 import qualified Data.Text.IO as Text.IO
 import FileSystem (FileSystemCommand (..), FileSystemResult (..))
@@ -56,7 +57,7 @@ main = do
   let serverNodeId = NodeId (encodeEndPointAddress "127.0.0.1" (rcServer opts) 0)
 
   runProcess node $
-    Client.withSession serverNodeId $ \session -> do
+    Client.withSession (serverNodeId :| []) $ \session -> do
       req <- Client.newRequest session (rcCommand opts)
       let makeRequest =
             Client.sendRequest session maxBound req

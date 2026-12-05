@@ -3,6 +3,7 @@
 
 module Distributed.Consensus.Raft.Domain.Admin
   ( AdminRequestId (..),
+    adminRequestSequenceNum,
     AdminRequest,
     AdminResponse,
     AdminCommand (..),
@@ -11,7 +12,7 @@ module Distributed.Consensus.Raft.Domain.Admin
 where
 
 import Data.Binary (Binary)
-import Distributed.Consensus.Raft.Domain (ClusterConfiguration, SequenceNum, SessionId)
+import Distributed.Consensus.Raft.Domain (ClusterConfiguration, Nonce, SequenceNum, SessionId)
 import Distributed.Consensus.Raft.Messaging (Request (..), Response (..))
 import GHC.Generics (Generic)
 
@@ -29,11 +30,17 @@ instance (Binary node) => Binary (AdminCommand node)
 
 data AdminRequestId
   = AdminRequestId
-      SessionId
-      SequenceNum
+      !SessionId
+      !SequenceNum
+  | -- | To register for a session
+    AdminRegistrationId !Nonce
   deriving stock (Generic, Eq, Ord, Show)
 
 instance Binary AdminRequestId
+
+adminRequestSequenceNum :: AdminRequestId -> Maybe SequenceNum
+adminRequestSequenceNum (AdminRequestId _ seqNum) = Just seqNum
+adminRequestSequenceNum (AdminRegistrationId _) = Nothing
 
 type AdminRequest node =
   Request

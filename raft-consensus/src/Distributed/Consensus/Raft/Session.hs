@@ -31,7 +31,7 @@ module Distributed.Consensus.Raft.Session
 
     -- ** Configuration
     SessionImplementation (..),
-    randomSessionId,
+    randomNonce,
 
     -- ** Messaging
     Request (..),
@@ -64,20 +64,23 @@ import Control.Concurrent.Class.MonadSTM
     tryPutTMVar,
     writeTVar,
   )
-import Control.Monad (forever, unless, void)
+import Control.Exception (Exception)
+import Control.Monad (forever, unless, void, when)
 import Control.Monad.Class.MonadAsync (MonadAsync, link, withAsync)
 import Control.Monad.Class.MonadFork (MonadFork)
-import Control.Monad.Class.MonadThrow (MonadMask, bracket)
+import Control.Monad.Class.MonadThrow (MonadMask, MonadThrow (throwIO), bracket)
 import Control.Monad.Class.MonadTimer (MonadTimer, registerDelay, threadDelay)
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.Foldable (traverse_)
 import Data.Functor ((<&>))
+import Data.List.NonEmpty (NonEmpty ((:|)))
+import qualified Data.List.NonEmpty as NonEmpty
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isNothing)
 import Data.Set (Set)
 import qualified Data.Set as Set
-import Distributed.Consensus.Raft.Domain (SequenceNum, SessionId)
+import Distributed.Consensus.Raft.Domain (Nonce, SequenceNum, SessionId)
 import Distributed.Consensus.Raft.Messaging (Request (..), RequestPayload (..), Response (..), ResponsePayload (..))
 import qualified Distributed.Consensus.Raft.Messaging as Messaging
 import Distributed.Consensus.Raft.Timer (Microseconds)
@@ -87,14 +90,14 @@ import System.Random.Stateful (globalStdGen, uniformM)
 data SessionImplementation id node request response m = SessionImplementation
   { implSendRequest :: node -> Request id node request -> m (),
     implReceiveResponse :: m (Response id node response),
-    -- | Generate a globally-unique session ID.
-    implGenerateSessionId :: m SessionId,
-    implMakeRequestId :: SessionId -> SequenceNum -> id
+    implGenerateNonce :: m Nonce,
+    implMakeRequestId :: SessionId -> SequenceNum -> id,
+    implMakeRegistrationId :: Nonce -> id
   }
 
 -- | Generate a random 'SessionId'
-randomSessionId :: (MonadIO m) => m SessionId
-randomSessionId = liftIO $ uniformM globalStdGen
+randomNonce :: (MonadIO m) => m Nonce
+randomNonce = liftIO $ uniformM globalStdGen
 
 -- | Open a session, and run an action with a handle
 -- to this session (of type 'Session').
@@ -110,55 +113,94 @@ withSession ::
   ) =>
   -- | self identification
   node ->
-  -- | Potential cluster leader
-  node ->
+  -- | Nodes of the cluster to contact
+  NonEmpty node ->
   -- | Implementation details
   SessionImplementation id node request response m ->
   (Session id node request response m -> m a) ->
   m a
-withSession self mLeader impl f = do
-  session <-
-    Session self
-      <$> newTVarIO mLeader
-      <*> implGenerateSessionId impl
-      <*> newTVarIO 0
-      <*> newTVarIO mempty
+withSession self seeds impl f = do
+  chan <-
+    Channel self
+      <$> newTVarIO (NonEmpty.head seeds)
+      <*> newTVarIO seeds
       <*> pure impl
       <*> newTVarIO mempty
 
   let recvLoop = forever $ do
         implReceiveResponse impl >>= \resp -> do
           atomically $ do
-            readTVar (mailbox session)
+            readTVar chan.mailbox
               -- Using 'tryPutTMVar' here in case a response is duplicated
               >>= traverse_ (void . (`tryPutTMVar` resp))
                 . Map.lookup (responseRequestId resp)
 
-  -- This is the simplest heartbeat loop possible
-  -- TODO: there must be an elegant way to have a timer
-  --       such that a heartbeat is only sent in case no other requests
-  --       have been sent
-  let heartbeatLoop = forever $ do
-        threadDelay 30_000_000
-        void $ heartbeat session 30_000_000
+  withAsync recvLoop $ \thread -> do
+    link thread
 
-  withAsync heartbeatLoop $ \heartbeatTid -> do
-    link heartbeatTid
-    withAsync recvLoop $ \thread -> do
-      link thread
+    session <-
+      Session chan
+        <$> registerSession chan
+        <*> newTVarIO 0
+        <*> newTVarIO mempty
+
+    -- This is the simplest heartbeat loop possible
+    -- TODO: there must be an elegant way to have a timer
+    --       such that a heartbeat is only sent in case no other requests
+    --       have been sent
+    let heartbeatLoop = forever $ do
+          threadDelay 30_000_000
+          void $ heartbeat session 30_000_000
+
+    withAsync heartbeatLoop $ \heartbeatTid -> do
+      link heartbeatTid
       f session
+  where
+    registerSession chan = do
+      nonce <- implGenerateNonce chan.implementation
+      let req =
+            Request
+              { requestId = chan.implementation.implMakeRegistrationId nonce,
+                requestOriginator = chan.node,
+                requestOldestOutstanding = 0,
+                requestPayload = RegisterSession nonce
+              }
+
+          attempt =
+            exchange chan UnexpectedResponse 1_000_000 Nothing req >>= \case
+              Right (_, SessionRegistered sid) -> pure sid
+              Right _ -> throwIO UnexpectedResponse
+              -- TODO: configurable?
+              Left Timeout -> threadDelay 100_000 >> attempt
+              Left NoKnownLeader -> threadDelay 100_000 >> attempt
+              Left err -> throwIO err
+      attempt
+
+data Channel id node request response m
+  = Channel
+  { node :: !node,
+    leader :: !(TVar m node),
+    -- The order is important here:
+    contacts :: !(TVar m (NonEmpty node)),
+    implementation :: SessionImplementation id node request response m,
+    mailbox :: TVar m (Map id (TMVar m (Response id node response)))
+  }
+
+rotateContact :: (MonadSTM m) => Channel id node request response m -> m ()
+rotateContact chan = atomically $ do
+  x :| xs <- readTVar chan.contacts
+  let rotated = case xs of
+        [] -> x :| []
+        y : ys -> y :| ys ++ [x]
+  writeTVar chan.contacts rotated
+  writeTVar chan.leader (NonEmpty.head rotated)
 
 data Session id node request response m
   = Session
-  { node :: !node,
-    leader :: !(TVar m node),
-    -- TODO: keep track of all nodes ever contacted, in case
-    --       the leader goes down and we need to contact another node
+  { channel :: Channel id node request response m,
     sessionId :: !SessionId,
     nextSequenceNum :: !(TVar m SequenceNum),
-    outstanding :: !(TVar m (Set SequenceNum)),
-    implementation :: SessionImplementation id node request response m,
-    mailbox :: TVar m (Map id (TMVar m (Response id node response)))
+    outstanding :: !(TVar m (Set SequenceNum))
   }
 
 -- | Force-set a leader to this session.
@@ -167,7 +209,7 @@ data Session id node request response m
 -- cluster nodes.
 setLeader :: (MonadSTM m) => Session id node request response m -> node -> m ()
 setLeader session newLeader =
-  atomically (writeTVar (leader session) newLeader)
+  atomically (writeTVar session.channel.leader newLeader)
 
 -- | Returns the smallest unacknowledged 'SequenceNum' for outstanding requests.
 lowestUnacknowledgedSequenceNum :: (MonadSTM m) => Session id node request response m -> STM m SequenceNum
@@ -191,8 +233,8 @@ newRequest session payload = do
 
   pure $
     Request
-      { requestId = session.implementation.implMakeRequestId (sessionId session) seqNum,
-        requestOriginator = node session,
+      { requestId = session.channel.implementation.implMakeRequestId (sessionId session) seqNum,
+        requestOriginator = session.channel.node,
         requestOldestOutstanding = oldestOutstanding,
         requestPayload = payload
       }
@@ -217,6 +259,8 @@ data SessionError
     UnexpectedResponse
   deriving (Eq, Show, Ord)
 
+instance Exception SessionError
+
 -- | Send a request to a Raft cluster.
 --
 -- This function follows redirects; if the leader has changed since
@@ -228,7 +272,7 @@ data SessionError
 -- separate threads.
 sendRequest ::
   (MonadTimer m, MonadMask m, Ord id) =>
-  (id -> SequenceNum) ->
+  (id -> Maybe SequenceNum) ->
   Session id node request response m ->
   -- | Maximum time to wait for a response.
   Microseconds ->
@@ -238,14 +282,15 @@ sendRequest ::
   Request id node request ->
   m (Either SessionError response)
 sendRequest getSeqNum session timeout mContact req@(Request reqId _ _ _) =
-  exchange session timeout mContact req >>= \case
+  exchange session.channel (ExpiredSession (sessionId session)) timeout mContact req >>= \case
     Right (_, ResponsePayload resp) -> Right resp <$ atomically acknowledge
     Right _ -> pure $ Left UnexpectedResponse
     Left err -> pure $ Left err
   where
-    seqNum = getSeqNum reqId
-
-    acknowledge = modifyTVar' session.outstanding (Set.delete seqNum)
+    acknowledge =
+      traverse_
+        (modifyTVar' session.outstanding . Set.delete)
+        (getSeqNum reqId)
 
 heartbeat ::
   (MonadTimer m, MonadMask m, Ord id) =>
@@ -254,7 +299,7 @@ heartbeat ::
   m (Either SessionError ())
 heartbeat session timeout =
   newRequest session Heartbeat
-    >>= exchange session timeout Nothing
+    >>= exchange session.channel (ExpiredSession (sessionId session)) timeout Nothing
     <&> \case
       Right (_, HeartbeatEcho) -> Right ()
       Right _ -> Left UnexpectedResponse
@@ -262,7 +307,8 @@ heartbeat session timeout =
 
 exchange ::
   (MonadTimer m, MonadMask m, Ord id) =>
-  Session id node request response m ->
+  Channel id node request response m ->
+  SessionError ->
   -- | Maximum time to wait for a response.
   Microseconds ->
   -- | Destination. If @Nothing@, the request will
@@ -270,7 +316,7 @@ exchange ::
   Maybe node ->
   Request id node request ->
   m (Either SessionError (Maybe node, ResponsePayload response))
-exchange session timeout mContact req@(Request reqId _ _ _) = do
+exchange chan expiredError timeout mContact req@(Request reqId _ _ _) = do
   expired <- registerDelay (fromIntegral timeout)
 
   let attempt contact =
@@ -278,31 +324,33 @@ exchange session timeout mContact req@(Request reqId _ _ _) = do
           register
           deregister
           ( \resultVar -> do
-              target <- maybe (readTVarIO (leader session)) pure contact
-              session.implementation.implSendRequest target req
+              target <- maybe (readTVarIO (leader chan)) pure contact
+              chan.implementation.implSendRequest target req
               atomically $
                 (Just <$> readTMVar resultVar)
                   `orElse` (Nothing <$ (readTVar expired >>= check))
           )
           >>= traverse updateLeader
           >>= \case
-            Nothing -> pure $ Left Timeout
+            Nothing -> giveUp contact Timeout
             Just (Response _ (Just _) NotLeader) ->
               readTVarIO expired >>= \case
-                True -> pure $ Left Timeout
+                True -> giveUp contact Timeout
                 False -> attempt Nothing -- leader will have been updated by 'updateLeader'
-            Just (Response _ Nothing NotLeader) -> pure $ Left NoKnownLeader
-            Just (Response _ _ SessionExpired) -> pure $ Left $ ExpiredSession (sessionId session)
+            Just (Response _ Nothing NotLeader) -> giveUp contact NoKnownLeader
+            Just (Response _ _ SessionExpired) -> pure $ Left expiredError
             Just (Response _ mLeader payload) -> pure $ Right (mLeader, payload)
 
   attempt mContact
   where
+    giveUp contact err = Left err <$ when (isNothing contact) (rotateContact chan)
+
     updateLeader resp@(Response _ mClusterLeader _) =
-      resp <$ traverse_ (atomically . writeTVar (leader session)) mClusterLeader
+      resp <$ traverse_ (atomically . writeTVar chan.leader) mClusterLeader
 
     register = atomically $ do
       resultVar <- newEmptyTMVar
-      modifyTVar' (mailbox session) (Map.insert reqId resultVar)
+      modifyTVar' chan.mailbox (Map.insert reqId resultVar)
       pure resultVar
 
-    deregister _ = atomically $ modifyTVar' session.mailbox (Map.delete reqId)
+    deregister _ = atomically $ modifyTVar' chan.mailbox (Map.delete reqId)

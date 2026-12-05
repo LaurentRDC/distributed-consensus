@@ -5,13 +5,14 @@ module Distributed.Consensus.Raft.Domain.Client
   ( SessionId (..),
     SequenceNum,
     ClientRequestId (..),
+    clientRequestSequenceNum,
     ClientRequest,
     ClientResponse,
   )
 where
 
 import Data.Binary (Binary)
-import Distributed.Consensus.Raft.Domain (SequenceNum, SessionId (..))
+import Distributed.Consensus.Raft.Domain (Nonce, SequenceNum, SessionId (..))
 import Distributed.Consensus.Raft.Messaging (Request (..), Response (..))
 import GHC.Generics (Generic)
 
@@ -19,11 +20,17 @@ import GHC.Generics (Generic)
 -- side-responses.
 data ClientRequestId
   = ClientRequestId
-      SessionId
-      SequenceNum
+      !SessionId
+      !SequenceNum
+  | -- | To register for a session
+    ClientRegistrationId !Nonce
   deriving stock (Generic, Eq, Ord, Show)
 
 instance Binary ClientRequestId
+
+clientRequestSequenceNum :: ClientRequestId -> Maybe SequenceNum
+clientRequestSequenceNum (ClientRequestId _ seqNum) = Just seqNum
+clientRequestSequenceNum (ClientRegistrationId _) = Nothing
 
 type ClientRequest entry node =
   Request

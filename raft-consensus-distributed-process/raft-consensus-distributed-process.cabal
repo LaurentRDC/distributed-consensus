@@ -41,7 +41,7 @@ library
                     , containers >=0.7 && <0.9
                     , distributed-process ^>=0.7
                     , raft-consensus-distributed-process:io-classes-instances
-                    , raft-consensus ^>=0.2
+                    , raft-consensus ^>=0.3
                     , stm ^>=2.5
     default-language: GHC2021
 
@@ -68,7 +68,7 @@ library client
     build-depends:    base >= 4.18 && <4.23
                     , distributed-process ^>=0.7
                     , raft-consensus-distributed-process:io-classes-instances
-                    , raft-consensus ^>=0.2
+                    , raft-consensus ^>=0.3
                     , stm ^>=2.5
     default-language: GHC2021
 
@@ -80,7 +80,7 @@ library admin
     build-depends:    base >= 4.18 && <4.23
                     , distributed-process ^>=0.7
                     , raft-consensus-distributed-process:io-classes-instances
-                    , raft-consensus ^>=0.2
+                    , raft-consensus ^>=0.3
                     , stm ^>=2.5
     default-language: GHC2021
 

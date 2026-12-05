@@ -1,7 +1,12 @@
 # Revision history for raft-consensus
 
-## 0.2.1.0
 
+## 0.3.0.0
+
+* Added a session registration system for clients and admins. This means that calling `withSession` will first communicate
+  with the Raft cluster to register a session.
+  In order to do this, a few types had to change, namely `ClientRequestId` / `AdminRequestId`, and `ClientImplementation` / `AdminImplementation`
+* `withSession` now takes a seed, non-empty list of cluster nodes to contact, rather than a single node.
 * Fixed an issue where server threads spawned from `Distributed.Process.Raft.runRaftServer` would not get cleaned up properly following a crash.
 * Improved performance by forking few threads, including for each heartbeat, which increased throughput by between 20% and 40%.
 
