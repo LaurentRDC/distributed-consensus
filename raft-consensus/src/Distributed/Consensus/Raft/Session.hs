@@ -167,7 +167,7 @@ withSession self seeds impl f = do
               }
 
           attempt =
-            exchange chan UnexpectedResponse 1_000_000 Nothing req >>= \case
+            exchange chan (throwIO UnexpectedResponse) 1_000_000 Nothing req >>= \case
               Right (_, SessionRegistered sid) -> pure sid
               Right _ -> throwIO UnexpectedResponse
               -- TODO: configurable?
@@ -253,13 +253,14 @@ data SessionError
     -- requests will receive the same answer. The current session
     -- should be closed, and a new one should be opened.
     ExpiredSession SessionId
-  | -- | The cluster responded with a kind of response which does not
-    -- answer this kind of request. This should never happen, and
-    -- is grounds for an exception.
-    UnexpectedResponse
   deriving (Eq, Show, Ord)
 
 instance Exception SessionError
+
+data UnexpectedResponse = UnexpectedResponse
+  deriving (Eq, Show)
+
+instance Exception UnexpectedResponse
 
 -- | Send a request to a Raft cluster.
 --
@@ -282,9 +283,9 @@ sendRequest ::
   Request id node request ->
   m (Either SessionError response)
 sendRequest getSeqNum session timeout mContact req@(Request reqId _ _ _) =
-  exchange session.channel (ExpiredSession (sessionId session)) timeout mContact req >>= \case
+  exchange session.channel (pure (ExpiredSession (sessionId session))) timeout mContact req >>= \case
     Right (_, ResponsePayload resp) -> Right resp <$ atomically acknowledge
-    Right _ -> pure $ Left UnexpectedResponse
+    Right _ -> throwIO UnexpectedResponse
     Left err -> pure $ Left err
   where
     acknowledge =
@@ -299,16 +300,16 @@ heartbeat ::
   m (Either SessionError ())
 heartbeat session timeout =
   newRequest session Heartbeat
-    >>= exchange session.channel (ExpiredSession (sessionId session)) timeout Nothing
-    <&> \case
-      Right (_, HeartbeatEcho) -> Right ()
-      Right _ -> Left UnexpectedResponse
-      Left err -> Left err
+    >>= exchange session.channel (pure (ExpiredSession (sessionId session))) timeout Nothing
+    >>= \case
+      Right (_, HeartbeatEcho) -> pure $ Right ()
+      Right _ -> throwIO UnexpectedResponse
+      Left err -> pure $ Left err
 
 exchange ::
   (MonadTimer m, MonadMask m, Ord id) =>
   Channel id node request response m ->
-  SessionError ->
+  m SessionError ->
   -- | Maximum time to wait for a response.
   Microseconds ->
   -- | Destination. If @Nothing@, the request will
@@ -338,7 +339,7 @@ exchange chan expiredError timeout mContact req@(Request reqId _ _ _) = do
                 True -> giveUp contact Timeout
                 False -> attempt Nothing -- leader will have been updated by 'updateLeader'
             Just (Response _ Nothing NotLeader) -> giveUp contact NoKnownLeader
-            Just (Response _ _ SessionExpired) -> pure $ Left expiredError
+            Just (Response _ _ SessionExpired) -> Left <$> expiredError
             Just (Response _ mLeader payload) -> pure $ Right (mLeader, payload)
 
   attempt mContact

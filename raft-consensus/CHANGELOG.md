@@ -9,6 +9,7 @@
 * `withSession` now takes a seed, non-empty list of cluster nodes to contact, rather than a single node.
 * Fixed an issue where server threads spawned from `Distributed.Process.Raft.runRaftServer` would not get cleaned up properly following a crash.
 * Improved performance by forking few threads, including for each heartbeat, which increased throughput by between 20% and 40%.
+* Removed `UnexpectedResponse` from the constructors of `SessionError`, since it should truly never happen in practice.
 
 ## 0.2.0.0
 

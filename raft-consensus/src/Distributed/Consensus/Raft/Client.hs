@@ -142,7 +142,7 @@ clientToSessionImplementation clientImpl =
 --             case result of
 --                 Left 'Timeout' -> go -- retry
 --                 Left 'NoKnownLeader' -> go -- retry
---                 Left 'UnexpectedResponse' -> error "protocol mismatch"
+--                 Left 'SessionError' -> exitFailure
 --                 Right r -> pure r
 --
 --     go
