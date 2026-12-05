@@ -76,7 +76,6 @@ import Data.List.NonEmpty (NonEmpty)
 import qualified Data.List.NonEmpty as NonEmpty
 import qualified Data.Map.Strict as Map
 import Data.Maybe (catMaybes, fromJust, fromMaybe, isJust)
-import Data.Sequence (ViewR (..))
 import qualified Data.Sequence as Seq
 import Data.Set (Set)
 import qualified Data.Set as Set
@@ -97,7 +96,7 @@ import Distributed.Consensus.Raft.Domain.Admin (AdminResponse)
 import Distributed.Consensus.Raft.Domain.Client (ClientRequest, ClientResponse)
 import Distributed.Consensus.Raft.Implementation hiding (sendAdminResponse, sendClientResponse, sendRPC, sendRPCResult)
 import qualified Distributed.Consensus.Raft.Implementation as Impl
-import Distributed.Consensus.Raft.Log (Lookup (..), absoluteIndex, logEntries)
+import Distributed.Consensus.Raft.Log (Lookup (..), logEntries)
 import qualified Distributed.Consensus.Raft.Log as Log
 import Distributed.Consensus.Raft.Messaging (Request (..), RequestPayload (..), Response (..), ResponsePayload (..))
 import Distributed.Consensus.Raft.Timer (Microseconds, awaitTimer, resetTimer)
@@ -319,55 +318,30 @@ updateCommitIndex = do
   s <- self
   clusterConf <- use clusterConfiguration
 
-  -- Fetch the indices, starting from the log index after the commit index, such that:
-  -- 1. the entry is associated with the current term
-  -- 2. a quorum of nodes have committed this index
-  --
-  -- All of this is done relative to the snapshot, hence why all of the
-  -- indices are relativized
   let -- Note that 'matchIndices' do not include the leader,
       -- so we take the leader into account by inserting it
       -- with the other match indices at its 'durableIndex'
       allMatchIndices = Map.insert s durable matchIndices
-      relativeCommitIndex = Log.relativeIndex entries commitIndex'
-      liveEntries = logEntries entries
-      relativeQuorumIndices =
-        Seq.zip
-          ( Seq.fromFunction
-              (length liveEntries)
-              -- The initial commit index is 0, hence the first entry to be committed
-              -- should have index 1
-              succ
-          )
-          liveEntries
-          & Seq.drop (fromIntegral relativeCommitIndex)
-          & Seq.filter ((== ourTerm) . view _1 . snd)
-          & fmap fst
-          -- By definition of the Raft algorithm, only a contiguous subset of
-          -- indices can have been accepted with a quorum, hence the use of
-          -- takeWhileL
-          & Seq.takeWhileL
-            ( \i ->
-                hasQuorum
-                  clusterConf
-                  -- Note that 'matchIndices' do not include the leader,
-                  -- so we take the leader into account by inserting it
-                  -- with the other match indices
-                  ( Map.keysSet
-                      -- using absolute indices here in case the match index is
-                      -- before the last snapshot
-                      (Map.filter (>= absoluteIndex entries (fromIntegral i)) allMatchIndices)
-                  )
-            )
-          & fmap fromIntegral
 
-  case Seq.viewr relativeQuorumIndices of
-    Seq.EmptyR -> pure False
-    _ :> relativeLastIndex -> do
-      let lastIndex = absoluteIndex entries relativeLastIndex
-      setCommitIndex lastIndex
-      trace (`CommitIndexIncreasedTo` lastIndex)
+      candidates =
+        takeWhile (> commitIndex') $
+          Set.toDescList $
+            Set.fromList $
+              map (min (Log.lastLogIndex entries)) (Map.elems allMatchIndices)
+
+      hasQuorumAt ix =
+        hasQuorum clusterConf (Map.keysSet (Map.filter (>= ix) allMatchIndices))
+
+      isFromOurTerm ix = case entries Log.!? ix of
+        Found (entryTerm, _, _) -> entryTerm == ourTerm
+        _ -> False
+
+  case Foldable.find hasQuorumAt candidates of
+    Just ix | isFromOurTerm ix -> do
+      setCommitIndex ix
+      trace (`CommitIndexIncreasedTo` ix)
       pure True
+    _ -> pure False
 
 setCommitIndex :: (Monad m) => LogIndex -> RaftT entry node result state m ()
 setCommitIndex ix = do
