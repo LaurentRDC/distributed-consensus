@@ -37,7 +37,6 @@ import Distributed.Consensus.Raft
     RequestVoteResult (..),
     Response (..),
     ResponsePayload (..),
-    Role (..),
     SequenceNum,
     SessionId (..),
     Snapshot (..),
@@ -93,8 +92,6 @@ instance Arbitrary SequenceNum where
 
 instance Arbitrary ReadOnlySequenceNum where
   arbitrary = word
-
-deriving via GenericArbitrary Role instance Arbitrary Role
 
 deriving via GenericArbitrary SessionId instance Arbitrary SessionId
 

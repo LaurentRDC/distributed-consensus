@@ -43,7 +43,6 @@ import Distributed.Consensus.Raft
     RequestVoteResult (..),
     Response (..),
     ResponsePayload (..),
-    Role (..),
     SequenceNum,
     SessionId (..),
     Snapshot (..),
@@ -66,19 +65,6 @@ instance Serialise SequenceNum where
 instance Serialise ReadOnlySequenceNum where
   encode = encodeIntegral
   decode = decodeIntegral
-
-instance Serialise Role where
-  encode = \case
-    Leader -> variant 0 []
-    Follower -> variant 1 []
-    Candidate -> variant 2 []
-    NonMember -> variant 3 []
-  decode = decodeVariant $ \case
-    0 -> pure Leader
-    1 -> pure Follower
-    2 -> pure Candidate
-    3 -> pure NonMember
-    t -> unknownTag t
 
 instance Serialise SessionId where
   encode (SessionId hi lo) = fields [encodeWord64 hi, encodeWord64 lo]

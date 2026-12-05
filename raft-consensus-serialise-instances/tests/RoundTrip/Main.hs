@@ -23,7 +23,6 @@ main =
         roundTrip @LogIndex "LogIndex",
         roundTrip @SequenceNum "SequenceNum",
         roundTrip @ReadOnlySequenceNum "ReadOnlySequenceNum",
-        roundTrip @Role "Role",
         roundTrip @SessionId "SessionId",
         roundTrip @ClientRequestId "ClientRequestId",
         roundTrip @AdminRequestId "AdminRequestId",

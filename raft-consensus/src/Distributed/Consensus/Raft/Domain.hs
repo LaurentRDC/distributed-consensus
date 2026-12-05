@@ -47,9 +47,7 @@ data Role
   | -- | Special states for nodes that aren't members of a cluster. This
     -- doesn't let them participate in elections and change their terms
     NonMember
-  deriving (Eq, Show, Ord, Enum, Generic, Bounded)
-
-instance Binary Role
+  deriving (Eq, Show, Ord, Enum, Bounded)
 
 -- | Represents the membership of a cluster.
 --
