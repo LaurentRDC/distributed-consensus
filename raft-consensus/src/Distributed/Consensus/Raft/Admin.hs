@@ -44,7 +44,7 @@ module Distributed.Consensus.Raft.Admin
 
     -- ** Configuration
     AdminImplementation (..),
-    randomSessionId,
+    randomNonce,
 
     -- ** Messaging
     AdminRequest,
@@ -56,6 +56,7 @@ module Distributed.Consensus.Raft.Admin
 
     -- * Other exports
     SessionId (..),
+    Nonce (..),
     SequenceNum,
     Microseconds,
     ClusterConfiguration (..),
@@ -73,13 +74,20 @@ import Control.Monad.Class.MonadAsync (MonadAsync)
 import Control.Monad.Class.MonadFork (MonadFork)
 import Control.Monad.Class.MonadThrow (MonadMask)
 import Control.Monad.Class.MonadTimer (MonadTimer)
-import Distributed.Consensus.Raft.Domain (ClusterConfiguration (..), SequenceNum, SessionId (..))
+import Data.List.NonEmpty (NonEmpty)
+import Distributed.Consensus.Raft.Domain
+  ( ClusterConfiguration (..),
+    Nonce (..),
+    SequenceNum,
+    SessionId (..),
+  )
 import Distributed.Consensus.Raft.Domain.Admin
   ( AdminCommand (..),
     AdminCommandResult (..),
     AdminRequest,
     AdminRequestId (..),
     AdminResponse,
+    adminRequestSequenceNum,
   )
 import Distributed.Consensus.Raft.Session
   ( Request (..),
@@ -89,7 +97,7 @@ import Distributed.Consensus.Raft.Session
     Session,
     SessionError (..),
     SessionImplementation (..),
-    randomSessionId,
+    randomNonce,
   )
 import qualified Distributed.Consensus.Raft.Session as Session
 import Distributed.Consensus.Raft.Timer (Microseconds)
@@ -107,11 +115,11 @@ data AdminImplementation node m = AdminImplementation
     -- | Receive the next admin response, from any node. This should block until
     -- a response is available.
     receiveAdminResponse :: m (AdminResponse node),
-    -- | Generate a globally-unique session ID.
+    -- | Generate a globally-unique nonce.
     --
-    -- See 'randomSessionId' for a good default implementation if
+    -- See 'randomNonce' for a good default implementation if
     -- the underlying monad @m@ supports IO.
-    generateAdminSessionId :: m SessionId
+    generateAdminNonce :: m Nonce
   }
 
 adminToSessionImplementation ::
@@ -126,8 +134,9 @@ adminToSessionImplementation adminImpl =
   SessionImplementation
     { implSendRequest = adminImpl.sendAdminRequest,
       implReceiveResponse = adminImpl.receiveAdminResponse,
-      implGenerateSessionId = adminImpl.generateAdminSessionId,
-      implMakeRequestId = AdminRequestId
+      implGenerateNonce = adminImpl.generateAdminNonce,
+      implMakeRequestId = AdminRequestId,
+      implMakeRegistrationId = AdminRegistrationId
     }
 
 -- | Open an admin session, and run an action with a handle to that session.
@@ -137,7 +146,7 @@ adminToSessionImplementation adminImpl =
 -- The typical way you would use 'withSession' is like so:
 --
 -- @
--- 'withSession' self lastKnownLeader impl $ \\session -> do
+-- 'withSession' self seeds impl $ \\session -> do
 --     req <- 'shutDown' session
 --
 --     let go = do
@@ -156,14 +165,14 @@ withSession ::
   ) =>
   -- | self identification
   node ->
-  -- | Initial guess for the cluster leader. This is corrected automatically
+  -- | Nodes of the cluster to contact. The leader is found automatically
   -- from the responses of the cluster.
-  node ->
+  NonEmpty node ->
   AdminImplementation node m ->
   (AdminSession node m -> m b) ->
   m b
-withSession self leader impl f = do
-  Session.withSession self leader (adminToSessionImplementation impl) (f . AdminSession)
+withSession self seeds impl f = do
+  Session.withSession self seeds (adminToSessionImplementation impl) (f . AdminSession)
 
 -- | Handle to an open admin session. See 'withSession'.
 newtype AdminSession node m = AdminSession (Session AdminRequestId node (AdminCommand node) (AdminCommandResult node) m)
@@ -252,5 +261,5 @@ sendRequest ::
     )
 sendRequest (AdminSession session) =
   Session.sendRequest
-    (\(AdminRequestId _ seqNum) -> seqNum)
+    adminRequestSequenceNum
     session

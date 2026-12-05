@@ -28,6 +28,7 @@ import Distributed.Consensus.Raft
     InstallSnapshotResult (..),
     LogEntry (..),
     LogIndex,
+    Nonce (..),
     RPC (..),
     RPCResult (..),
     ReadOnlySequenceNum,
@@ -94,6 +95,8 @@ instance Arbitrary ReadOnlySequenceNum where
   arbitrary = word
 
 deriving via GenericArbitrary SessionId instance Arbitrary SessionId
+
+deriving via GenericArbitrary Nonce instance Arbitrary Nonce
 
 deriving via GenericArbitrary ClientRequestId instance Arbitrary ClientRequestId
 

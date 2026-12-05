@@ -83,7 +83,9 @@ import qualified Data.Set as Set
 import Distributed.Consensus.Raft.Domain
   ( ClusterConfiguration (..),
     LogIndex,
+    Nonce (..),
     Role (..),
+    SessionId (SessionId),
     Snapshot (..),
     SnapshotMetadata (..),
     StateMachineStep (..),
@@ -530,7 +532,14 @@ acceptClientRequests requests = do
   --       older requests
   forMaybeM requests $ \(Request clientReqId clientId _lowestOutstandingSeqNum payload) -> do
     case payload of
-      -- TODO: handle session control messages
+      RegisterSession (Nonce hi lo) ->
+        runSend
+          ( sendClientResponse
+              clientId
+              -- TODO: register a session from a randomly-generated session ID
+              (Response clientReqId (Just s) (SessionRegistered (SessionId hi lo)))
+          )
+          $> Nothing
       Heartbeat ->
         -- TODO: update session state
         runSend

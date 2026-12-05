@@ -10,11 +10,12 @@ module Distributed.Consensus.Raft.Messaging
 where
 
 import Data.Binary (Binary)
-import Distributed.Consensus.Raft.Domain (SequenceNum)
+import Distributed.Consensus.Raft.Domain (Nonce, SequenceNum, SessionId)
 import GHC.Generics (Generic)
 
 data RequestPayload request
-  = Heartbeat
+  = RegisterSession !Nonce
+  | Heartbeat
   | RequestPayload !request
   deriving (Eq, Show, Generic)
 
@@ -43,7 +44,8 @@ data Request id node payload
 instance (Binary id, Binary node, Binary payload) => Binary (Request id node payload)
 
 data ResponsePayload response
-  = HeartbeatEcho
+  = SessionRegistered !SessionId
+  | HeartbeatEcho
   | NotLeader
   | SessionExpired
   | ResponsePayload !response

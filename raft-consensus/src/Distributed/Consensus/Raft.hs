@@ -129,6 +129,7 @@ module Distributed.Consensus.Raft
     ClientRequestId (..),
     ClusterConfiguration (..),
     LogIndex,
+    Nonce (..),
     ReadOnlySequenceNum,
     Snapshot (..),
     SnapshotMetadata (..),
@@ -168,6 +169,7 @@ import Distributed.Consensus.Raft.Algorithm (server)
 import Distributed.Consensus.Raft.Domain
   ( ClusterConfiguration (..),
     LogIndex,
+    Nonce (..),
     ReadOnlySequenceNum,
     Role (..),
     SequenceNum,

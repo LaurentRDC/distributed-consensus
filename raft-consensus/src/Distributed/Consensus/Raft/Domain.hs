@@ -13,6 +13,7 @@ module Distributed.Consensus.Raft.Domain
     -- * Sessions and sequences
     SessionId (..),
     SequenceNum,
+    Nonce (..),
 
     -- ** Read-only sequences
     ReadOnlySequenceNum,
@@ -63,13 +64,22 @@ data ClusterConfiguration node
 instance (Binary node) => Binary (ClusterConfiguration node)
 
 -- | Uniquely identifies a session between a cluster and a client or admin, globally. This
--- value should be generated at random.
+-- value should be generated at random by the cluster.
 data SessionId = SessionId Word64 Word64
   deriving (Eq, Show, Ord, Generic)
 
 instance Binary SessionId
 
 instance Uniform SessionId
+
+-- | Uniquely identifies a session registration between a cluster and a client or admin, globally.
+-- This value should be generated at random.
+data Nonce = Nonce Word64 Word64
+  deriving (Eq, Show, Ord, Generic)
+
+instance Binary Nonce
+
+instance Uniform Nonce
 
 -- | Incrementing sequence number for every client or admin request
 -- in the same session.

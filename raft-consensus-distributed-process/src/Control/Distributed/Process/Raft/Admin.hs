@@ -44,6 +44,7 @@ import Control.Distributed.Process
 import Control.Distributed.Process.Raft.Instances ()
 import Control.Monad (forever)
 import Control.Monad.IO.Class (liftIO)
+import Data.List.NonEmpty (NonEmpty)
 import Distributed.Consensus.Raft.Admin
   ( AdminCommandResult,
     AdminImplementation (..),
@@ -59,11 +60,11 @@ import Distributed.Consensus.Raft.Admin qualified as Raft.Admin
 -- It is perfectly safe, and encouraged, to send separate requests in
 -- separate threads. However, you should call 'withSession' only once.
 withSession ::
-  -- | Some member of the Raft cluster
-  NodeId ->
+  -- | Nodes of the cluster to contact
+  NonEmpty NodeId ->
   (AdminSession NodeId Process -> Process b) ->
   Process b
-withSession clusterMember f = do
+withSession clusterMembers f = do
   recvQueue <- liftIO newTQueueIO
 
   mailPid <-
@@ -80,13 +81,13 @@ withSession clusterMember f = do
 
   thisNodeId <- getSelfNode
 
-  Raft.Admin.withSession thisNodeId clusterMember (impl recvQueue) f <* exit mailPid "Completed"
+  Raft.Admin.withSession thisNodeId clusterMembers (impl recvQueue) f <* exit mailPid "Completed"
   where
     impl recvQueue =
       AdminImplementation
         { sendAdminRequest = (`nsendRemote` adminMailboxProcessName),
           receiveAdminResponse = liftIO $ atomically $ readTQueue recvQueue,
-          generateAdminSessionId = Raft.Admin.randomSessionId
+          generateAdminNonce = Raft.Admin.randomNonce
         }
 
 -- | This value needs to be kept in sync with 'Control.Distributed.Process.Raft'.

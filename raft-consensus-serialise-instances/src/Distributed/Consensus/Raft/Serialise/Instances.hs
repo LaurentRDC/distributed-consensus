@@ -34,6 +34,7 @@ import Distributed.Consensus.Raft
     InstallSnapshotResult (..),
     LogEntry (..),
     LogIndex,
+    Nonce (..),
     RPC (..),
     RPCResult (..),
     ReadOnlySequenceNum,
@@ -70,21 +71,35 @@ instance Serialise SessionId where
   encode (SessionId hi lo) = fields [encodeWord64 hi, encodeWord64 lo]
   decode = decodeFields 2 (SessionId <$> decodeWord64 <*> decodeWord64)
 
+instance Serialise Nonce where
+  encode (Nonce hi lo) = fields [encodeWord64 hi, encodeWord64 lo]
+  decode = decodeFields 2 (Nonce <$> decodeWord64 <*> decodeWord64)
+
 instance Serialise ClientRequestId where
-  encode (ClientRequestId s n) = fields [encode s, encode n]
-  decode = decodeFields 2 (ClientRequestId <$> decode <*> decode)
+  encode (ClientRequestId s n) = variant 0 [encode s, encode n]
+  encode (ClientRegistrationId (Nonce hi lo)) = variant 1 [encode hi, encode lo]
+  decode = decodeVariant $ \case
+    0 -> ClientRequestId <$> decode <*> decode
+    1 -> ClientRegistrationId <$> (Nonce <$> decode <*> decode)
+    t -> unknownTag t
 
 instance Serialise AdminRequestId where
-  encode (AdminRequestId s n) = fields [encode s, encode n]
-  decode = decodeFields 2 (AdminRequestId <$> decode <*> decode)
+  encode (AdminRequestId s n) = variant 0 [encode s, encode n]
+  encode (AdminRegistrationId (Nonce hi lo)) = variant 1 [encode hi, encode lo]
+  decode = decodeVariant $ \case
+    0 -> AdminRequestId <$> decode <*> decode
+    1 -> AdminRegistrationId <$> (Nonce <$> decode <*> decode)
+    t -> unknownTag t
 
 instance (Serialise p) => Serialise (RequestPayload p) where
   encode = \case
     Heartbeat -> variant 0 []
     RequestPayload p -> variant 1 [encode p]
+    RegisterSession nonce -> variant 2 [encode nonce]
   decode = decodeVariant $ \case
     0 -> pure Heartbeat
     1 -> RequestPayload <$> decode
+    2 -> RegisterSession <$> decode
     t -> unknownTag t
 
 instance (Serialise r) => Serialise (ResponsePayload r) where
@@ -93,11 +108,13 @@ instance (Serialise r) => Serialise (ResponsePayload r) where
     NotLeader -> variant 1 []
     SessionExpired -> variant 2 []
     ResponsePayload r -> variant 3 [encode r]
+    SessionRegistered s -> variant 4 [encode s]
   decode = decodeVariant $ \case
     0 -> pure HeartbeatEcho
     1 -> pure NotLeader
     2 -> pure SessionExpired
     3 -> ResponsePayload <$> decode
+    4 -> SessionRegistered <$> decode
     t -> unknownTag t
 
 instance (Serialise i, Serialise n, Serialise p) => Serialise (Request i n p) where

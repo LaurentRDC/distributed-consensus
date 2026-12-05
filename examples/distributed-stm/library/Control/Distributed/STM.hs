@@ -56,6 +56,7 @@ import Data.ByteString (StrictByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BSL
 import Data.Functor ((<&>))
+import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, listToMaybe)
@@ -146,7 +147,7 @@ cluster :: NodeId -> Process Cluster
 cluster leader = do
   clientVar <- liftIO newEmptyMVar
   clientSessionProcess <- spawnLocal $ do
-    Client.withSession leader $ \session -> do
+    Client.withSession (leader :| []) $ \session -> do
       let sid = Client.sessionId session
       liftIO (putMVar clientVar (session, sid))
       forever $ liftIO (threadDelay 1_000_000)

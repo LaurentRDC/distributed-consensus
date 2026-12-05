@@ -40,6 +40,7 @@ import Control.Distributed.Process.Raft.Instances ()
 import Control.Distributed.Process.Serializable (Serializable)
 import Control.Monad (forever)
 import Control.Monad.IO.Class (liftIO)
+import Data.List.NonEmpty (NonEmpty)
 import Distributed.Consensus.Raft.Client
   ( ClientImplementation (..),
     ClientRequest,
@@ -58,11 +59,11 @@ import Distributed.Consensus.Raft.Client qualified as Raft.Client
 -- See 'newRequest' to build a request, and 'sendRequest' to send it.
 withSession ::
   (Serializable entry, Serializable result) =>
-  -- | At least one node part of the cluster
-  NodeId ->
+  -- | Nodes of the cluster to contact
+  NonEmpty NodeId ->
   (ClientSession entry NodeId result Process -> Process b) ->
   Process b
-withSession clusterMember f = do
+withSession clusterMembers f = do
   recvQueue <- liftIO newTQueueIO
 
   mailPid <-
@@ -79,13 +80,13 @@ withSession clusterMember f = do
 
   thisNodeId <- getSelfNode
 
-  Raft.Client.withSession thisNodeId clusterMember (impl recvQueue) f <* exit mailPid "Completed"
+  Raft.Client.withSession thisNodeId clusterMembers (impl recvQueue) f <* exit mailPid "Completed"
   where
     impl recvQueue =
       ClientImplementation
         { sendClientRequest = (`nsendRemote` serverMailboxProcessName),
           receiveClientResponse = liftIO $ atomically $ readTQueue recvQueue,
-          generateClientSessionId = Raft.Client.randomSessionId
+          generateClientNonce = Raft.Client.randomNonce
         }
 
 clientMailboxProcessName :: String
