@@ -37,7 +37,6 @@ library
                     , stm
                     , raft-consensus
                     , raft-consensus-distributed-process
-                    , raft-consensus-distributed-process:client
     hs-source-dirs:   library
     default-language: Haskell2010
 

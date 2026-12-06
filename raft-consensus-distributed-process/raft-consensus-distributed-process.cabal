@@ -1,6 +1,6 @@
 cabal-version:      3.4
 name:               raft-consensus-distributed-process
-version:            0.2.0.0
+version:            0.3.0.0
 synopsis:           Cloud Haskell facilities to the Raft consensus protocol
 -- description:
 license:            BSD-3-Clause
@@ -32,56 +32,25 @@ common warnings
 library
     import:           warnings
     exposed-modules:  Control.Distributed.Process.Raft
+                      Control.Distributed.Process.Raft.Admin
+                      Control.Distributed.Process.Raft.Client
+    other-modules:    Control.Distributed.Process.Raft.Instances
     hs-source-dirs:   src
     -- GHC 9.6+ (base 4.18+) is required to infer types properly when
     -- using io-classes
-    build-depends:    base >= 4.18 && <4.23
+    build-depends:    array ^>=0.5
+                    , async >= 2.1 && <2.3
+                    , base >= 4.18 && <4.23
                     , binary ^>=0.8
                     , bytestring ^>=0.12
                     , containers >=0.7 && <0.9
                     , distributed-process ^>=0.7
-                    , raft-consensus-distributed-process:io-classes-instances
-                    , raft-consensus ^>=0.3
-                    , stm ^>=2.5
-    default-language: GHC2021
-
-library io-classes-instances
-    import:           warnings
-    hs-source-dirs:   src/instances
-    exposed-modules:  Control.Distributed.Process.Raft.Instances
-    build-depends:    base >= 4.18 && <4.23
-                    , array
-                    , async >= 2.1 && <2.3
-                    , distributed-process ^>=0.7
                     , io-classes ^>=1.11
                     , io-classes:si-timers
                     , primitive >=0.7 && <0.11
+                    , raft-consensus ^>=0.3
                     , stm ^>=2.5
                     , transformers ^>=0.6
-    default-language: GHC2021
-
-library client
-    import:           warnings
-    hs-source-dirs:   src
-    exposed-modules:  Control.Distributed.Process.Raft.Client
-    visibility:       public
-    build-depends:    base >= 4.18 && <4.23
-                    , distributed-process ^>=0.7
-                    , raft-consensus-distributed-process:io-classes-instances
-                    , raft-consensus ^>=0.3
-                    , stm ^>=2.5
-    default-language: GHC2021
-
-library admin
-    import:           warnings
-    hs-source-dirs:   src
-    exposed-modules:  Control.Distributed.Process.Raft.Admin
-    visibility:       public
-    build-depends:    base >= 4.18 && <4.23
-                    , distributed-process ^>=0.7
-                    , raft-consensus-distributed-process:io-classes-instances
-                    , raft-consensus ^>=0.3
-                    , stm ^>=2.5
     default-language: GHC2021
 
 -- The test suite name is shortened because otherwise
@@ -100,8 +69,6 @@ test-suite rcdp-test
                     , bytestring
                     , distributed-process
                     , raft-consensus-distributed-process
-                    , raft-consensus-distributed-process:admin
-                    , raft-consensus-distributed-process:client
                     , raft-consensus
                     , tasty ^>= 1.5
                     , tasty-hunit ^>= 0.10

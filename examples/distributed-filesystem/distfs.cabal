@@ -62,7 +62,7 @@ executable distfs-client
     main-is:          Main.hs
     build-depends:    base >= 4.18 && <4.23
                     , distributed-process ^>=0.7
-                    , raft-consensus-distributed-process:client
+                    , raft-consensus-distributed-process
                     , distfs
                     , network
                     , network-transport-tcp
