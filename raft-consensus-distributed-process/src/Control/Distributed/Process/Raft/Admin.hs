@@ -87,7 +87,8 @@ withSession clusterMembers f = do
       AdminImplementation
         { sendAdminRequest = (`nsendRemote` adminMailboxProcessName),
           receiveAdminResponse = liftIO $ atomically $ readTQueue recvQueue,
-          generateAdminNonce = Raft.Admin.randomNonce
+          generateAdminNonce = Raft.Admin.randomNonce,
+          adminRetryPolicy = Raft.Admin.defaultRetryPolicy
         }
 
 -- | This value needs to be kept in sync with 'Control.Distributed.Process.Raft'.
