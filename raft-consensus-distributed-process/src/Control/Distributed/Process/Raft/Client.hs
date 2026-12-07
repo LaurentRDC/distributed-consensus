@@ -86,7 +86,8 @@ withSession clusterMembers f = do
       ClientImplementation
         { sendClientRequest = (`nsendRemote` serverMailboxProcessName),
           receiveClientResponse = liftIO $ atomically $ readTQueue recvQueue,
-          generateClientNonce = Raft.Client.randomNonce
+          generateClientNonce = Raft.Client.randomNonce,
+          clientRetryPolicy = Raft.Client.defaultRetryPolicy
         }
 
 clientMailboxProcessName :: String
@@ -97,18 +98,12 @@ serverMailboxProcessName = "raft-consensus-server-inbox"
 
 -- | Send a client request to a Raft cluster, and wait for its result.
 --
--- The user must take care to handle the possible 'SessionError's, and be
--- ready to retry with the same request.
+-- The request is sent to the leader the session currently knows about, and follows
+-- redirects if the leader has changed. Retrying may continue -- until the timeout expires,
+-- according to the retry policy of 'ClientImplementation'.
 --
--- Redirections are handled automatically, until the timeout expires.
---
--- There is an unlikely, but real, possibility that the server
--- replies with 'NoKnownLeader'. In this case, you should try two things:
---
--- * Retry the request, which may resolve itself
--- * If retrying doesn't work, you should try another server using
---   'Raft.Client.setLeader'. It may be beneficial to keep a memory of all
---   servers ever contacted for this particular purpose.
+-- If the request times out, retrying should be performed by the client, re-using
+-- the same 'ClientRequest'.
 --
 -- It is perfectly safe, and encouraged, to send separate requests in
 -- separate threads.

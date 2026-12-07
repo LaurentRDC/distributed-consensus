@@ -308,7 +308,8 @@ benchHarness
               receive fabric.responsesMailbox clientNode,
             -- We should generate a random session ID in normal circumstances,
             -- but for a benchmark this doesn't matter
-            generateClientNonce = Client.randomNonce
+            generateClientNonce = Client.randomNonce,
+            clientRetryPolicy = Client.defaultRetryPolicy
           }
 
 send :: Int -> IntMap (TQueue a) -> Node -> a -> IO ()

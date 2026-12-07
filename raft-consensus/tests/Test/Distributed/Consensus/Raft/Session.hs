@@ -17,6 +17,7 @@ import Distributed.Consensus.Raft.Client
   ( ClientImplementation (..),
     Request (..),
     Response (..),
+    defaultRetryPolicy,
     lowestUnacknowledgedSequenceNum,
     newRequest,
     sendClientRequest,
@@ -70,7 +71,8 @@ testPropClientOutstanding =
                             RegisterSession _ -> SessionRegistered (SessionId 0 0) (ClusterView 0 (Simple mempty))
                             _ -> ResponsePayload (),
                     receiveClientResponse = atomically (readTQueue inbox),
-                    generateClientNonce = pure (Nonce 0 0)
+                    generateClientNonce = pure (Nonce 0 0),
+                    clientRetryPolicy = defaultRetryPolicy
                   }
           Client.withSession (0 :: Int) (0 :| []) impl $ \session -> do
             requests <- replicateM n (newRequest session ())
@@ -114,7 +116,8 @@ testPropAdminOutstanding =
                             RegisterSession _ -> SessionRegistered (SessionId 0 0) (ClusterView 0 (Simple mempty))
                             _ -> ResponsePayload $ Admin.ClusterConfigurationIs (Simple mempty),
                     receiveAdminResponse = atomically (readTQueue inbox),
-                    generateAdminNonce = pure (Nonce 0 0)
+                    generateAdminNonce = pure (Nonce 0 0),
+                    adminRetryPolicy = Admin.defaultRetryPolicy
                   }
           Admin.withSession (0 :: Int) (0 :| []) impl $ \session -> do
             requests <- replicateM n (Admin.getClusterConfiguration session)

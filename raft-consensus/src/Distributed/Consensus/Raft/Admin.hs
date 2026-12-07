@@ -44,6 +44,8 @@ module Distributed.Consensus.Raft.Admin
 
     -- ** Configuration
     AdminImplementation (..),
+    RetryPolicyM,
+    defaultRetryPolicy,
     randomNonce,
 
     -- ** Messaging
@@ -94,9 +96,11 @@ import Distributed.Consensus.Raft.Session
     RequestPayload (..),
     Response (..),
     ResponsePayload (..),
+    RetryPolicyM,
     Session,
     SessionError (..),
     SessionImplementation (..),
+    defaultRetryPolicy,
     randomNonce,
   )
 import qualified Distributed.Consensus.Raft.Session as Session
@@ -119,7 +123,14 @@ data AdminImplementation node m = AdminImplementation
     --
     -- See 'randomNonce' for a good default implementation if
     -- the underlying monad @m@ supports IO.
-    generateAdminNonce :: m Nonce
+    generateAdminNonce :: m Nonce,
+    -- | Retrying policy for admin requests. This retrying mechanism
+    -- only apply within the timeout window of 'sendRequest.
+    --
+    -- See 'defaultRetryPolicy' for a default implementation.
+    --
+    -- @since 0.3.0.0
+    adminRetryPolicy :: RetryPolicyM m
   }
 
 adminToSessionImplementation ::
@@ -136,7 +147,8 @@ adminToSessionImplementation adminImpl =
       implReceiveResponse = adminImpl.receiveAdminResponse,
       implGenerateNonce = adminImpl.generateAdminNonce,
       implMakeRequestId = AdminRequestId,
-      implMakeRegistrationId = AdminRegistrationId
+      implMakeRegistrationId = AdminRegistrationId,
+      implRetryPolicy = adminImpl.adminRetryPolicy
     }
 
 -- | Open an admin session, and run an action with a handle to that session.
@@ -189,9 +201,10 @@ lowestUnacknowledgedSequenceNum (AdminSession session) = Session.lowestUnacknowl
 
 -- | Force-set a leader to this session.
 --
--- This should only be used in case no leader is known by any of the
--- cluster nodes, for example to try another node after 'sendRequest'
--- returned 'NoKnownLeader'.
+-- This only tells the session where to send its next request. The session
+-- already follows redirects and searches the cluster when no leader is known,
+-- so this is rarely needed: it is useful if you know something the cluster
+-- does not, for example from outside the cluster.
 setLeader :: (MonadSTM m) => AdminSession node m -> node -> m ()
 setLeader (AdminSession session) = Session.setLeader session
 
@@ -236,13 +249,13 @@ getClusterConfiguration session = newRequest session GetClusterConfiguration
 shutDown :: (MonadSTM m) => AdminSession node m -> m (AdminRequest node)
 shutDown session = newRequest session ShutDown
 
--- | Send an admin request to a Raft cluster, and wait for its result.
+-- | Send an administrative request to a Raft cluster, and wait for its result.
 --
--- If a node replies that it is not the leader and names the leader, the request
--- is sent to that leader instead, until the timeout expires.
+-- If the target node is @Nothing@, the request follows redirects if the leader has changed.
+-- Retrying may continue until the timeout expires, according to the retry policy of 'AdminImplementation'.
 --
--- The timeout covers the whole call, redirections included. Because
--- 'Microseconds' is a 32-bit integer, timeouts are limited to about 35 minutes.
+-- If the request times out, retrying should be performed by the admin, re-using
+-- the same 'AdminRequest'.
 --
 -- Note that 'JoinInitiated' and 'LeaveInitiated' only mean that the change
 -- was started; use 'getClusterConfiguration' to see whether it took effect.

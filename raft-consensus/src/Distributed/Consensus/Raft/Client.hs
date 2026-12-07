@@ -43,6 +43,10 @@ module Distributed.Consensus.Raft.Client
     ClientImplementation (..),
     randomNonce,
 
+    -- *** Retrying
+    RetryPolicyM,
+    defaultRetryPolicy,
+
     -- ** Messaging
     ClientRequest,
     Request (..),
@@ -83,9 +87,11 @@ import Distributed.Consensus.Raft.Session
     RequestPayload (..),
     Response (..),
     ResponsePayload (..),
+    RetryPolicyM,
     Session,
     SessionError (..),
     SessionImplementation (..),
+    defaultRetryPolicy,
     randomNonce,
   )
 import qualified Distributed.Consensus.Raft.Session as Session
@@ -108,7 +114,14 @@ data ClientImplementation entry node result m = ClientImplementation
     --
     -- See 'randomNonce' for a good default implementation if
     -- the underlying monad @m@ supports IO.
-    generateClientNonce :: m Nonce
+    generateClientNonce :: m Nonce,
+    -- | Retrying policy for client requests. This retrying mechanism
+    -- only apply within the timeout window of 'sendRequest.
+    --
+    -- See 'defaultRetryPolicy' for a default implementation.
+    --
+    -- @since 0.3.0.0
+    clientRetryPolicy :: RetryPolicyM m
   }
 
 clientToSessionImplementation ::
@@ -125,7 +138,8 @@ clientToSessionImplementation clientImpl =
       implReceiveResponse = clientImpl.receiveClientResponse,
       implGenerateNonce = clientImpl.generateClientNonce,
       implMakeRequestId = ClientRequestId,
-      implMakeRegistrationId = ClientRegistrationId
+      implMakeRegistrationId = ClientRegistrationId,
+      implRetryPolicy = clientImpl.clientRetryPolicy
     }
 
 -- | Open a client session, and run an action with with a handle
@@ -184,9 +198,10 @@ lowestUnacknowledgedSequenceNum (ClientSession session) = Session.lowestUnacknow
 
 -- | Force-set a leader to this session.
 --
--- This should only be used in case no leader is known by any of the
--- cluster nodes, for example to try another node after 'sendRequest'
--- returned 'NoKnownLeader'.
+-- This only tells the session where to send its next request. The session
+-- already follows redirects and searches the cluster when no leader is known,
+-- so this is rarely needed: it is useful if you know something the cluster
+-- does not, for example from outside the cluster.
 setLeader :: (MonadSTM m) => ClientSession entry node result m -> node -> m ()
 setLeader (ClientSession session) = Session.setLeader session
 
@@ -205,20 +220,12 @@ newRequest (ClientSession session) payload =
 
 -- | Send a client request to a Raft cluster, and wait for its result.
 --
--- The request is sent to the leader the session currently knows about. If
--- a node replies that it is not the leader and names the leader, the request is
--- sent to that leader instead, until the timeout expires.
+-- The request is sent to the leader the session currently knows about, and follows
+-- redirects if the leader has changed. Retrying may continue -- until the timeout expires,
+-- according to the retry policy of 'ClientImplementation'.
 --
--- The user must take care to handle the possible 'SessionError's, and be
--- ready to retry with the same request.
---
--- There is an unlikely, but real, possibility that the server
--- replies with 'NoKnownLeader'. In this case, you should try two things:
---
--- * Retry the request, which may resolve itself
--- * If retrying doesn't work, you should try another server using 'setLeader'.
---   It may be beneficial to keep a memory of all servers ever contacted for this
---   particular purpose.
+-- If the request times out, retrying should be performed by the client, re-using
+-- the same 'ClientRequest'.
 --
 -- It is perfectly safe, and encouraged, to send separate requests in
 -- separate threads. However, you should call 'withSession' only once.

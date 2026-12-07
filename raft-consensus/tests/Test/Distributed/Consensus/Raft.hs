@@ -25,6 +25,7 @@ import Control.Monad.Class.MonadTest (exploreRaces)
 import Control.Monad.Class.MonadTime (getMonotonicTimeNSec)
 import Control.Monad.Class.MonadTimer (threadDelay, timeout)
 import Control.Monad.IOSim (ExplorationOptions, IOSim, ScheduleControl (ControlDefault), controlSimTrace, exploreSimTrace, runSimTrace, traceM)
+import Control.Retry (constantDelay)
 import Data.Functor ((<&>))
 import Data.IntMap (IntMap)
 import qualified Data.IntMap.Strict as IntMap
@@ -894,15 +895,21 @@ testHarness
             generateClientNonce = do
               -- That's the simplest way I know how to introduce randomness in IOSim
               now <- getMonotonicTimeNSec
-              pure $ Nonce now $ fromIntegral clientNode
+              pure $ Nonce now $ fromIntegral clientNode,
+            clientRetryPolicy = retryPolicy
           }
 
       adminSpec network =
         AdminImplementation
           { sendAdminRequest = send network.adminMailbox network.topologyConstraints adminNode,
             receiveAdminResponse = receive network.adminResponsesMailbox adminNode,
-            generateAdminNonce = pure $ Nonce maxBound (fromIntegral adminNode)
+            generateAdminNonce = pure $ Nonce maxBound (fromIntegral adminNode),
+            adminRetryPolicy = retryPolicy
           }
+
+      -- If the retry policy is much smaller than the election timeout,
+      -- we can exhaust retrying in the middle of an election.
+      retryPolicy = constantDelay $ min 100_000 $ max 1_000 $ fromIntegral etlb `div` 2
 
       networkPartitioner network = go (mkStdGen64 pSeed)
         where

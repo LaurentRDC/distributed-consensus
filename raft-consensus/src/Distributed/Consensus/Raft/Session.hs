@@ -33,6 +33,10 @@ module Distributed.Consensus.Raft.Session
     SessionImplementation (..),
     randomNonce,
 
+    -- *** Retrying
+    RetryPolicyM,
+    defaultRetryPolicy,
+
     -- ** Messaging
     Request (..),
     RequestPayload (..),
@@ -67,19 +71,20 @@ import Control.Concurrent.Class.MonadSTM
     writeTVar,
   )
 import Control.Exception (Exception)
-import Control.Monad (forever, unless, void, when)
+import Control.Monad (forever, unless, void, when, (>=>))
 import Control.Monad.Class.MonadAsync (MonadAsync, link, withAsync)
 import Control.Monad.Class.MonadFork (MonadFork)
 import Control.Monad.Class.MonadThrow (MonadMask, MonadThrow (throwIO), bracket)
 import Control.Monad.Class.MonadTimer (MonadTimer, registerDelay, threadDelay)
 import Control.Monad.IO.Class (MonadIO, liftIO)
+import Control.Retry (RetryPolicyM, RetryStatus (..), applyPolicy, constantDelay, defaultRetryStatus)
 import Data.Foldable (traverse_)
 import Data.Functor (($>), (<&>))
 import Data.List.NonEmpty (NonEmpty)
 import qualified Data.List.NonEmpty as NonEmpty
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (isNothing)
+import Data.Maybe (fromMaybe, isNothing)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Distributed.Consensus.Raft.Domain (ClusterConfiguration (Simple), ClusterView (ClusterView), Nonce, SequenceNum, SessionId, allNodes)
@@ -94,8 +99,13 @@ data SessionImplementation id node request response m = SessionImplementation
     implReceiveResponse :: m (Response id node response),
     implGenerateNonce :: m Nonce,
     implMakeRequestId :: SessionId -> SequenceNum -> id,
-    implMakeRegistrationId :: Nonce -> id
+    implMakeRegistrationId :: Nonce -> id,
+    implRetryPolicy :: RetryPolicyM m
   }
+
+-- | Pause 100 ms between attempts, until the request timeout is reached.
+defaultRetryPolicy :: (Monad m) => RetryPolicyM m
+defaultRetryPolicy = constantDelay 100_000
 
 -- | Generate a random 'SessionId'
 randomNonce :: (MonadIO m) => m Nonce
@@ -169,17 +179,21 @@ withSession self seeds impl f = do
                 requestPayload = RegisterSession nonce
               }
 
-          attempt =
+          attempt status =
             exchange chan (throwIO UnexpectedResponse) 1_000_000 Nothing req >>= \case
               -- Note that 'exchange' will already have updated the ClusterView
               -- so we don't need to worry about it here
               Right (_, SessionRegistered sid _) -> pure sid
               Right _ -> throwIO UnexpectedResponse
-              -- TODO: configurable?
-              Left Timeout -> threadDelay 100_000 >> attempt
-              Left NoKnownLeader -> throwIO NoKnownLeader
+              Left err@Timeout -> retryOr err status
+              Left err@NoKnownLeader -> retryOr err status
               Left err -> throwIO err
-      attempt
+
+          retryOr err status =
+            pauseFor chan.implementation status Nothing >>= \case
+              Proceed status' -> attempt status'
+              _ -> throwIO err
+      attempt defaultRetryStatus
 
 data Channel id node request response m
   = Channel
@@ -239,7 +253,7 @@ newRequest session payload = do
 data SessionError
   = -- | No response within the time limit.
     Timeout
-  | -- | The node contacted is not the leader, and does not know who is.
+  | -- | No leader could be found within the time or retry limit.
     NoKnownLeader
   | -- | This session is expired; either its ID has been re-used,
     -- or no heartbeat was received by the cluster for too long.
@@ -311,7 +325,7 @@ heartbeat session timeout =
 --
 -- 'exchange' follows redirects in case the responder knows who the leader is.
 -- Otherwise, 'exchange' will deterministically cycle nodes in our
--- most recent cluster view to find a leader
+-- most recent cluster view to find a leader.
 exchange ::
   (MonadTimer m, MonadMask m, Ord id, Ord node) =>
   Channel id node request response m ->
@@ -326,7 +340,7 @@ exchange ::
 exchange chan expiredError timeout mContact req@(Request reqId _ _ _) = do
   expired <- registerDelay (fromIntegral timeout)
 
-  let attempt contact = do
+  let attempt status contact = do
         target <- maybe (readTVarIO chan.leader) pure contact
         bracket
           register
@@ -342,25 +356,30 @@ exchange chan expiredError timeout mContact req@(Request reqId _ _ _) = do
           >>= \case
             Nothing -> pure $ Left Timeout
             Just (Response _ (Just _) (NotLeader _)) ->
-              readTVarIO expired >>= \case
-                True -> pure $ Left Timeout
-                False -> threadDelay 100_000 >> attempt Nothing -- leader will have been updated by 'updateLeader'
+              -- The leader will have been updated by 'updateLeader'
+              pauseFor chan.implementation status (Just expired) >>= \case
+                Proceed status' -> attempt status' Nothing
+                DeadlineReached -> pure $ Left Timeout
+                PolicyExhausted -> pure $ Left NoKnownLeader
             Just (Response _ Nothing (NotLeader _)) -> do
               ClusterView _ clusterConfig <- readTVarIO chan.clusterView
               let potentialContacts = allNodes clusterConfig
 
               case Set.lookupGT target potentialContacts <|> Set.lookupMin potentialContacts of
                 -- We loop through potential contacts deterministically by looking up the
-                -- next larger node in the set.
+                -- next larger node in the set, starting from the node we just asked.
                 --
-                -- It could be that 'contact' is the largest, in which case we need to
+                -- It could be that 'target' is the largest, in which case we need to
                 -- loop back to the minimum node with <|>
                 Nothing -> pure $ Left NoKnownLeader
-                Just next -> threadDelay 100_000 >> attempt (Just next)
+                Just next ->
+                  pauseFor chan.implementation status (Just expired) >>= \case
+                    Proceed status' -> attempt status' (Just next)
+                    _ -> pure $ Left NoKnownLeader
             Just (Response _ _ SessionExpired) -> Left <$> expiredError
             Just (Response _ mLeader payload) -> pure $ Right (mLeader, payload)
 
-  attempt mContact
+  attempt defaultRetryStatus mContact
   where
     updateLeader resp@(Response _ mClusterLeader _) =
       resp <$ traverse_ (atomically . writeTVar chan.leader) mClusterLeader
@@ -394,3 +413,30 @@ exchange chan expiredError timeout mContact req@(Request reqId _ _ _) = do
       pure resultVar
 
     deregister _ = atomically $ modifyTVar' chan.mailbox (Map.delete reqId)
+
+-- Differentiating between an exhausted retry policy and a timeout.
+data Pause
+  = Proceed !RetryStatus
+  | PolicyExhausted
+  | DeadlineReached
+
+pauseFor ::
+  (MonadTimer m) =>
+  SessionImplementation id node request response m ->
+  RetryStatus ->
+  Maybe (TVar m Bool) ->
+  m Pause
+pauseFor impl status mDeadline = do
+  alreadyReached <- maybe (pure False) readTVarIO mDeadline
+  if alreadyReached
+    then pure DeadlineReached
+    else
+      applyPolicy impl.implRetryPolicy status >>= \case
+        Nothing -> pure PolicyExhausted
+        Just status' -> do
+          wake <- registerDelay (fromMaybe 0 status'.rsPreviousDelay)
+          timedOut <-
+            atomically $
+              (False <$ (readTVar wake >>= check))
+                `orElse` (True <$ maybe (check False) (readTVar >=> check) mDeadline)
+          pure $ if timedOut then DeadlineReached else Proceed status'
