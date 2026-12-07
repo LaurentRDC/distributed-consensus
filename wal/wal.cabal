@@ -95,3 +95,21 @@ benchmark wal
                   , tasty-bench
                   , temporary
                   , wal
+
+benchmark wal-vs-sqlite
+  import:           warnings
+  default-language: Haskell2010
+  type:             exitcode-stdio-1.0
+  hs-source-dirs:   bench
+  main-is:          Sqlite.hs
+  ghc-options:      -rtsopts -threaded -with-rtsopts=-N
+  build-depends:    async
+                  , base
+                  , bytestring
+                  , directory
+                  , filepath
+                  , sqlite-simple ^>=0.4
+                  , tasty
+                  , tasty-bench
+                  , temporary
+                  , wal
