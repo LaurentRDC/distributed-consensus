@@ -10,7 +10,7 @@ import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Maybe (fromMaybe)
 import qualified Data.Set as Set
 import Data.Traversable (for)
-import Distributed.Consensus.Raft (ClusterConfiguration (Simple), ResponsePayload (..))
+import Distributed.Consensus.Raft (ClusterConfiguration (Simple), ClusterView (..), ResponsePayload (..))
 import Distributed.Consensus.Raft.Admin (AdminImplementation (..), Nonce (Nonce), RequestPayload (..), SessionId (..))
 import qualified Distributed.Consensus.Raft.Admin as Admin
 import Distributed.Consensus.Raft.Client
@@ -67,7 +67,7 @@ testPropClientOutstanding =
                       atomically $
                         writeTQueue inbox $
                           Response reqId (Just leader) $ case payload of
-                            RegisterSession _ -> SessionRegistered (SessionId 0 0)
+                            RegisterSession _ -> SessionRegistered (SessionId 0 0) (ClusterView 0 (Simple mempty))
                             _ -> ResponsePayload (),
                     receiveClientResponse = atomically (readTQueue inbox),
                     generateClientNonce = pure (Nonce 0 0)
@@ -111,7 +111,7 @@ testPropAdminOutstanding =
                       atomically $
                         writeTQueue inbox $
                           Response reqId (Just leader) $ case payload of
-                            RegisterSession _ -> SessionRegistered (SessionId 0 0)
+                            RegisterSession _ -> SessionRegistered (SessionId 0 0) (ClusterView 0 (Simple mempty))
                             _ -> ResponsePayload $ Admin.ClusterConfigurationIs (Simple mempty),
                     receiveAdminResponse = atomically (readTQueue inbox),
                     generateAdminNonce = pure (Nonce 0 0)

@@ -22,6 +22,7 @@ import Distributed.Consensus.Raft
     ClusterMembershipError (..),
     ClusterMembershipRequest (..),
     ClusterMembershipResult (..),
+    ClusterView,
     Command (..),
     CommandResponse (..),
     InstallSnapshot (..),
@@ -104,17 +105,19 @@ deriving via GenericArbitrary AdminRequestId instance Arbitrary AdminRequestId
 
 deriving via GenericArbitrary (RequestPayload p) instance (Arbitrary p) => Arbitrary (RequestPayload p)
 
-deriving via GenericArbitrary (ResponsePayload r) instance (Arbitrary r) => Arbitrary (ResponsePayload r)
+deriving via GenericArbitrary (ResponsePayload n r) instance (Ord n, Arbitrary n, Arbitrary r) => Arbitrary (ResponsePayload n r)
 
 deriving via GenericArbitrary (Request i n p) instance (Arbitrary i, Arbitrary n, Arbitrary p) => Arbitrary (Request i n p)
 
-deriving via GenericArbitrary (Response i n r) instance (Arbitrary i, Arbitrary n, Arbitrary r) => Arbitrary (Response i n r)
+deriving via GenericArbitrary (Response i n r) instance (Ord n, Arbitrary i, Arbitrary n, Arbitrary r) => Arbitrary (Response i n r)
 
 deriving via GenericArbitrary (AdminCommand node) instance (Arbitrary node) => Arbitrary (AdminCommand node)
 
 deriving via GenericArbitrary (AdminCommandResult node) instance (Ord node, Arbitrary node) => Arbitrary (AdminCommandResult node)
 
 deriving via GenericArbitrary (ClusterConfiguration node) instance (Ord node, Arbitrary node) => Arbitrary (ClusterConfiguration node)
+
+deriving via GenericArbitrary (ClusterView node) instance (Ord node, Arbitrary node) => Arbitrary (ClusterView node)
 
 deriving via GenericArbitrary SnapshotMetadata instance Arbitrary SnapshotMetadata
 

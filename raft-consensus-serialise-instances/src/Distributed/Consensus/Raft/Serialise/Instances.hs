@@ -28,6 +28,7 @@ import Distributed.Consensus.Raft
     ClusterMembershipError (..),
     ClusterMembershipRequest (..),
     ClusterMembershipResult (..),
+    ClusterView (..),
     Command (..),
     CommandResponse (..),
     InstallSnapshot (..),
@@ -102,19 +103,19 @@ instance (Serialise p) => Serialise (RequestPayload p) where
     2 -> RegisterSession <$> decode
     t -> unknownTag t
 
-instance (Serialise r) => Serialise (ResponsePayload r) where
+instance (Ord n, Serialise n, Serialise r) => Serialise (ResponsePayload n r) where
   encode = \case
-    HeartbeatEcho -> variant 0 []
-    NotLeader -> variant 1 []
+    HeartbeatEcho cv -> variant 0 [encode cv]
+    NotLeader cv -> variant 1 [encode cv]
     SessionExpired -> variant 2 []
     ResponsePayload r -> variant 3 [encode r]
-    SessionRegistered s -> variant 4 [encode s]
+    SessionRegistered s cv -> variant 4 [encode s, encode cv]
   decode = decodeVariant $ \case
-    0 -> pure HeartbeatEcho
-    1 -> pure NotLeader
+    0 -> HeartbeatEcho <$> decode
+    1 -> NotLeader <$> decode
     2 -> pure SessionExpired
     3 -> ResponsePayload <$> decode
-    4 -> SessionRegistered <$> decode
+    4 -> SessionRegistered <$> decode <*> decode
     t -> unknownTag t
 
 instance (Serialise i, Serialise n, Serialise p) => Serialise (Request i n p) where
@@ -127,7 +128,7 @@ instance (Serialise i, Serialise n, Serialise p) => Serialise (Request i n p) wh
       ]
   decode = decodeFields 4 (Request <$> decode <*> decode <*> decode <*> decode)
 
-instance (Serialise i, Serialise n, Serialise r) => Serialise (Response i n r) where
+instance (Ord n, Serialise i, Serialise n, Serialise r) => Serialise (Response i n r) where
   encode r =
     fields
       [ encode (responseRequestId r),
@@ -170,6 +171,10 @@ instance (Ord node, Serialise node) => Serialise (ClusterConfiguration node) whe
     0 -> Simple <$> decode
     1 -> Joint <$> decode <*> decode
     t -> unknownTag t
+
+instance (Ord node, Serialise node) => Serialise (ClusterView node) where
+  encode (ClusterView ix conf) = fields [encode ix, encode conf]
+  decode = decodeFields 2 (ClusterView <$> decode <*> decode)
 
 instance Serialise SnapshotMetadata where
   encode m = fields [encode (smLastIncludedIndex m), encode (smLastIncludedTerm m)]

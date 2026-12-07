@@ -36,6 +36,7 @@ module Distributed.Consensus.Raft.Transformer.Definition
     commandLog,
     commitIndex,
     lastApplied,
+    latestClusterConfiguration,
     followerProgress,
     durableIndex,
     pendingConfigurationIndex,
@@ -154,6 +155,7 @@ data RaftState entry node result state = RaftState
     _commandLog :: !(Log (LogEntry entry node) node),
     _commitIndex :: !LogIndex,
     _lastApplied :: !LogIndex,
+    _latestClusterConfiguration :: !LogIndex,
     _followerProgress :: !(Map node FollowerState),
     -- | Highest log index known to be persisted by this node as the leader.
     -- Only entries up to this index count the leader towards their quorum.
@@ -218,6 +220,7 @@ initialRaftState initRole seed clusterConf initialState =
       _commandLog = newLog,
       _commitIndex = 0,
       _lastApplied = 0,
+      _latestClusterConfiguration = 0,
       _followerProgress = mempty,
       _durableIndex = 0,
       _pendingConfigurationIndex = 0,

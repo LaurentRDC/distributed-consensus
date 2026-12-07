@@ -14,7 +14,6 @@ module Test.Distributed.Consensus.Raft
   )
 where
 
-import Control.Applicative ((<|>))
 import Control.Concurrent.Class.MonadMVar (MVar, newEmptyMVar, putMVar, readMVar, takeMVar)
 import Control.Concurrent.Class.MonadSTM (MonadSTM, TQueue, TVar, atomically, flushTQueue, modifyTVar', newTQueueIO, newTVarIO, readTQueue, readTVar, readTVarIO, retry, writeTQueue, writeTVar)
 import qualified Control.Concurrent.Linearizable as Linearizable
@@ -401,7 +400,6 @@ runScenario debug faultInjection raceOrNot scenarioInputs =
             -- bound here because I have seen situations where the client never
             -- receives a reply (due to a bug)
             (clientRequestTimeout scenarioInputs)
-            (clientRetryBudget scenarioInputs)
             (clientCommands (clientNode - minClientNode))
       where
         minClientNode = IntSet.findMin $ IntMap.keysSet harness.hClients
@@ -411,34 +409,27 @@ runScenario debug faultInjection raceOrNot scenarioInputs =
           ClientSession Command Node Result (IOSim s) ->
           -- \| Single request timeout
           Microseconds ->
-          -- \| Timeout for retries
-          Microseconds ->
           [Command] ->
           IOSim s ()
-        runClient clientNode session maxTime retryBudget = continue (Set.singleton (0 :: Node))
+        runClient clientNode session maxTime = continue
           where
-            -- \| Given a node, and a set of known nodes, deterministically pick another
-            -- node from the set.
-            nextCandidate :: Node -> Set Node -> Maybe Node
-            nextCandidate failed known = Set.lookupGT failed known <|> Set.lookupMin known
-
-            continue knownNodes remaining = do
+            continue remaining = do
               now <- getMonotonicTimeNSec
-              unless (clientsDone now) $ go knownNodes remaining
+              unless (clientsDone now) $ go remaining
 
-            go _ [] = pure ()
-            go knownNodes (command : rest) = do
+            go [] = pure ()
+            go (command : rest) = do
               req <- newRequest session command
               start <- getMonotonicTimeNSec
-              attempt req knownNodes retryBudget 0 >>= \case
+              attempt req >>= \case
                 Just result -> do
                   end <- getMonotonicTimeNSec
                   traceM (RaftClientTrace clientNode (Linearizable.Event start end (command, Just result)))
                 Nothing ->
                   traceM (RaftClientTrace clientNode (Linearizable.Event start maxBound (command, Nothing @Result)))
-              continue knownNodes rest
+              continue rest
               where
-                attempt payload nodeSet remaining target = do
+                attempt payload = do
                   threadDelay (fromIntegral clientRetryTick)
                   Client.sendRequest session maxTime payload
                     >>= \case
@@ -447,16 +438,9 @@ runScenario debug faultInjection raceOrNot scenarioInputs =
                           "no response at all within "
                             <> show (toInteger maxTime)
                             <> " microseconds"
-                      (Left err@NoKnownLeader)
-                        | remaining <= clientRetryTick ->
-                            giveUp $
-                              "retried for "
-                                <> show (toInteger retryBudget)
-                                <> " microseconds, last response was "
-                                <> show err
-                        | otherwise -> case nextCandidate target nodeSet of
-                            Nothing -> giveUp "No known nodes to query"
-                            Just candidate -> Client.setLeader session candidate >> attempt payload nodeSet (remaining - clientRetryTick) candidate
+                      -- Note that 'sendRequest' will follow redirects and
+                      -- search for a leader, so 'NoKnownLeader' is unrecoverable.
+                      (Left NoKnownLeader) -> giveUp "No cluster leader known"
                       Left (ExpiredSession _) -> fail "Expired session"
                       (Right result) -> pure (Just result)
                   where

@@ -39,6 +39,7 @@ module Distributed.Consensus.Raft.Transformer
     leaderStepDown,
     serveReadOnlyQueries,
     currentSnapshot,
+    currentClusterView,
     appendLogEntries,
     restoreState,
     pendingClusterMembershipChanges,
@@ -81,6 +82,7 @@ import Data.Set (Set)
 import qualified Data.Set as Set
 import Distributed.Consensus.Raft.Domain
   ( ClusterConfiguration (..),
+    ClusterView (ClusterView),
     LogIndex,
     Nonce (..),
     Role (..),
@@ -300,8 +302,8 @@ applyEntry entryTerm entryIndex (LogEntryCommand (Command reqId entry)) = do
 
   pure $ Just (CommandResponse result reqId)
 applyEntry _entryTerm _entryIndex LogEntryLeaderChange = pure Nothing
-applyEntry _entryTerm _entryIndex (LogEntryMembershipChange clusterConf) = do
-  setClusterMembership clusterConf
+applyEntry _entryTerm entryIndex (LogEntryMembershipChange clusterConf) = do
+  setClusterMembership entryIndex clusterConf
   case clusterConf of
     Simple {} -> trace MembershipChangeCompleted $> Nothing
     Joint {} -> pure Nothing
@@ -506,20 +508,22 @@ acceptClientRequests requests = do
   --       older requests
   forMaybeM requests $ \(Request clientReqId clientId _lowestOutstandingSeqNum payload) -> do
     case payload of
-      RegisterSession (Nonce hi lo) ->
+      RegisterSession (Nonce hi lo) -> do
+        cv <- currentClusterView
         runSend
           ( sendClientResponse
               clientId
               -- TODO: register a session from a randomly-generated session ID
-              (Response clientReqId (Just s) (SessionRegistered (SessionId hi lo)))
+              (Response clientReqId (Just s) (SessionRegistered (SessionId hi lo) cv))
           )
           $> Nothing
-      Heartbeat ->
+      Heartbeat -> do
         -- TODO: update session state
+        cv <- currentClusterView
         runSend
           ( sendClientResponse
               clientId
-              (Response clientReqId (Just s) HeartbeatEcho)
+              (Response clientReqId (Just s) (HeartbeatEcho cv))
           )
           $> Nothing
       RequestPayload entry -> do
@@ -571,6 +575,12 @@ currentSnapshot = do
 
   Snapshot (SnapshotMetadata lastAppliedIndex lastAppliedTerm)
     <$> use internalState
+    <*> use clusterConfiguration
+
+currentClusterView :: (Monad m) => RaftT entry node reesult state m (ClusterView node)
+currentClusterView =
+  ClusterView
+    <$> use latestClusterConfiguration
     <*> use clusterConfiguration
 
 -- | Serialize the snapshot in a separate thread.
@@ -789,9 +799,12 @@ setClusterMembership ::
     MonadMVar m,
     MonadAsync m
   ) =>
-  ClusterConfiguration node -> RaftT entry node result state m ()
-setClusterMembership clusterConf = do
+  LogIndex ->
+  ClusterConfiguration node ->
+  RaftT entry node result state m ()
+setClusterMembership entryIndex clusterConf = do
   clusterConfiguration .= clusterConf
+  latestClusterConfiguration .= entryIndex
   trace (`MembershipChangeApplied` clusterConf)
   whenRole Leader $ do
     s <- self
@@ -862,8 +875,9 @@ leaderStepDown mNewLeader = whenRole Leader $ do
   lift $ atomically $ isEmptyTQueue persistQueue >>= check
 
   clientReqs <- use currentClientRequests
+  cv <- currentClusterView
   for_ (Map.toList clientReqs) $ \(reqId, requester) -> do
-    runSend $ sendClientResponse requester (Response reqId mNewLeader NotLeader)
+    runSend $ sendClientResponse requester (Response reqId mNewLeader (NotLeader cv))
 
   currentClientRequests .= mempty
 
@@ -872,7 +886,7 @@ leaderStepDown mNewLeader = whenRole Leader $ do
     runSend $
       sendClientResponse
         (request ^. pendingReadClient)
-        (Response reqId mNewLeader NotLeader)
+        (Response reqId mNewLeader (NotLeader cv))
 
   pendingReadRequests .= mempty
 
