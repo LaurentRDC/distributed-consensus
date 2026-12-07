@@ -154,7 +154,8 @@ withSession ::
   ( MonadAsync m,
     MonadFork m,
     MonadMask m,
-    MonadTimer m
+    MonadTimer m,
+    Ord node
   ) =>
   -- | self identification
   node ->
@@ -225,7 +226,7 @@ newRequest (ClientSession session) payload =
 -- The timeout covers the whole call, redirections included. Because
 -- 'Microseconds' is a 32-bit integer, timeouts are limited to about 35 minutes.
 sendRequest ::
-  (MonadTimer m, MonadMask m) =>
+  (MonadTimer m, MonadMask m, Ord node) =>
   ClientSession entry node result m ->
   -- | Maximum time to wait for a response.
   Microseconds ->

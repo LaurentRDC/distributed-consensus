@@ -128,6 +128,7 @@ module Distributed.Consensus.Raft
     Role (..),
     ClientRequestId (..),
     ClusterConfiguration (..),
+    ClusterView (..),
     LogIndex,
     Nonce (..),
     ReadOnlySequenceNum,
@@ -168,6 +169,7 @@ import Control.Monad.Class.MonadTimer (MonadTimer)
 import Distributed.Consensus.Raft.Algorithm (server)
 import Distributed.Consensus.Raft.Domain
   ( ClusterConfiguration (..),
+    ClusterView (..),
     LogIndex,
     Nonce (..),
     ReadOnlySequenceNum,

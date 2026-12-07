@@ -41,11 +41,13 @@ module Distributed.Consensus.Raft.Session
 
     -- * Re-exports
     SessionId,
+    ClusterView (..),
     SequenceNum,
     Microseconds,
   )
 where
 
+import Control.Applicative ((<|>))
 import Control.Concurrent.Class.MonadSTM
   ( MonadSTM,
     STM,
@@ -72,15 +74,15 @@ import Control.Monad.Class.MonadThrow (MonadMask, MonadThrow (throwIO), bracket)
 import Control.Monad.Class.MonadTimer (MonadTimer, registerDelay, threadDelay)
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.Foldable (traverse_)
-import Data.Functor ((<&>))
-import Data.List.NonEmpty (NonEmpty ((:|)))
+import Data.Functor (($>), (<&>))
+import Data.List.NonEmpty (NonEmpty)
 import qualified Data.List.NonEmpty as NonEmpty
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isNothing)
 import Data.Set (Set)
 import qualified Data.Set as Set
-import Distributed.Consensus.Raft.Domain (Nonce, SequenceNum, SessionId)
+import Distributed.Consensus.Raft.Domain (ClusterConfiguration (Simple), ClusterView (ClusterView), Nonce, SequenceNum, SessionId, allNodes)
 import Distributed.Consensus.Raft.Messaging (Request (..), RequestPayload (..), Response (..), ResponsePayload (..))
 import qualified Distributed.Consensus.Raft.Messaging as Messaging
 import Distributed.Consensus.Raft.Timer (Microseconds)
@@ -108,8 +110,9 @@ withSession ::
   ( MonadAsync m,
     MonadFork m,
     MonadMask m,
+    MonadTimer m,
     Ord id,
-    MonadTimer m
+    Ord node
   ) =>
   -- | self identification
   node ->
@@ -123,7 +126,7 @@ withSession self seeds impl f = do
   chan <-
     Channel self
       <$> newTVarIO (NonEmpty.head seeds)
-      <*> newTVarIO seeds
+      <*> newTVarIO (ClusterView 0 (Simple (Set.fromList (NonEmpty.toList seeds))))
       <*> pure impl
       <*> newTVarIO mempty
 
@@ -168,11 +171,13 @@ withSession self seeds impl f = do
 
           attempt =
             exchange chan (throwIO UnexpectedResponse) 1_000_000 Nothing req >>= \case
-              Right (_, SessionRegistered sid) -> pure sid
+              -- Note that 'exchange' will already have updated the ClusterView
+              -- so we don't need to worry about it here
+              Right (_, SessionRegistered sid _) -> pure sid
               Right _ -> throwIO UnexpectedResponse
               -- TODO: configurable?
               Left Timeout -> threadDelay 100_000 >> attempt
-              Left NoKnownLeader -> threadDelay 100_000 >> attempt
+              Left NoKnownLeader -> throwIO NoKnownLeader
               Left err -> throwIO err
       attempt
 
@@ -180,20 +185,10 @@ data Channel id node request response m
   = Channel
   { node :: !node,
     leader :: !(TVar m node),
-    -- The order is important here:
-    contacts :: !(TVar m (NonEmpty node)),
+    clusterView :: !(TVar m (ClusterView node)),
     implementation :: SessionImplementation id node request response m,
     mailbox :: TVar m (Map id (TMVar m (Response id node response)))
   }
-
-rotateContact :: (MonadSTM m) => Channel id node request response m -> m ()
-rotateContact chan = atomically $ do
-  x :| xs <- readTVar chan.contacts
-  let rotated = case xs of
-        [] -> x :| []
-        y : ys -> y :| ys ++ [x]
-  writeTVar chan.contacts rotated
-  writeTVar chan.leader (NonEmpty.head rotated)
 
 data Session id node request response m
   = Session
@@ -272,7 +267,7 @@ instance Exception UnexpectedResponse
 -- It is perfectly safe, and encouraged, to send separate requests in
 -- separate threads.
 sendRequest ::
-  (MonadTimer m, MonadMask m, Ord id) =>
+  (MonadTimer m, MonadMask m, Ord id, Ord node) =>
   (id -> Maybe SequenceNum) ->
   Session id node request response m ->
   -- | Maximum time to wait for a response.
@@ -294,7 +289,7 @@ sendRequest getSeqNum session timeout mContact req@(Request reqId _ _ _) =
         (getSeqNum reqId)
 
 heartbeat ::
-  (MonadTimer m, MonadMask m, Ord id) =>
+  (MonadTimer m, MonadMask m, Ord id, Ord node) =>
   Session id node request response m ->
   Microseconds ->
   m (Either SessionError ())
@@ -302,12 +297,23 @@ heartbeat session timeout =
   newRequest session Heartbeat
     >>= exchange session.channel (pure (ExpiredSession (sessionId session))) timeout Nothing
     >>= \case
-      Right (_, HeartbeatEcho) -> pure $ Right ()
+      -- Cluster view is updated in 'exchange'
+      Right (_, HeartbeatEcho _newClusterView) -> pure $ Right ()
       Right _ -> throwIO UnexpectedResponse
       Left err -> pure $ Left err
 
+-- | Foundational messaging function.
+--
+-- On response, 'exchange' takes care of a few different things, including:
+--
+-- * Updating the leader node
+-- * Updating the cluster view
+--
+-- 'exchange' follows redirects in case the responder knows who the leader is.
+-- Otherwise, 'exchange' will deterministically cycle nodes in our
+-- most recent cluster view to find a leader
 exchange ::
-  (MonadTimer m, MonadMask m, Ord id) =>
+  (MonadTimer m, MonadMask m, Ord id, Ord node) =>
   Channel id node request response m ->
   m SessionError ->
   -- | Maximum time to wait for a response.
@@ -316,38 +322,71 @@ exchange ::
   -- be sent to the leader. Otherwise, send to the node directly.
   Maybe node ->
   Request id node request ->
-  m (Either SessionError (Maybe node, ResponsePayload response))
+  m (Either SessionError (Maybe node, ResponsePayload node response))
 exchange chan expiredError timeout mContact req@(Request reqId _ _ _) = do
   expired <- registerDelay (fromIntegral timeout)
 
-  let attempt contact =
+  let attempt contact = do
+        target <- maybe (readTVarIO chan.leader) pure contact
         bracket
           register
           deregister
           ( \resultVar -> do
-              target <- maybe (readTVarIO (leader chan)) pure contact
               chan.implementation.implSendRequest target req
               atomically $
                 (Just <$> readTMVar resultVar)
                   `orElse` (Nothing <$ (readTVar expired >>= check))
           )
           >>= traverse updateLeader
+          >>= traverse updateClusterView
           >>= \case
-            Nothing -> giveUp contact Timeout
-            Just (Response _ (Just _) NotLeader) ->
+            Nothing -> pure $ Left Timeout
+            Just (Response _ (Just _) (NotLeader _)) ->
               readTVarIO expired >>= \case
-                True -> giveUp contact Timeout
-                False -> attempt Nothing -- leader will have been updated by 'updateLeader'
-            Just (Response _ Nothing NotLeader) -> giveUp contact NoKnownLeader
+                True -> pure $ Left Timeout
+                False -> threadDelay 100_000 >> attempt Nothing -- leader will have been updated by 'updateLeader'
+            Just (Response _ Nothing (NotLeader _)) -> do
+              ClusterView _ clusterConfig <- readTVarIO chan.clusterView
+              let potentialContacts = allNodes clusterConfig
+
+              case Set.lookupGT target potentialContacts <|> Set.lookupMin potentialContacts of
+                -- We loop through potential contacts deterministically by looking up the
+                -- next larger node in the set.
+                --
+                -- It could be that 'contact' is the largest, in which case we need to
+                -- loop back to the minimum node with <|>
+                Nothing -> pure $ Left NoKnownLeader
+                Just next -> threadDelay 100_000 >> attempt (Just next)
             Just (Response _ _ SessionExpired) -> Left <$> expiredError
             Just (Response _ mLeader payload) -> pure $ Right (mLeader, payload)
 
   attempt mContact
   where
-    giveUp contact err = Left err <$ when (isNothing contact) (rotateContact chan)
-
     updateLeader resp@(Response _ mClusterLeader _) =
       resp <$ traverse_ (atomically . writeTVar chan.leader) mClusterLeader
+
+    --  Update the cluster view given a new one. The internal cluster view
+    -- reference is only updated if the new cluster view is at least as recent
+    -- as the current cluster view
+    -- updateClusterView :: (MonadSTM m) => Channel id node request response m -> ClusterView node -> m ()
+    updateClusterView resp = case mClusterView (responsePayload resp) of
+      Nothing -> pure resp
+      Just newClusterView@(ClusterView newConfigIx _) ->
+        atomically
+          ( do
+              ClusterView configIx _ <- readTVar chan.clusterView
+              -- Compare-and-swap of cluster view
+              when
+                (newConfigIx >= configIx)
+                (writeTVar chan.clusterView newClusterView)
+          )
+          $> resp
+      where
+        mClusterView (SessionRegistered _ cv) = Just cv
+        mClusterView (HeartbeatEcho cv) = Just cv
+        mClusterView (NotLeader cv) = Just cv
+        mClusterView SessionExpired = Nothing
+        mClusterView (ResponsePayload {}) = Nothing
 
     register = atomically $ do
       resultVar <- newEmptyTMVar

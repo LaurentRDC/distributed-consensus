@@ -10,7 +10,7 @@ module Distributed.Consensus.Raft.Messaging
 where
 
 import Data.Binary (Binary)
-import Distributed.Consensus.Raft.Domain (Nonce, SequenceNum, SessionId)
+import Distributed.Consensus.Raft.Domain (ClusterView, Nonce, SequenceNum, SessionId)
 import GHC.Generics (Generic)
 
 data RequestPayload request
@@ -43,21 +43,21 @@ data Request id node payload
 
 instance (Binary id, Binary node, Binary payload) => Binary (Request id node payload)
 
-data ResponsePayload response
-  = SessionRegistered !SessionId
-  | HeartbeatEcho
-  | NotLeader
+data ResponsePayload node response
+  = SessionRegistered !SessionId (ClusterView node)
+  | HeartbeatEcho (ClusterView node)
+  | NotLeader (ClusterView node)
   | SessionExpired
   | ResponsePayload !response
   deriving (Eq, Show, Generic)
 
-instance (Binary response) => Binary (ResponsePayload response)
+instance (Binary response, Binary node) => Binary (ResponsePayload node response)
 
 data Response id node payload
   = Response
   { responseRequestId :: !id,
     responseClusterLeader :: !(Maybe node),
-    responsePayload :: !(ResponsePayload payload)
+    responsePayload :: !(ResponsePayload node payload)
   }
   deriving (Eq, Show, Generic)
 

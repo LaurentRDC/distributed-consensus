@@ -81,6 +81,7 @@ import Distributed.Consensus.Raft.Transformer
     commandLog,
     commitIndex,
     configuration,
+    currentClusterView,
     currentLeader,
     currentSnapshot,
     dequeueEvent,
@@ -270,19 +271,16 @@ handleClientRequest ::
   NonEmpty (ClientRequest entry node) -> RaftT entry node result state m ()
 handleClientRequest requests = do
   mLeaderId <- use currentLeader
+  let respondNotLeader = do
+        cv <- currentClusterView
+        runSend $
+          for_ requests $ \(Request reqId clientId _ _) ->
+            Transformer.sendClientResponse clientId (Response reqId mLeaderId (NotLeader cv))
+
   use role >>= \case
-    NonMember ->
-      runSend $ do
-        for_ requests $ \(Request reqId clientId _ _) ->
-          Transformer.sendClientResponse clientId (Response reqId mLeaderId NotLeader)
-    Candidate ->
-      runSend $
-        for_ requests $ \(Request reqId clientId _ _) ->
-          Transformer.sendClientResponse clientId (Response reqId mLeaderId NotLeader)
-    Follower ->
-      runSend $
-        for_ requests $ \(Request reqId clientId _ _) ->
-          Transformer.sendClientResponse clientId (Response reqId mLeaderId NotLeader)
+    NonMember -> respondNotLeader
+    Candidate -> respondNotLeader
+    Follower -> respondNotLeader
     Leader -> do
       commands <- acceptClientRequests requests
 
@@ -729,16 +727,19 @@ handleClusterMembershipResult = \case
 
 handleAdminRequest :: (MonadMVar m, MonadAsync m) => AdminRequest node -> RaftT entry node result state m ()
 -- TODO: handle lowestOutstandingSeqNum
-handleAdminRequest (Request reqId adminId _lowestOutstandingSeqNum (RegisterSession (Nonce hi lo))) =
+handleAdminRequest (Request reqId adminId _lowestOutstandingSeqNum (RegisterSession (Nonce hi lo))) = do
   -- TODO: register session and generate a session ID
-  use currentLeader >>= \mLeader ->
-    runSend (Transformer.sendAdminResponse adminId (Response reqId mLeader (SessionRegistered (SessionId hi lo))))
-handleAdminRequest (Request reqId adminId _lowestOutstandingSeqNum Heartbeat) =
-  use currentLeader >>= \mLeader ->
-    runSend (Transformer.sendAdminResponse adminId (Response reqId mLeader HeartbeatEcho))
+  cv <- currentClusterView
+  mLeader <- use currentLeader
+  runSend (Transformer.sendAdminResponse adminId (Response reqId mLeader (SessionRegistered (SessionId hi lo) cv)))
+handleAdminRequest (Request reqId adminId _lowestOutstandingSeqNum Heartbeat) = do
+  mLeader <- use currentLeader
+  clusterView <- currentClusterView
+  runSend (Transformer.sendAdminResponse adminId (Response reqId mLeader (HeartbeatEcho clusterView)))
 handleAdminRequest req@(Request reqId adminId _lowestOutstandingSeqNum (RequestPayload command)) = do
   trace (`AdminRequestReceived` req)
   mLeaderId <- use currentLeader
+  cv <- currentClusterView
   case command of
     ShutDown -> do
       view exitLock >>= lift . atomically . void . (`tryPutTMVar` ())
@@ -751,7 +752,7 @@ handleAdminRequest req@(Request reqId adminId _lowestOutstandingSeqNum (RequestP
               Transformer.sendAdminResponse
                 adminId
                 (Response reqId mLeaderId (ResponsePayload $ Admin.ClusterConfigurationIs conf))
-        _ -> runSend $ Transformer.sendAdminResponse adminId (Response reqId mLeaderId NotLeader)
+        _ -> runSend $ Transformer.sendAdminResponse adminId (Response reqId mLeaderId (NotLeader cv))
     (JoinCluster target) -> do
       self >>= runSend . Transformer.sendRPC target . CM . ClusterMembershipJoinRequest
       runSend $ Transformer.sendAdminResponse adminId (Response reqId mLeaderId (ResponsePayload Admin.JoinInitiated))

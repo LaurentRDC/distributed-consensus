@@ -161,7 +161,8 @@ withSession ::
   ( MonadAsync m,
     MonadFork m,
     MonadMask m,
-    MonadTimer m
+    MonadTimer m,
+    Ord node
   ) =>
   -- | self identification
   node ->
@@ -246,7 +247,7 @@ shutDown session = newRequest session ShutDown
 -- Note that 'JoinInitiated' and 'LeaveInitiated' only mean that the change
 -- was started; use 'getClusterConfiguration' to see whether it took effect.
 sendRequest ::
-  (MonadTimer m, MonadMask m) =>
+  (MonadTimer m, MonadMask m, Ord node) =>
   AdminSession node m ->
   -- | Maximum time to wait for a response.
   Microseconds ->

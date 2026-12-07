@@ -23,6 +23,7 @@ import Data.Foldable (for_)
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Distributed.Consensus.Raft
   ( ClusterConfiguration (Simple),
+    ClusterView (ClusterView),
     InstallSnapshot (..),
     InstallSnapshotResult (..),
     Networking (..),
@@ -77,7 +78,17 @@ testAdminCommands getTransport = testCase "Tests that admin commands are communi
     -- First message in the mailbox will always be session registration
     -- We need to reply immediately to it so that the Admin session is assigned
     Request reqId originator _ (RegisterSession _) <- receiveAdminRequest serverNetwork
-    sendAdminResponse serverNetwork originator (Response reqId (Just serverNodeId) (SessionRegistered (SessionId 0 0)))
+    sendAdminResponse
+      serverNetwork
+      originator
+      ( Response
+          reqId
+          (Just serverNodeId)
+          ( SessionRegistered
+              (SessionId 0 0)
+              (ClusterView 0 (Simple mempty))
+          )
+      )
 
     for_ expectations $ \(expectation, response) -> do
       req <- receiveAdminRequest serverNetwork
@@ -122,7 +133,17 @@ testClientCommands getTransport = testCase "Tests that client commands are commu
         -- First message in the mailbox will always be session registration
         -- We need to reply immediately to it so that the Client session is assigned
         Request reqId originator _ (RegisterSession _) :| _ <- receiveClientRequests serverNetwork
-        sendClientResponse serverNetwork originator (Response reqId (Just serverNodeId) (SessionRegistered (SessionId 0 0)))
+        sendClientResponse
+          serverNetwork
+          originator
+          ( Response
+              reqId
+              (Just serverNodeId)
+              ( SessionRegistered
+                  (SessionId 0 0)
+                  (ClusterView 0 (Simple mempty))
+              )
+          )
 
         let waitForAllRequests n = do
               if n == nRequests

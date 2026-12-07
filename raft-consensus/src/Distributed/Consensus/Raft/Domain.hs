@@ -8,6 +8,7 @@ module Distributed.Consensus.Raft.Domain
     ClusterConfiguration (..),
     allNodes,
     hasQuorum,
+    ClusterView (..),
     LogIndex,
 
     -- * Sessions and sequences
@@ -63,6 +64,47 @@ data ClusterConfiguration node
 
 instance (Binary node) => Binary (ClusterConfiguration node)
 
+allNodes :: (Ord node) => ClusterConfiguration node -> Set node
+allNodes (Simple nodes) = nodes
+allNodes (Joint nodes1 nodes2) = nodes1 `Set.union` nodes2
+
+-- | Whether a set of nodes has a quorum based on current cluster configuration.
+--
+-- In the case of a joint cluster configuration, a quorum is achieved if
+-- a quorum is achieves within both configurations
+--
+-- >>> :set -XOverloadedLists
+-- >>> conf = Joint ['A', 'B', 'C'] ['A', 'C', 'D']
+-- >>> hasQuorum conf ['A']
+-- False
+-- >>> hasQuorum conf ['A', 'B']
+-- False
+-- >>> hasQuorum conf ['A', 'C']
+-- True
+-- >>> hasQuorum (Simple ['A']) ['A']
+-- True
+hasQuorum :: (Ord node) => ClusterConfiguration node -> Set node -> Bool
+hasQuorum (Simple members) votes = Set.size (Set.intersection members votes) > Set.size members `div` 2
+hasQuorum (Joint members1 members2) votes =
+  hasQuorum (Simple members1) votes
+    && hasQuorum (Simple members2) votes
+
+-- | View of cluster configuration from the point-of-view of
+-- a client/admin.
+--
+-- In particular, 'ClusterView' has a marker of staleness,
+-- to determine whether a view is stale or not
+--
+-- @since 0.3.0.0
+data ClusterView node
+  = ClusterView
+      -- | Index of the most recent known cluster configuration change
+      !LogIndex
+      (ClusterConfiguration node)
+  deriving (Eq, Ord, Generic, Show)
+
+instance (Binary node) => Binary (ClusterView node)
+
 -- | Uniquely identifies a session between a cluster and a client or admin, globally. This
 -- value should be generated at random by the cluster.
 data SessionId = SessionId Word64 Word64
@@ -91,31 +133,6 @@ newtype SequenceNum = SequenceNum Word64
 newtype ReadOnlySequenceNum = ReadOnlySequenceNum Word64
   deriving stock (Eq, Ord)
   deriving newtype (Show, Real, Num, Enum, Bounded, Integral, Binary)
-
-allNodes :: (Ord node) => ClusterConfiguration node -> Set node
-allNodes (Simple nodes) = nodes
-allNodes (Joint nodes1 nodes2) = nodes1 `Set.union` nodes2
-
--- | Whether a set of nodes has a quorum based on current cluster configuration.
---
--- In the case of a joint cluster configuration, a quorum is achieved if
--- a quorum is achieves within both configurations
---
--- >>> :set -XOverloadedLists
--- >>> conf = Joint ['A', 'B', 'C'] ['A', 'C', 'D']
--- >>> hasQuorum conf ['A']
--- False
--- >>> hasQuorum conf ['A', 'B']
--- False
--- >>> hasQuorum conf ['A', 'C']
--- True
--- >>> hasQuorum (Simple ['A']) ['A']
--- True
-hasQuorum :: (Ord node) => ClusterConfiguration node -> Set node -> Bool
-hasQuorum (Simple members) votes = Set.size (Set.intersection members votes) > Set.size members `div` 2
-hasQuorum (Joint members1 members2) votes =
-  hasQuorum (Simple members1) votes
-    && hasQuorum (Simple members2) votes
 
 -- | 'LogIndex' is an absolute position within the log.
 --
