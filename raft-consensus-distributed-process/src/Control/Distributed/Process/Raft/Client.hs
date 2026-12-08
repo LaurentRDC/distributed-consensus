@@ -10,10 +10,9 @@ module Control.Distributed.Process.Raft.Client
     Raft.Client.lowestUnacknowledgedSequenceNum,
     Raft.Client.setLeader,
 
-    -- ** Creating requests
-    newRequest,
-
-    -- ** Sending requests
+    -- ** Requests
+    withRequest,
+    ClientPendingRequest,
     sendRequest,
     SessionError (..),
 
@@ -43,11 +42,11 @@ import Control.Monad.IO.Class (liftIO)
 import Data.List.NonEmpty (NonEmpty)
 import Distributed.Consensus.Raft.Client
   ( ClientImplementation (..),
-    ClientRequest,
+    ClientPendingRequest,
     ClientSession,
     Microseconds,
     SessionError (..),
-    newRequest,
+    withRequest,
   )
 import Distributed.Consensus.Raft.Client qualified as Raft.Client
 
@@ -56,7 +55,7 @@ import Distributed.Consensus.Raft.Client qualified as Raft.Client
 -- It is perfectly safe, and encouraged, to send separate requests in
 -- separate threads. However, you should call 'withSession' only once.
 --
--- See 'newRequest' to build a request, and 'sendRequest' to send it.
+-- See 'withRequest' to build a request, and 'sendRequest' to send it.
 withSession ::
   (Serializable entry, Serializable result) =>
   -- | Nodes of the cluster to contact
@@ -103,14 +102,13 @@ serverMailboxProcessName = "raft-consensus-server-inbox"
 -- according to the retry policy of 'ClientImplementation'.
 --
 -- If the request times out, retrying should be performed by the client, re-using
--- the same 'ClientRequest'.
+-- the same 'ClientPendingRequest'.
 --
 -- It is perfectly safe, and encouraged, to send separate requests in
 -- separate threads.
 sendRequest ::
-  ClientSession entry NodeId result Process ->
+  ClientPendingRequest s entry NodeId result Process ->
   Microseconds ->
-  ClientRequest entry NodeId ->
   Process
     (Either SessionError result)
 sendRequest = Raft.Client.sendRequest

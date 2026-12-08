@@ -18,13 +18,13 @@ import Distributed.Consensus.Raft
     AppendEntries (..),
     AppendEntriesResult (..),
     ClientRequestId (..),
+    ClientSessionState (..),
     ClusterConfiguration (..),
     ClusterMembershipError (..),
     ClusterMembershipRequest (..),
     ClusterMembershipResult (..),
     ClusterView,
     Command (..),
-    CommandResponse (..),
     InstallSnapshot (..),
     InstallSnapshotResult (..),
     LogEntry (..),
@@ -121,11 +121,11 @@ deriving via GenericArbitrary (ClusterView node) instance (Ord node, Arbitrary n
 
 deriving via GenericArbitrary SnapshotMetadata instance Arbitrary SnapshotMetadata
 
-deriving via GenericArbitrary (Snapshot node state) instance (Ord node, Arbitrary node, Arbitrary state) => Arbitrary (Snapshot node state)
+deriving via GenericArbitrary (ClientSessionState result) instance (Arbitrary result) => Arbitrary (ClientSessionState result)
+
+deriving via GenericArbitrary (Snapshot node result state) instance (Ord node, Arbitrary node, Arbitrary result, Arbitrary state) => Arbitrary (Snapshot node result state)
 
 deriving via GenericArbitrary (Command entry) instance (Arbitrary entry) => Arbitrary (Command entry)
-
-deriving via GenericArbitrary (CommandResponse node result) instance (Arbitrary result) => Arbitrary (CommandResponse node result)
 
 deriving via GenericArbitrary (LogEntry entry node) instance (Ord node, Arbitrary node, Arbitrary entry) => Arbitrary (LogEntry entry node)
 
@@ -133,7 +133,7 @@ deriving via GenericArbitrary (AppendEntries entry node) instance (Ord node, Arb
 
 deriving via GenericArbitrary (AppendEntriesResult node result) instance (Arbitrary node) => Arbitrary (AppendEntriesResult node result)
 
-deriving via GenericArbitrary (InstallSnapshot node state) instance (Ord node, Arbitrary node, Arbitrary state) => Arbitrary (InstallSnapshot node state)
+deriving via GenericArbitrary (InstallSnapshot node result state) instance (Ord node, Arbitrary node, Arbitrary result, Arbitrary state) => Arbitrary (InstallSnapshot node result state)
 
 deriving via GenericArbitrary (InstallSnapshotResult node) instance (Arbitrary node) => Arbitrary (InstallSnapshotResult node)
 
@@ -147,6 +147,6 @@ deriving via GenericArbitrary (RequestVote node) instance (Arbitrary node) => Ar
 
 deriving via GenericArbitrary (RequestVoteResult node) instance (Arbitrary node) => Arbitrary (RequestVoteResult node)
 
-deriving via GenericArbitrary (RPC entry node state) instance (Ord node, Arbitrary node, Arbitrary entry, Arbitrary state) => Arbitrary (RPC entry node state)
+deriving via GenericArbitrary (RPC entry node result state) instance (Ord node, Arbitrary node, Arbitrary entry, Arbitrary result, Arbitrary state) => Arbitrary (RPC entry node result state)
 
 deriving via GenericArbitrary (RPCResult node result) instance (Arbitrary node) => Arbitrary (RPCResult node result)

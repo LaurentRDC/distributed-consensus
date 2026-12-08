@@ -1,6 +1,7 @@
 {-# LANGUAGE DeriveGeneric #-}
 {-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
+{-# LANGUAGE TemplateHaskell #-}
 
 module Distributed.Consensus.Raft.Domain
   ( Term,
@@ -16,6 +17,13 @@ module Distributed.Consensus.Raft.Domain
     SequenceNum,
     Nonce (..),
 
+    -- ** Client session state
+    ClientSessionState (..),
+    newClientSessionState,
+    cssNonce,
+    cssLowestOutstanding,
+    cssResponseCache,
+
     -- ** Read-only sequences
     ReadOnlySequenceNum,
 
@@ -30,10 +38,12 @@ module Distributed.Consensus.Raft.Domain
 where
 
 import Data.Binary (Binary)
+import Data.Map.Strict (Map)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Word (Word64)
 import GHC.Generics (Generic)
+import Lens.Micro.Platform (makeLenses)
 import System.Random (Uniform)
 
 -- | Election term
@@ -129,6 +139,19 @@ newtype SequenceNum = SequenceNum Word64
   deriving stock (Eq, Ord)
   deriving newtype (Show, Real, Num, Enum, Bounded, Integral, Binary)
 
+data ClientSessionState result
+  = ClientSessionState
+  { _cssNonce :: !Nonce,
+    _cssLowestOutstanding :: !SequenceNum,
+    _cssResponseCache :: !(Map SequenceNum result)
+  }
+  deriving (Eq, Ord, Show, Generic)
+
+instance (Binary result) => Binary (ClientSessionState result)
+
+newClientSessionState :: Nonce -> ClientSessionState result
+newClientSessionState nonce = ClientSessionState nonce 0 mempty
+
 -- | Incrementing counter for each round of approval for a read-only query.
 newtype ReadOnlySequenceNum = ReadOnlySequenceNum Word64
   deriving stock (Eq, Ord)
@@ -153,14 +176,15 @@ instance Binary SnapshotMetadata
 
 -- | The state of the state machine, and the cluster configuration, as of the
 -- last log entry described by 'sMetadata'.
-data Snapshot node state = Snapshot
+data Snapshot node result state = Snapshot
   { sMetadata :: !SnapshotMetadata,
     sData :: !state,
+    sSessionCache :: !(Map SessionId (ClientSessionState result)),
     sCluster :: !(ClusterConfiguration node)
   }
   deriving (Eq, Ord, Show, Generic)
 
-instance (Binary node, Binary state) => Binary (Snapshot node state)
+instance (Binary node, Binary state, Binary result) => Binary (Snapshot node state result)
 
 -- | A state machine entry results in a step which can either read the state ('Read')
 -- or mutate the state ('Transition').
@@ -187,3 +211,5 @@ data StateMachineStep result state
 runStateMachineStep :: StateMachineStep result state -> state -> (state, result)
 runStateMachineStep (Read runRead) st = (st, runRead st)
 runStateMachineStep (Transition runTrans) st = runTrans st
+
+makeLenses ''ClientSessionState

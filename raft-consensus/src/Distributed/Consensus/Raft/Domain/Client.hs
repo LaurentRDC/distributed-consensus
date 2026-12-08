@@ -6,6 +6,7 @@ module Distributed.Consensus.Raft.Domain.Client
     SequenceNum,
     ClientRequestId (..),
     clientRequestSequenceNum,
+    clientRequestSessionId,
     ClientRequest,
     ClientResponse,
   )
@@ -31,6 +32,10 @@ instance Binary ClientRequestId
 clientRequestSequenceNum :: ClientRequestId -> Maybe SequenceNum
 clientRequestSequenceNum (ClientRequestId _ seqNum) = Just seqNum
 clientRequestSequenceNum (ClientRegistrationId _) = Nothing
+
+clientRequestSessionId :: ClientRequestId -> Maybe SessionId
+clientRequestSessionId (ClientRequestId sessId _) = Just sessId
+clientRequestSessionId (ClientRegistrationId _) = Nothing
 
 type ClientRequest entry node =
   Request

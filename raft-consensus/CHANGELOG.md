@@ -9,6 +9,7 @@
   In order to do this, a few types had to change, namely `ClientRequestId` / `AdminRequestId`, and `ClientImplementation` / `AdminImplementation`.
 * `withSession` now takes a seed, non-empty list of cluster nodes to contact, rather than a single node. This seed list is only used for session registration.
 * A session now automatically synchronizes with a Raft cluster regarding membership, including leader changes. This means that a session
+* Requests are now scoped: requests are now created and used using `withRequest`, which safely manages the lifetime of requests to prevent correctness and performance issues.
   can recover from a state where the leader is unknown by many nodes in the cluster (#24).
 * Removed `UnexpectedResponse` from the constructors of `SessionError`, since it should truly never happen in practice.
 
@@ -17,6 +18,7 @@
 * Fixed an issue where server threads spawned from `Distributed.Process.Raft.runRaftServer` would not get cleaned up properly following a crash.
 * Improved performance by forking few threads, including for each heartbeat, which increased throughput by between 20% and 40%.
 * Improved performance by batching handling of `AppendEntries` RPC in followers, increasing throughput by 50% in certain high-pressure scenarios.
+* Removed `UnexpectedResponse` from the constructors of `SessionError`, since it should truly never happen in practice.
 
 ## 0.2.0.0
 

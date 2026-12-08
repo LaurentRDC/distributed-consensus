@@ -13,6 +13,8 @@ module Test.Distributed.Consensus.Raft.Scenario
     votedFor,
     commandReceived,
     commandResponded,
+    sessionRegistrationReceived,
+    sessionRegistrationResponded,
     joinClusterCommandReceived,
     leaveClusterCommandReceived,
     joinedCluster,
@@ -61,6 +63,8 @@ import Distributed.Consensus.Raft
     RPCResult,
     RaftTrace (..),
     Request (..),
+    SessionId,
+    SessionRegistrationResponse,
     Term,
   )
 import Distributed.Consensus.Raft.Admin (AdminCommand (..), RequestPayload (..))
@@ -130,12 +134,22 @@ votedFor = predicate $ \case
 
 commandReceived :: Predicate (RaftTrace entry node result state) (EventContext node, ClientRequestId, entry)
 commandReceived = predicate $ \case
-  (CommandReceived ctx reqId entry) -> Just (ctx, reqId, entry)
+  (CommandReceived ctx reqId _oldestOutstanding entry) -> Just (ctx, reqId, entry)
   _ -> Nothing
 
 commandResponded :: Predicate (RaftTrace entry node result state) (EventContext node, CommandResponse node result)
 commandResponded = predicate $ \case
   (CommandResultResponded ctx response) -> Just (ctx, response)
+  _ -> Nothing
+
+sessionRegistrationReceived :: Predicate (RaftTrace entry node result state) (EventContext node, ClientRequestId, SessionId)
+sessionRegistrationReceived = predicate $ \case
+  (SessionRegistrationReceived ctx reqId _ sessionId) -> Just (ctx, reqId, sessionId)
+  _ -> Nothing
+
+sessionRegistrationResponded :: Predicate (RaftTrace entry node result state) (EventContext node, SessionRegistrationResponse)
+sessionRegistrationResponded = predicate $ \case
+  (SessionRegistrationResponded ctx response) -> Just (ctx, response)
   _ -> Nothing
 
 joinClusterCommandReceived :: Predicate (RaftTrace entry node result state) (EventContext node)
@@ -168,7 +182,7 @@ clusterMembershipChangeApplied = predicate $ \case
   MembershipChangeApplied ctx clusterConf -> pure (ctx, clusterConf)
   _ -> Nothing
 
-rpcReceived :: Predicate (RaftTrace entry node result state) (EventContext node, RPC entry node state)
+rpcReceived :: Predicate (RaftTrace entry node result state) (EventContext node, RPC entry node result state)
 rpcReceived = predicate $ \case
   (EventReceived ctx (EventRPC rpc)) -> Just (ctx, rpc)
   _ -> Nothing

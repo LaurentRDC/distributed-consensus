@@ -4,6 +4,7 @@
 {-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TupleSections #-}
 
 module Distributed.Consensus.Raft.Algorithm
   ( server,
@@ -11,7 +12,7 @@ module Distributed.Consensus.Raft.Algorithm
 where
 
 import Control.Concurrent.Class.MonadMVar (MonadMVar)
-import Control.Concurrent.Class.MonadSTM (atomically, flushTQueue, readTQueue, retry, tryPeekTQueue, tryPutTMVar, writeTQueue)
+import Control.Concurrent.Class.MonadSTM (atomically, flushTQueue, readTQueue, readTVar, retry, tryPeekTQueue, tryPutTMVar, writeTQueue)
 import Control.Monad (forever, unless, void, when)
 import Control.Monad.Class.MonadAsync (MonadAsync, link, withAsync)
 import Control.Monad.Class.MonadFork (MonadFork, labelThisThread)
@@ -19,6 +20,7 @@ import Control.Monad.Class.MonadThrow (MonadMask)
 import Control.Monad.Class.MonadTimer (MonadTimer)
 import Control.Monad.Trans.Class (lift)
 import qualified Control.Monad.Trans.RWS.CPS as RWS
+import Data.Bool (bool)
 import Data.Foldable (for_, toList, traverse_)
 import Data.Function ((&))
 import Data.Functor ((<&>))
@@ -65,6 +67,7 @@ import qualified Distributed.Consensus.Raft.Implementation as Impl
 import Distributed.Consensus.Raft.Log (Lookup (..), lastLogIndex, (!?))
 import qualified Distributed.Consensus.Raft.Log as Log
 import Distributed.Consensus.Raft.Messaging (Request (..), RequestPayload (..), Response (..), ResponsePayload (..))
+import Distributed.Consensus.Raft.Timer (pollTimer)
 import Distributed.Consensus.Raft.Transformer
   ( Config (..),
     PersistenceBatch (..),
@@ -114,6 +117,7 @@ import Distributed.Consensus.Raft.Transformer
     self,
     sendAppendEntriesTo,
     serveReadOnlyQueries,
+    sessionTimers,
     setCommitIndex,
     term,
     trace,
@@ -140,6 +144,7 @@ server = do
   impl <- view implementation
   queue <- view eventQueue
   writeQueue <- view persistenceQueue
+  sessions <- view sessionTimers
 
   s <- self
   env <- RWS.ask
@@ -149,12 +154,13 @@ server = do
         withAsync outer (\tid -> link tid >> inner)
 
   lift $
-    withAsyncLinked (receiveRPCsThread impl queue) $
-      withAsyncLinked (receiveRPCResultsThread impl queue) $
-        withAsyncLinked (receiveClientRequestsThread impl queue) $
-          withAsyncLinked (receiveAdminRequestsThread impl queue) $
-            withAsyncLinked (persistenceThread s impl queue writeQueue) $
-              fst <$> RWS.evalRWST serverMain env st
+    withAsyncLinked (sessionsManager sessions queue) $
+      withAsyncLinked (receiveRPCsThread impl queue) $
+        withAsyncLinked (receiveRPCResultsThread impl queue) $
+          withAsyncLinked (receiveClientRequestsThread impl queue) $
+            withAsyncLinked (receiveAdminRequestsThread impl queue) $
+              withAsyncLinked (persistenceThread s impl queue writeQueue) $
+                fst <$> RWS.evalRWST serverMain env st
   where
     serverMain = do
       -- There are some initialization steps which require the configuration.
@@ -219,6 +225,20 @@ server = do
         void $ write entries
         atomically $ writeTQueue queue (EventLogPersisted t lastLogIx)
 
+    sessionsManager timers queue =
+      forever $
+        atomically $
+          awaitAnyTimer >>= writeTQueue queue . EventSessionExpired
+      where
+        -- I also tried to combine `foldr` with `orElse` which should work,
+        -- but resulted in extremely poor performance for a large
+        -- number of sessions
+        awaitAnyTimer = readTVar timers >>= go . Map.toList
+          where
+            go [] = retry
+            go ((sessId, timer) : rest) =
+              pollTimer timer >>= bool (go rest) (pure sessId)
+
 handleEvent ::
   ( Ord node,
     MonadMask m,
@@ -272,11 +292,15 @@ handleEvent (EventLogPersisted t ix) = whenRole Leader $ do
   when (t == ourTerm) $ do
     durableIndex %= max ix
     applyLogEntries
+handleEvent (EventSessionExpired sessId) = whenRole Leader $ do
+  ourTerm <- use term
+  appendLogEntries (NonEmpty.singleton (ourTerm, LogEntrySessionExpired sessId))
 
 handleClientRequest ::
   ( Ord node,
     MonadMVar m,
-    MonadAsync m
+    MonadAsync m,
+    MonadTimer m
   ) =>
   NonEmpty (ClientRequest entry node) -> RaftT entry node result state m ()
 handleClientRequest requests = do
@@ -292,11 +316,15 @@ handleClientRequest requests = do
     Candidate -> respondNotLeader
     Follower -> respondNotLeader
     Leader -> do
-      commands <- acceptClientRequests requests
+      entries <- acceptClientRequests requests
 
       -- TODO: trace in separate thread?
-      for_ commands $ \(Command rid entry) ->
-        trace (\ctx -> CommandReceived ctx rid entry)
+      for_ entries $ \case
+        LogEntryCommand (Command rid oldestOutstanding entry) ->
+          trace (\ctx -> CommandReceived ctx rid oldestOutstanding entry)
+        LogEntrySessionRegistered rid nonce sessId ->
+          trace (\ctx -> SessionRegistrationReceived ctx rid nonce sessId)
+        _ -> pure ()
 
       -- Special case: if this leader is the only node in the cluster,
       -- we can service read-only request immediately
@@ -304,14 +332,15 @@ handleClientRequest requests = do
 
       -- Not all commands need to be appended to the log
       sm <- view implementation <&> stateMachine
-      let isNotReadOnly (Command _ entry) = case sm entry of
+      let isNotReadOnly (LogEntryCommand (Command _ _ entry)) = case sm entry of
             Read _ -> False
             Transition _ -> True
+          isNotReadOnly _ = True
 
       ourTerm <- use term
       traverse_
-        (appendLogEntries . fmap (\c -> (ourTerm, LogEntryCommand c)))
-        (NonEmpty.nonEmpty $ filter isNotReadOnly commands)
+        (appendLogEntries . fmap (ourTerm,))
+        (NonEmpty.nonEmpty $ filter isNotReadOnly entries)
 
       broadcastForPendingReads
 
@@ -407,6 +436,9 @@ handleAppendEntries (AppendEntries leaderTerm leaderNode prevLogIndex previousLo
         -- given that persistence must happen first
         let batchToWrite = zipWith (\ix (t, e) -> (t, ix, e)) [firstNewIndex ..] (toList entriesToAppend)
         unless (null batchToWrite) $
+          -- Note that the content of 'batchToWrite' may override
+          -- previously-persisted records. 'writeLogEntry' should
+          -- support that
           lift $
             -- Note that the content of 'batchToWrite' may override
             -- previously-persisted records. 'writeLogEntry' should
@@ -644,7 +676,7 @@ handleRequestVoteResult (RequestVoteResult voter voterTerm votedForUs) = do
 
 handleInstallSnapshot ::
   (MonadMVar m, MonadAsync m, MonadTimer m) =>
-  InstallSnapshot node state -> RaftT entry node result state m ()
+  InstallSnapshot node result state -> RaftT entry node result state m ()
 handleInstallSnapshot (InstallSnapshot leaderTerm leaderNode snapshot) =
   handleTermNumber leaderTerm >>= \case
     LT ->

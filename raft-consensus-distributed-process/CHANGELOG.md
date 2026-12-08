@@ -5,6 +5,7 @@
 * Support for `raft-consensus-0.3.0.0`. `withSession` now takes a non-empty list of cluster nodes to contact, rather than a single node.
 * All functionality is now in the main library, rather than divided across public sublibraries. This makes it easier
   to manage documentation
+* Support for scoped requests: use `withRequest` instead of `newRequest` and the admin command builders.
 
 ## 0.2.0.0
 

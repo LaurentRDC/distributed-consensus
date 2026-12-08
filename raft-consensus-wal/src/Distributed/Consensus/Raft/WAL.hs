@@ -41,15 +41,15 @@ import System.IO.WAL (WALCodec (..), WALConfig (..), activeSegment, append, appe
 import System.OsPath (OsPath, unsafeEncodeUtf, (</>))
 import qualified System.OsPath as OsPath
 
-data RaftRecord entry node state
-  = SnapshotRecord (Snapshot node state)
+data RaftRecord entry node result state
+  = SnapshotRecord (Snapshot node result state)
   | LogRecord (Term, LogIndex, LogEntry entry node)
   | -- | Truncating the write-ahead log is done by changing
     -- how the read-back is done
     TruncateFrom LogIndex
   deriving (Generic)
 
-instance (Binary entry, Binary node, Binary state) => Binary (RaftRecord entry node state)
+instance (Binary entry, Binary node, Binary result, Binary state) => Binary (RaftRecord entry node result state)
 
 -- | A function to run a Raft cluster with the provided 'Persistence'
 -- instance based on a disk-backed write-ahead log.
@@ -80,9 +80,9 @@ withPersistence ::
   -- This codec is only relevant for data in the write-ahead log. Smaller pieces of data
   -- (e.g. a server's current term or commit index) is serialized to small files
   -- using the 'Binary' instance.
-  WALCodec (RaftRecord entry node state) ->
+  WALCodec (RaftRecord entry node result state) ->
   -- | Continuation
-  (Persistence entry node state m -> m a) ->
+  (Persistence entry node result state m -> m a) ->
   m a
 withPersistence dir codec f = do
   withWriteAheadLog

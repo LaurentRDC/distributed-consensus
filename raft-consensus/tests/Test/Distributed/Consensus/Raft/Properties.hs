@@ -25,7 +25,16 @@ import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import qualified Data.Set as Set
 import qualified Data.Text as Text
-import Distributed.Consensus.Raft (CommandResponse (..), EventContext (..), LogEntry (LogEntryMembershipChange), LogIndex, RaftTrace (..), SnapshotMetadata (SnapshotMetadata), Term)
+import Distributed.Consensus.Raft
+  ( CommandResponse (..),
+    EventContext (..),
+    LogEntry (LogEntryMembershipChange),
+    LogIndex,
+    RaftTrace (..),
+    SessionRegistrationResponse (..),
+    SnapshotMetadata (SnapshotMetadata),
+    Term,
+  )
 import Test.Distributed.Consensus.Raft.Scenario
   ( Scenario,
     clusterMembershipChangeCompleted,
@@ -35,6 +44,8 @@ import Test.Distributed.Consensus.Raft.Scenario
     joinClusterCommandReceived,
     leaveClusterCommandReceived,
     membershipSettled,
+    sessionRegistrationReceived,
+    sessionRegistrationResponded,
   )
 
 -- | Whether we expect the cluster to always respond, or not.
@@ -75,6 +86,7 @@ allProperties faultInjection =
       noFaultProperties = case faultInjection of
         NoFaultInjection ->
           [ allAcceptedCommandReceiveResponseProperty,
+            allRequestedSessionRegistrationsReceiveResponseProperty,
             allAcceptedClusterMembershipRequestsResultInNewClusterConfiguration,
             allAdminRequestToJoinComplete,
             allAdminRequestToLeaveComplete
@@ -197,6 +209,17 @@ allAcceptedCommandReceiveResponseProperty = go
             commandResponded >>= \(_, CommandResponse _result' reqId') ->
               predicate $ \_ -> unless (reqId == reqId') Nothing
        in eventually thisCommandResponded <?> "Never received a response for " <> Text.show reqId
+
+-- | Ensure that every session registration that was acknowledged by the leader
+-- receives a response with the same request ID.
+allRequestedSessionRegistrationsReceiveResponseProperty :: Scenario entry node result state
+allRequestedSessionRegistrationsReceiveResponseProperty = go
+  where
+    go = void $ whenever sessionRegistrationReceived $ \(_, reqId, sessId) ->
+      let thisSessionRegistrationResponded =
+            sessionRegistrationResponded >>= \(_, SessionRegistrationResponse sessId' reqId') ->
+              predicate $ \_ -> unless (reqId == reqId' && sessId == sessId') Nothing
+       in eventually thisSessionRegistrationResponded <?> "Never received a response for session registration " <> Text.show reqId
 
 singleConfigurationChangeInFlight :: (Ord node) => Scenario entry node result state
 singleConfigurationChangeInFlight = go mempty <?> "A leader appended a configuration change while another was not completed"

@@ -58,17 +58,15 @@ main = do
 
   runProcess node $
     Client.withSession (serverNodeId :| []) $ \session -> do
-      req <- Client.newRequest session (rcCommand opts)
-      let makeRequest =
-            Client.sendRequest session maxBound req
-              >>= \case
-                Left errmsg -> liftIO $ do
-                  Text.IO.putStrLn $ Text.show errmsg
-                  exitFailure
-                Right (FileSystemError err) -> liftIO $ do
-                  Text.IO.putStrLn $ Text.show err
-                  exitFailure
-                Right (FilesFound files) -> liftIO $ mapM_ print files
-                Right (FileTouched file) -> liftIO $ print file
-                Right (FileDeleted _) -> pure ()
-       in makeRequest
+      Client.withRequest session (rcCommand opts) $ \req ->
+        Client.sendRequest req maxBound
+          >>= \case
+            Left errmsg -> liftIO $ do
+              Text.IO.putStrLn $ Text.show errmsg
+              exitFailure
+            Right (FileSystemError err) -> liftIO $ do
+              Text.IO.putStrLn $ Text.show err
+              exitFailure
+            Right (FilesFound files) -> liftIO $ mapM_ print files
+            Right (FileTouched file) -> liftIO $ print file
+            Right (FileDeleted _) -> pure ()

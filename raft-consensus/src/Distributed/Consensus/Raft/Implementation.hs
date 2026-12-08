@@ -17,6 +17,8 @@ module Distributed.Consensus.Raft.Implementation
     Command (..),
     CommandResponse (..),
     AppendEntries (..),
+    ApplyResponse (..),
+    SessionRegistrationResponse (..),
     AppendEntriesResult (..),
     InstallSnapshot (..),
     InstallSnapshotResult (..),
@@ -37,7 +39,18 @@ where
 import Data.Binary (Binary)
 import Data.List.NonEmpty (NonEmpty)
 import Data.Sequence (Seq)
-import Distributed.Consensus.Raft.Domain (ClusterConfiguration (..), LogIndex, ReadOnlySequenceNum, Snapshot, SnapshotMetadata, StateMachineStep, Term)
+import Distributed.Consensus.Raft.Domain
+  ( ClusterConfiguration (..),
+    LogIndex,
+    Nonce,
+    ReadOnlySequenceNum,
+    SequenceNum,
+    SessionId,
+    Snapshot,
+    SnapshotMetadata,
+    StateMachineStep,
+    Term,
+  )
 import Distributed.Consensus.Raft.Domain.Admin (AdminRequest, AdminResponse)
 import Distributed.Consensus.Raft.Domain.Client (ClientRequest, ClientRequestId, ClientResponse)
 import Distributed.Consensus.Raft.Log (Log)
@@ -52,7 +65,7 @@ import GHC.Generics (Generic)
 -- * Networking: how are nodes communicating?
 -- * Tracing: how is debugging information traced?
 data Implementation entry node result state m = Implementation
-  { persistence :: Persistence entry node state m,
+  { persistence :: Persistence entry node result state m,
     stateMachine :: entry -> StateMachineStep result state,
     networking :: Networking entry node result state m,
     -- | Event tracer. This is mostly useful for testing and debugging.
@@ -90,7 +103,7 @@ data Networking entry node result state m = Networking
     --
     -- Of course, 'receiveRPC' must also be able to reconstruct the 'InstallSnapshot'
     -- message, while being able to receive other messages in the meantime.
-    sendRPC :: node -> RPC entry node state -> m (),
+    sendRPC :: node -> RPC entry node result state -> m (),
     -- | Send the result of a remote procedure call to another Raft node.
     sendRPCResult :: node -> RPCResult node result -> m (),
     -- | Send a response to a client.
@@ -100,7 +113,7 @@ data Networking entry node result state m = Networking
     -- | Receive a remote procedure call.
     --
     -- As the type implies, this call should /block/ until a message is ready.
-    receiveRPC :: m (RPC entry node state),
+    receiveRPC :: m (RPC entry node result state),
     -- | Receive the result of a remote procedure call.
     --
     -- As the type implies, this call should /block/ until a message is ready.
@@ -124,7 +137,7 @@ data Networking entry node result state m = Networking
 --
 -- If you want to implement your own 'Persistence', you might want to use serialization
 -- instances provided in other helper packages, such as @raft-consensus-serialise-instances@.
-data Persistence entry node state m = Persistence
+data Persistence entry node result state m = Persistence
   { -- | Read log entries, starting from and including, a given 'LogIndex'
     readLogEntriesFrom :: node -> LogIndex -> m [(Term, LogIndex, LogEntry entry node)],
     -- | Write log entries durably.
@@ -163,13 +176,13 @@ data Persistence entry node state m = Persistence
     -- (e.g. in a remote database)
     writeVotedFor :: node -> Term -> Maybe node -> m (),
     -- | Read the most recent snapshot, if one exists.
-    readSnapshot :: node -> m (Maybe (Snapshot node state)),
+    readSnapshot :: node -> m (Maybe (Snapshot node result state)),
     -- | Write a snapshot durably.
     --
     -- This function also receives the node identification (of type @node@), which
     -- allows to persist data in a shared location for multiple nodes
     -- (e.g. in a remote database)
-    writeSnapshot :: node -> Snapshot node state -> m (),
+    writeSnapshot :: node -> Snapshot node result state -> m (),
     -- | Read the last persisted commit index. A default value of @0@ should be
     -- returned if the commit index was never persisted
     readCommitIndex :: node -> m LogIndex,
@@ -188,7 +201,7 @@ data Persistence entry node state m = Persistence
 -- An alternative would be for a node's identity (the @node@ type variable)
 -- to never be re-used. In this case, it would be perfectly fine to restart
 -- with an empty state.
-ephemeralPersistence :: (Applicative m) => Persistence entry node state m
+ephemeralPersistence :: (Applicative m) => Persistence entry node result state m
 ephemeralPersistence =
   Persistence
     { readLogEntriesFrom = \_ _ -> pure [],
@@ -208,6 +221,8 @@ ephemeralPersistence =
 data Command entry
   = Command
       !ClientRequestId
+      -- | Lowest sequence number the client has received a response for
+      !SequenceNum
       !entry
   deriving (Eq, Show, Ord, Generic)
 
@@ -221,17 +236,27 @@ data LogEntry entry node
   = LogEntryCommand (Command entry)
   | LogEntryLeaderChange
   | LogEntryMembershipChange (ClusterConfiguration node)
+  | LogEntrySessionRegistered !ClientRequestId !Nonce !SessionId
+  | LogEntrySessionExpired !SessionId
   deriving (Eq, Show, Ord, Generic)
 
 instance (Binary node, Binary entry) => Binary (LogEntry entry node)
+
+data ApplyResponse node result
+  = CR (CommandResponse node result)
+  | SRR SessionRegistrationResponse
 
 data CommandResponse node result
   = CommandResponse
       !result
       !ClientRequestId
-  deriving (Eq, Show, Ord, Generic)
+  deriving (Eq, Show, Ord)
 
-instance (Binary node, Binary result) => Binary (CommandResponse node result)
+data SessionRegistrationResponse
+  = SessionRegistrationResponse
+      !SessionId
+      !ClientRequestId
+  deriving (Eq, Show, Ord)
 
 data AppendEntries entry node = AppendEntries
   { aeLeaderTerm :: !Term,
@@ -258,14 +283,14 @@ data AppendEntriesResult node result = AppendEntriesResult
 
 instance (Binary node, Binary result) => Binary (AppendEntriesResult node result)
 
-data InstallSnapshot node state = InstallSnapshot
+data InstallSnapshot node result state = InstallSnapshot
   { isLeaderTerm :: !Term,
     isLeaderNode :: !node,
-    isSnapshot :: !(Snapshot node state)
+    isSnapshot :: !(Snapshot node result state)
   }
   deriving (Eq, Ord, Show, Generic)
 
-instance (Binary node, Binary state) => Binary (InstallSnapshot node state)
+instance (Binary node, Binary result, Binary state) => Binary (InstallSnapshot node result state)
 
 data InstallSnapshotResult node = InstallSnapshotResult
   { isrTerm :: !Term,
@@ -319,14 +344,14 @@ data RequestVoteResult node
 
 instance (Binary node) => Binary (RequestVoteResult node)
 
-data RPC entry node state
+data RPC entry node result state
   = AE (AppendEntries entry node)
-  | IS (InstallSnapshot node state)
+  | IS (InstallSnapshot node result state)
   | CM (ClusterMembershipRequest node)
   | RV (RequestVote node)
   deriving (Eq, Ord, Show, Generic)
 
-instance (Binary node, Binary entry, Binary state) => Binary (RPC entry node state)
+instance (Binary node, Binary entry, Binary result, Binary state) => Binary (RPC entry node result state)
 
 data RPCResult node result
   = AER (AppendEntriesResult node result)
@@ -341,11 +366,12 @@ data Event entry node result state
   = EventElectionTimeout
   | EventHeartBeatTimeout
   | EventIncomingClientRequest (NonEmpty (ClientRequest entry node))
-  | EventRPC (RPC entry node state)
+  | EventRPC (RPC entry node result state)
   | EventRPCResult (RPCResult node result)
   | EventAdminRequest (AdminRequest node)
-  | EventSnapshotPersisted (Snapshot node state)
+  | EventSnapshotPersisted (Snapshot node result state)
   | EventLogPersisted !Term !LogIndex
+  | EventSessionExpired !SessionId
   deriving (Eq, Show)
 
 data EventContext node
@@ -368,11 +394,15 @@ data RaftTrace entry node result state
   | EventReceived (EventContext node) (Event entry node result state)
   | SplitElection (EventContext node)
   | ElectionTriggered (EventContext node)
+  | ClientSessionRegistered (EventContext node) !SessionId
+  | ClientSessionExpired (EventContext node) !SessionId
   | -- | Command received by the leader node. If the command needs to be redirected
     --    to another node, this event is not emitted
     -- All Commands should have the same request ID
-    CommandReceived (EventContext node) !ClientRequestId entry
+    CommandReceived (EventContext node) !ClientRequestId !SequenceNum entry
   | CommandResultResponded (EventContext node) (CommandResponse node result)
+  | SessionRegistrationReceived (EventContext node) !ClientRequestId !Nonce !SessionId
+  | SessionRegistrationResponded (EventContext node) !SessionRegistrationResponse
   | -- TODO: better traching of new joining/leaving cluster
     MembershipChangeInitiated (EventContext node)
   | MembershipChangeCompleted (EventContext node)

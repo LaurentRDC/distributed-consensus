@@ -12,9 +12,8 @@ import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Distributed.Process (NodeId (NodeId), Process, link, spawnLocal)
 import Control.Distributed.Process.Node (LocalNode (localNodeId), initRemoteTable, newLocalNode, runProcess)
 import Control.Distributed.Process.Raft (networking)
-import Control.Distributed.Process.Raft.Admin (getClusterConfiguration, joinCluster, leaveCluster, shutDown)
 import qualified Control.Distributed.Process.Raft.Admin as Admin
-import Control.Distributed.Process.Raft.Client (ClientSession, newRequest)
+import Control.Distributed.Process.Raft.Client (ClientSession)
 import qualified Control.Distributed.Process.Raft.Client as Client
 import Control.Monad (replicateM, replicateM_, void)
 import Control.Monad.IO.Class (liftIO)
@@ -110,12 +109,8 @@ testAdminCommands getTransport = testCase "Tests that admin commands are communi
       _ <- liftIO $ takeMVar ready
       node <- newLocalNode transport initRemoteTable
       runProcess node $ Admin.withSession (serverNodeId :| []) $ \session -> do
-        -- Since the helper functions e.g. 'joinCluster' automatically wait for a response,
-        -- we spin up a new thread for each of them
-        void $ joinCluster session arbitraryOtherNodeId >>= Admin.sendRequest session maxBound (Just serverNodeId)
-        void $ leaveCluster session >>= Admin.sendRequest session maxBound (Just serverNodeId)
-        void $ getClusterConfiguration session >>= Admin.sendRequest session maxBound (Just serverNodeId)
-        void $ shutDown session >>= Admin.sendRequest session maxBound (Just serverNodeId)
+        for_ [Admin.JoinCluster arbitraryOtherNodeId, Admin.LeaveCluster, Admin.GetClusterConfiguration, Admin.ShutDown] $ \command ->
+          void $ Admin.withRequest session command $ \req -> Admin.sendRequest req maxBound (Just serverNodeId)
 
 testClientCommands :: IO Transport -> TestTree
 testClientCommands getTransport = testCase "Tests that client commands are communicated" $ do
@@ -174,7 +169,7 @@ testClientCommands getTransport = testCase "Tests that client commands are commu
               --
               -- We basicaly yeet a message '()' in a separate process, which
               -- blocks for as much time as possible, and then await that all requests be done
-              void (newRequest session () >>= Client.sendRequest session maxBound)
+              void (Client.withRequest session () (`Client.sendRequest` maxBound))
             )
             >>= link
 
@@ -201,6 +196,7 @@ testSnapshotNotResentWhileInFlight getTransport = testCase "Test snapshot chunki
                             smLastIncludedTerm = 2
                           },
                       sData = BS.replicate (2 * 1024 * 1024 + 5) 7,
+                      sSessionCache = mempty,
                       sCluster = Simple mempty
                     }
               }
