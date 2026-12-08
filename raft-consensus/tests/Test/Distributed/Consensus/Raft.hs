@@ -427,21 +427,27 @@ runScenario debug faultInjection raceOrNot scenarioInputs =
                   traceM (RaftClientTrace clientNode (Linearizable.Event start maxBound (command, Nothing @Result)))
               continue rest
               where
-                attempt payload = do
-                  threadDelay (fromIntegral clientRetryTick)
-                  Client.sendRequest payload maxTime
-                    >>= \case
-                      Left Timeout ->
-                        giveUp $
-                          "no response at all within "
-                            <> show (toInteger maxTime)
-                            <> " microseconds"
-                      -- Note that 'sendRequest' will follow redirects and
-                      -- search for a leader, so 'NoKnownLeader' is unrecoverable.
-                      (Left NoKnownLeader) -> giveUp "No cluster leader known"
-                      Left (ExpiredSession _) -> fail "Expired session"
-                      (Right result) -> pure (Just result)
+                attempt payload = attemptsLeft retryAttempts
                   where
+                    -- We purposefully retry A LOT to exercise the client idempotency system.
+                    retryAttempts = 10 :: Int
+                    perAttempt = max 1 (maxTime `div` fromIntegral retryAttempts)
+
+                    attemptsLeft n = do
+                      threadDelay (fromIntegral clientRetryTick)
+                      Client.sendRequest payload perAttempt >>= \case
+                        Left Timeout | n > 1 -> attemptsLeft (n - 1)
+                        Left Timeout ->
+                          giveUp $
+                            "no response at all within "
+                              <> show (toInteger maxTime)
+                              <> " microseconds"
+                        -- Note that 'sendRequest' will follow redirects and
+                        -- search for a leader, so 'NoKnownLeader' is unrecoverable.
+                        (Left NoKnownLeader) -> giveUp "No cluster leader known"
+                        Left (ExpiredSession _) -> fail "Expired session"
+                        (Right result) -> pure (Just result)
+
                     giveUp why =
                       case faultInjection of
                         -- In a real Raft cluster (i.e. subject to faults), there's no guarantee of liveness.

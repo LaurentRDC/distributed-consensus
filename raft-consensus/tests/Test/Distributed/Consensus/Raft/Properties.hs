@@ -26,9 +26,10 @@ import Data.Maybe (fromMaybe)
 import qualified Data.Set as Set
 import qualified Data.Text as Text
 import Distributed.Consensus.Raft
-  ( CommandResponse (..),
+  ( Command (..),
+    CommandResponse (..),
     EventContext (..),
-    LogEntry (LogEntryMembershipChange),
+    LogEntry (..),
     LogIndex,
     RaftTrace (..),
     SessionRegistrationResponse (..),
@@ -81,6 +82,7 @@ allProperties faultInjection =
           indexRelationshipProperty,
           monotonicallyIncreasingLastAppliedIndexProperty,
           monotonicallyIncreasingCommitIndexProperty,
+          clientRequestExecutedAtMostOnceProperty,
           singleConfigurationChangeInFlight
         ]
       noFaultProperties = case faultInjection of
@@ -197,6 +199,40 @@ monotonicallyIncreasingCommitIndexProperty = go mempty <?> "Commit index not inc
 
               go (Map.insert node commitIndex acc)
             _ -> go acc
+        )
+
+-- | Ensure that a request can only be applied to the state once.
+--
+-- Note that it can still be appended to the log more than once; idempotency is on
+-- the state machine application only.
+clientRequestExecutedAtMostOnceProperty :: Scenario entry node result state
+clientRequestExecutedAtMostOnceProperty = go mempty mempty <?> "A client request was executed more than once"
+  where
+    go !appended !applied =
+      step
+        ()
+        ( \case
+            LogEntryAppended _ term ix (LogEntryCommand (Command reqId _ _)) ->
+              go (Map.insert (term, ix) reqId appended) applied
+            LogEntryApplied _ term ix _ ->
+              case Map.lookup (term, ix) appended of
+                Nothing -> go appended applied
+                Just reqId -> case Map.lookup reqId applied of
+                  Nothing -> go appended (Map.insert reqId ix applied)
+                  Just firstAppliedIx -> do
+                    assert
+                      ( mconcat
+                          [ "Request ",
+                            Text.show reqId,
+                            " applied at log index ",
+                            Text.show firstAppliedIx,
+                            " and again at log index ",
+                            Text.show ix
+                          ]
+                      )
+                      (firstAppliedIx == ix)
+                    go appended applied
+            _ -> go appended applied
         )
 
 -- | Ensure that every command that was acknowledged by the leader

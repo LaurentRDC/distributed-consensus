@@ -754,14 +754,14 @@ applySnapshot ::
   (Monad m) =>
   Snapshot node result state ->
   RaftT entry node result state m ()
-applySnapshot snapshot = do
+applySnapshot (Snapshot meta st sessions cluster) = do
   snapshotInProgress .= False
-  let snapshotIndex = snapshot.sMetadata.smLastIncludedIndex
+  let snapshotIndex = meta.smLastIncludedIndex
   alreadyApplied <- use lastApplied <&> (>= snapshotIndex)
   -- Log.applySnapshot is a no-op if the incoming snapshot doesn't
   -- advance the log
   lastIndexBefore <- use commandLog <&> Log.lastLogIndex
-  commandLog %= Log.applySnapshot snapshot.sMetadata
+  commandLog %= Log.applySnapshot meta
 
   -- A snapshot may change the last log index (either truncating
   -- the log or fast-forwarding it), leading to the last log index
@@ -771,14 +771,15 @@ applySnapshot snapshot = do
     trace (`LastLogIndexChangedTo` lastIndexAfter)
 
   unless alreadyApplied $ do
-    internalState .= sData snapshot
-    clusterConfiguration .= sCluster snapshot
+    internalState .= st
+    clusterConfiguration .= cluster
+    clientSessions .= sessions
 
     -- Commit index should never decrease
     use commitIndex >>= \cix -> when (snapshotIndex > cix) (setCommitIndex snapshotIndex)
-    lastApplied %= max snapshot.sMetadata.smLastIncludedIndex
+    lastApplied %= max meta.smLastIncludedIndex
 
-  trace (`SnapshotApplied` sMetadata snapshot)
+  trace (`SnapshotApplied` meta)
 
 -- | Apply one or more entries to the log, from the leader's point of view
 appendLogEntries ::
