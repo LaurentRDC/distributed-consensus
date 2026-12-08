@@ -134,7 +134,9 @@ jobs:
       # Run benchmarks with j1 so that we don't get interleaved output
       - name: Run benchmarks
         run: |
-          cabal bench all -j1 --project-file=cabal.optimized.project
+          cabal bench all -j1 \
+              --project-file=cabal.optimized.project \
+              --benchmark-options="+RTS -N4 -T -RTS"
 
   haddock:
     runs-on: ubuntu-latest

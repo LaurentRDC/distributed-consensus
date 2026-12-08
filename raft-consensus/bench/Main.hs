@@ -67,16 +67,13 @@ totalCommands :: Int
 totalCommands = 128
 
 clientCounts :: [Int]
-clientCounts = [1, 8, 32, 128]
+clientCounts = [1, 8, 32]
 
 sustainedCommandsPerClient :: Int
 sustainedCommandsPerClient = 20
 
 sustainedClientCounts :: [Int]
-sustainedClientCounts = [8, 32, 128, 512]
-
-maxClients :: Int
-maxClients = maximum (clientCounts ++ sustainedClientCounts)
+sustainedClientCounts = [8, 64, 512]
 
 data Workload
   = -- | Only reads
@@ -99,48 +96,49 @@ runWorkload cluster w nClients total =
 
 benchmarksByTechnology :: Storage -> Network -> TestTree
 benchmarksByTechnology storage network =
-  withResource (startCluster storage network) stopCluster $ \getCluster ->
-    bgroup
-      (show storage <> ", " <> show network)
-      [ bgroup
-          "Unloaded latency (1 client)"
-          [ bench (show workload) $ nfIO $ do
-              cluster <- getCluster
-              runWorkload cluster workload 1 1
-          | workload <- [Reads, Writes]
-          ],
-        bgroup
-          (show totalCommands <> " commands")
-          [ bgroup
-              (show workload)
-              [ bench (show nClients <> " clients") $ nfIO $ do
-                  cluster <- getCluster
-                  runWorkload cluster workload nClients totalCommands
-              | nClients <- clientCounts
-              ]
-          | workload <- [Reads, Writes]
-          ],
-        bgroup
-          ("Sustained load " <> show sustainedCommandsPerClient <> " commands per client")
-          [ bgroup
-              (show workload)
-              [ bench (show nClients <> " clients") $ nfIO $ do
-                  cluster <- getCluster
-                  runWorkload cluster workload nClients (nClients * sustainedCommandsPerClient)
-              | nClients <- sustainedClientCounts
-              ]
-          | workload <- [Reads, Writes]
-          ]
-      ]
+  bgroup
+    (show storage <> ", " <> show network)
+    [ bgroup
+        "Unloaded latency (1 client)"
+        [ benchCluster (show workload) 1 $ \cluster -> runWorkload cluster workload 1 1
+        | workload <- [Reads, Writes]
+        ],
+      bgroup
+        (show totalCommands <> " commands")
+        [ bgroup
+            (show workload)
+            [ benchCluster (show nClients <> " clients") nClients $ \cluster ->
+                runWorkload cluster workload nClients totalCommands
+            | nClients <- clientCounts
+            ]
+        | workload <- [Reads, Writes]
+        ],
+      bgroup
+        ("Sustained load " <> show sustainedCommandsPerClient <> " commands per client")
+        [ bgroup
+            (show workload)
+            [ benchCluster (show nClients <> " clients") nClients $ \cluster ->
+                runWorkload cluster workload nClients (nClients * sustainedCommandsPerClient)
+            | nClients <- sustainedClientCounts
+            ]
+        | workload <- [Reads, Writes]
+        ]
+    ]
+  where
+    benchCluster name nClients run =
+      -- We don't want to share the state of the cluster between benchmarks,
+      -- hence why we're re-using withResource multiple times
+      withResource (startCluster storage network nClients) stopCluster $ \getCluster ->
+        bench name $ nfIO (getCluster >>= run)
 
 data Cluster = Cluster
   { clients :: [Command -> IO Result],
     runShutDown :: IO ()
   }
 
-startCluster :: Storage -> Network -> IO Cluster
-startCluster storage network = do
-  harness <- benchHarness storage network clusterScenario
+startCluster :: Storage -> Network -> Int -> IO Cluster
+startCluster storage network nClients = do
+  harness <- benchHarness storage network clusterScenario nClients
   serversTid <- async (runServers harness)
   link serversTid
 
@@ -151,7 +149,7 @@ startCluster storage network = do
   others <-
     traverse
       (startClient harness . clientNodeId)
-      [1 .. maxClients - 1]
+      [1 .. nClients - 1]
 
   pure $
     Cluster
@@ -265,16 +263,18 @@ benchHarness ::
   Storage ->
   Network ->
   ScenarioInputs ->
+  Int ->
   IO Harness
 benchHarness
   storage
   network
-  (ScenarioInputs hb etlb etup s numClusterNodes) = do
+  (ScenarioInputs hb etlb etup s numClusterNodes)
+  nClients = do
     networkFabric <-
       newNetworkFabric $
         mconcat
           [ Set.fromList (fromIntegral <$> serverNodes),
-            Set.fromList (clientNodeId <$> [0 .. maxClients - 1]),
+            Set.fromList (clientNodeId <$> [0 .. nClients - 1]),
             Set.singleton adminNode
           ]
 
