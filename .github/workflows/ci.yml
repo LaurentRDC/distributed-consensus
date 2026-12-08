@@ -36,7 +36,8 @@ jobs:
     timeout-minutes: 30
     # Windows is allowed to fail without failing the whole workflow, because
     # I don't have a windows machine to debug things
-    continue-on-error: ${{ matrix.os == 'windows-latest' }}
+    # MacOS is allowed to fail because sometimes there's no available CI runner
+    continue-on-error: ${{ matrix.os != 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
