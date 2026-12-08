@@ -102,7 +102,7 @@ jobs:
 
   benchmark:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     env:
       GHC_VERSION: '9.14'
 
@@ -131,7 +131,9 @@ jobs:
       - name: Build
         run: cabal build all --project-file=cabal.optimized.project
 
-      # Run benchmarks with j1 so that we don't get interleaved output
+      # Run benchmarks with j1 so that we don't get interleaved output.
+      # The number of capabilities is pinned so that results don't depend on
+      # the number of cores of the runner.
       - name: Run benchmarks
         run: |
           cabal bench all -j1 \

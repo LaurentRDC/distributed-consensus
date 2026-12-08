@@ -100,9 +100,29 @@ benchmark raft-cluster
   type:             exitcode-stdio-1.0
   hs-source-dirs:   bench
   main-is:          Main.hs
-  ghc-options:      -rtsopts -threaded -with-rtsopts=-N
+  other-modules:    Harness
+  ghc-options:      -rtsopts -threaded "-with-rtsopts=-N -T"
   build-depends:    async
                   , base
+                  , bytestring
+                  , containers
+                  , deepseq
+                  , raft-consensus
+                  , stm
+                  , tasty
+                  , tasty-bench
+
+benchmark raft-etcd-comparison
+  import:           warnings
+  default-language: Haskell2010
+  type:             exitcode-stdio-1.0
+  hs-source-dirs:   bench
+  main-is:          Etcd.hs
+  other-modules:    Harness
+  ghc-options:      -rtsopts -threaded "-with-rtsopts=-N -T"
+  build-depends:    async
+                  , base
+                  , bytestring
                   , containers
                   , deepseq
                   , raft-consensus

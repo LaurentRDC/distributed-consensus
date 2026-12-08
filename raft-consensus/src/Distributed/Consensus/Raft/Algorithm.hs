@@ -27,6 +27,7 @@ import qualified Data.List.NonEmpty as NonEmpty
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import Data.Semigroup (sconcat)
+import qualified Data.Sequence as Seq
 import qualified Data.Set as Set
 import qualified Distributed.Consensus.Raft.Admin as Admin
 import Distributed.Consensus.Raft.Domain
@@ -124,7 +125,6 @@ import Distributed.Consensus.Raft.Transformer
     yesVotes,
   )
 import qualified Distributed.Consensus.Raft.Transformer as Transformer
-import qualified Data.Sequence as Seq
 import Lens.Micro.Platform (at, filtered, traversed, use, view, (%=), (.=), (.~), (^.))
 
 server ::
@@ -315,8 +315,11 @@ handleClientRequest requests = do
 
       broadcastForPendingReads
 
-mergeAppendEntries :: (Eq node) => AppendEntries entry node 
-  -> AppendEntries entry node -> Maybe (AppendEntries entry node)
+mergeAppendEntries ::
+  (Eq node) =>
+  AppendEntries entry node ->
+  AppendEntries entry node ->
+  Maybe (AppendEntries entry node)
 mergeAppendEntries first second
   | first.aeLeaderTerm == second.aeLeaderTerm,
     first.aeLeaderNode == second.aeLeaderNode,
