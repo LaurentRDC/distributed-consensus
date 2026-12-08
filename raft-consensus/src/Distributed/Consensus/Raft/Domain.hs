@@ -1,6 +1,7 @@
 {-# LANGUAGE DeriveGeneric #-}
 {-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
+{-# LANGUAGE TemplateHaskell #-}
 
 module Distributed.Consensus.Raft.Domain
   ( Term,
@@ -13,8 +14,15 @@ module Distributed.Consensus.Raft.Domain
 
     -- * Sessions and sequences
     SessionId (..),
-    SequenceNum,
+    newSessionId,
     Nonce (..),
+    SequenceNum,
+
+    -- ** Client session state
+    ClientSessionState (..),
+    newClientSessionState,
+    cssLowestOutstanding,
+    cssResponseCache,
 
     -- ** Read-only sequences
     ReadOnlySequenceNum,
@@ -30,11 +38,14 @@ module Distributed.Consensus.Raft.Domain
 where
 
 import Data.Binary (Binary)
+import Data.Bits (xor)
+import Data.Map.Strict (Map)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Word (Word64)
 import GHC.Generics (Generic)
-import System.Random (Uniform)
+import Lens.Micro.Platform (makeLenses)
+import System.Random (Uniform, mkStdGen64, uniform)
 
 -- | Election term
 newtype Term = Term Word64
@@ -114,6 +125,13 @@ instance Binary SessionId
 
 instance Uniform SessionId
 
+-- | Generating a 'SessionId' from a 'Nonce'.
+--
+-- Note that since a client may register its session multiple times (e.g. by retrying),
+-- we /want/ a deterministic function here.
+newSessionId :: Nonce -> SessionId
+newSessionId (Nonce hi lo) = fst (uniform (mkStdGen64 (hi `xor` lo)))
+
 -- | Uniquely identifies a session registration between a cluster and a client or admin, globally.
 -- This value should be generated at random.
 data Nonce = Nonce Word64 Word64
@@ -128,6 +146,18 @@ instance Uniform Nonce
 newtype SequenceNum = SequenceNum Word64
   deriving stock (Eq, Ord)
   deriving newtype (Show, Real, Num, Enum, Bounded, Integral, Binary)
+
+data ClientSessionState result
+  = ClientSessionState
+  { _cssLowestOutstanding :: !SequenceNum,
+    _cssResponseCache :: !(Map SequenceNum result)
+  }
+  deriving (Eq, Ord, Show, Generic)
+
+instance (Binary result) => Binary (ClientSessionState result)
+
+newClientSessionState :: ClientSessionState result
+newClientSessionState = ClientSessionState 0 mempty
 
 -- | Incrementing counter for each round of approval for a read-only query.
 newtype ReadOnlySequenceNum = ReadOnlySequenceNum Word64
@@ -153,14 +183,15 @@ instance Binary SnapshotMetadata
 
 -- | The state of the state machine, and the cluster configuration, as of the
 -- last log entry described by 'sMetadata'.
-data Snapshot node state = Snapshot
+data Snapshot node result state = Snapshot
   { sMetadata :: !SnapshotMetadata,
     sData :: !state,
+    sSessionCache :: !(Map SessionId (ClientSessionState result)),
     sCluster :: !(ClusterConfiguration node)
   }
   deriving (Eq, Ord, Show, Generic)
 
-instance (Binary node, Binary state) => Binary (Snapshot node state)
+instance (Binary node, Binary state, Binary result) => Binary (Snapshot node state result)
 
 -- | A state machine entry results in a step which can either read the state ('Read')
 -- or mutate the state ('Transition').
@@ -187,3 +218,5 @@ data StateMachineStep result state
 runStateMachineStep :: StateMachineStep result state -> state -> (state, result)
 runStateMachineStep (Read runRead) st = (st, runRead st)
 runStateMachineStep (Transition runTrans) st = runTrans st
+
+makeLenses ''ClientSessionState

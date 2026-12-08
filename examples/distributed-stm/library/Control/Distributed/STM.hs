@@ -29,9 +29,6 @@ import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar)
 import qualified Control.Concurrent.STM as STM
 import Control.Distributed.Process (NodeId, Process, getSelfNode, link, spawnLocal)
 import qualified Control.Distributed.Process.Raft as Process
-import Control.Distributed.Process.Raft.Client
-  ( newRequest,
-  )
 import qualified Control.Distributed.Process.Raft.Client as Client
 import Control.Distributed.STM.Internal
   ( DVarId (..),
@@ -110,7 +107,7 @@ withDSTM =
     id
 
 withDSTMOpts ::
-  Persistence TxCommand NodeId Store Process ->
+  Persistence TxCommand NodeId TxResult Store Process ->
   (Config NodeId -> Config NodeId) ->
   [NodeId] ->
   (Atomically -> Process r) ->
@@ -122,7 +119,7 @@ withDSTMOpts persist localConfig peers body = do
   body (runAtomically cs)
 
 serverProcess ::
-  Persistence TxCommand NodeId Store Process ->
+  Persistence TxCommand NodeId TxResult Store Process ->
   (Config NodeId -> Config NodeId) ->
   [NodeId] ->
   Process ()
@@ -160,22 +157,21 @@ cluster leader = do
         -- We re-use the same request until success. In the future,
         -- client requests will be de-duplicated, in which case
         -- re-using the request buys us safety for free
-        req <- newRequest session command
-        let send = do
-              Client.sendRequest session 1_000_000 req
-                >>= \case
-                  Left NoKnownLeader -> do
-                    -- TODO: proper retrying
-                    liftIO (threadDelay 100_000)
-                    send
-                  Left Timeout -> do
-                    -- TODO: proper retrying
-                    liftIO (threadDelay 100_000)
-                    send
-                  Left (ExpiredSession _) -> liftIO $ throwIO $ userError "Unexpected response"
-                  Right x -> pure x
-
-        send
+        Client.withRequest session command $ \req ->
+          let send = do
+                Client.sendRequest req 1_000_000
+                  >>= \case
+                    Left NoKnownLeader -> do
+                      -- TODO: proper retrying
+                      liftIO (threadDelay 100_000)
+                      send
+                    Left Timeout -> do
+                      -- TODO: proper retrying
+                      liftIO (threadDelay 100_000)
+                      send
+                    Left (ExpiredSession _) -> liftIO $ throwIO $ userError "Unexpected response"
+                    Right x -> pure x
+           in send
 
   Cluster callClient sess <$> liftIO (STM.newTVarIO 0)
 

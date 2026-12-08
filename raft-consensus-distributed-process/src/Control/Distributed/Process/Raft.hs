@@ -254,7 +254,7 @@ accumulateRPCChunks deliver partials (RPCChunk sender index count bytes) = do
           pure others
       | otherwise -> pure $ Map.insert sender p others
 
-rpcToChunks :: (Binary entry, Binary node, Binary state) => RPC entry node state -> [StrictByteString]
+rpcToChunks :: (Binary entry, Binary node, Binary result, Binary state) => RPC entry node result state -> [StrictByteString]
 rpcToChunks rpc =
   Binary.encode rpc
     & BSL.toStrict

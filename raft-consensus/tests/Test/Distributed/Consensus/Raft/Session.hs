@@ -4,7 +4,7 @@
 module Test.Distributed.Consensus.Raft.Session (tests) where
 
 import Control.Concurrent.Class.MonadSTM (atomically, newTQueueIO, readTQueue, writeTQueue)
-import Control.Monad (replicateM, void)
+import Control.Monad (void)
 import Control.Monad.IOSim (runSimOrThrow)
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Maybe (fromMaybe)
@@ -19,7 +19,6 @@ import Distributed.Consensus.Raft.Client
     Response (..),
     defaultRetryPolicy,
     lowestUnacknowledgedSequenceNum,
-    newRequest,
     sendClientRequest,
   )
 import qualified Distributed.Consensus.Raft.Client as Client
@@ -75,16 +74,17 @@ testPropClientOutstanding =
                     clientRetryPolicy = defaultRetryPolicy
                   }
           Client.withSession (0 :: Int) (0 :| []) impl $ \session -> do
-            requests <- replicateM n (newRequest session ())
-            before <- atomically $ lowestUnacknowledgedSequenceNum session
-            afterEach <- for order $ \ix -> do
-              void $
-                Client.sendRequest
-                  session
-                  maxBound
-                  (requests !! ix)
-              atomically $ lowestUnacknowledgedSequenceNum session
-            pure (before : afterEach)
+            let withRequests m k
+                  | m <= (0 :: Int) = k []
+                  | otherwise = Client.withRequest session () $ \req ->
+                      withRequests (m - 1) (\sends -> k (Client.sendRequest req maxBound : sends))
+
+            withRequests n $ \sends -> do
+              before <- atomically $ lowestUnacknowledgedSequenceNum session
+              afterEach <- for order $ \ix -> do
+                void (sends !! ix)
+                atomically $ lowestUnacknowledgedSequenceNum session
+              pure (before : afterEach)
      in counterexample ("Response order: " <> show order) (observed === expected)
 
 testPropAdminOutstanding :: Property
@@ -120,15 +120,15 @@ testPropAdminOutstanding =
                     adminRetryPolicy = Admin.defaultRetryPolicy
                   }
           Admin.withSession (0 :: Int) (0 :| []) impl $ \session -> do
-            requests <- replicateM n (Admin.getClusterConfiguration session)
-            before <- atomically $ Admin.lowestUnacknowledgedSequenceNum session
-            afterEach <- for order $ \ix -> do
-              void $
-                Admin.sendRequest
-                  session
-                  maxBound
-                  Nothing
-                  (requests !! ix)
-              atomically $ Admin.lowestUnacknowledgedSequenceNum session
-            pure (before : afterEach)
+            let withRequests m k
+                  | m <= (0 :: Int) = k []
+                  | otherwise = Admin.withRequest session Admin.GetClusterConfiguration $ \req ->
+                      withRequests (m - 1) (\sends -> k (Admin.sendRequest req maxBound Nothing : sends))
+
+            withRequests n $ \sends -> do
+              before <- atomically $ Admin.lowestUnacknowledgedSequenceNum session
+              afterEach <- for order $ \ix -> do
+                void (sends !! ix)
+                atomically $ Admin.lowestUnacknowledgedSequenceNum session
+              pure (before : afterEach)
      in counterexample ("Response order: " <> show order) (observed === expected)

@@ -74,7 +74,6 @@ import Distributed.Consensus.Raft.Client
     ClientRequest,
     ClientResponse,
     ClientSession,
-    newRequest,
     sendClientRequest,
   )
 import qualified Distributed.Consensus.Raft.Client as Client
@@ -263,8 +262,7 @@ runScenario debug faultInjection raceOrNot scenarioInputs =
                       let tryShutDown :: Int -> IOSim s ()
                           tryShutDown 0 = pure ()
                           tryShutDown attemptsLeft =
-                            Admin.shutDown adminSession
-                              >>= Admin.sendRequest adminSession scenarioInputs.electionTimeoutUpperBound (Just node)
+                            Admin.withRequest adminSession Admin.ShutDown (\req -> Admin.sendRequest req scenarioInputs.electionTimeoutUpperBound (Just node))
                               <&> void
                               >>= either (const (tryShutDown (attemptsLeft - 1))) pure
                        in tryShutDown 3
@@ -366,11 +364,11 @@ runScenario debug faultInjection raceOrNot scenarioInputs =
                   threadDelay (fromIntegral waitToJoin)
                   adminSession <- awaitAdminSession
                   untilJoined adminSession contact requestTimeout betweenAttempts node $
-                    Admin.joinCluster adminSession contact >>= Admin.sendRequest adminSession maxBound (Just node)
+                    Admin.withRequest adminSession (Admin.JoinCluster contact) (\req -> Admin.sendRequest req maxBound (Just node))
 
                   threadDelay (fromIntegral waitToLeave)
                   untilLeft adminSession contact requestTimeout betweenAttempts node $
-                    Admin.leaveCluster adminSession >>= Admin.sendRequest adminSession maxBound (Just node)
+                    Admin.withRequest adminSession Admin.LeaveCluster (\req -> Admin.sendRequest req maxBound (Just node))
 
                   putMVar isDone ()
               )
@@ -420,9 +418,8 @@ runScenario debug faultInjection raceOrNot scenarioInputs =
 
             go [] = pure ()
             go (command : rest) = do
-              req <- newRequest session command
               start <- getMonotonicTimeNSec
-              attempt req >>= \case
+              Client.withRequest session command attempt >>= \case
                 Just result -> do
                   end <- getMonotonicTimeNSec
                   traceM (RaftClientTrace clientNode (Linearizable.Event start end (command, Just result)))
@@ -430,21 +427,27 @@ runScenario debug faultInjection raceOrNot scenarioInputs =
                   traceM (RaftClientTrace clientNode (Linearizable.Event start maxBound (command, Nothing @Result)))
               continue rest
               where
-                attempt payload = do
-                  threadDelay (fromIntegral clientRetryTick)
-                  Client.sendRequest session maxTime payload
-                    >>= \case
-                      Left Timeout ->
-                        giveUp $
-                          "no response at all within "
-                            <> show (toInteger maxTime)
-                            <> " microseconds"
-                      -- Note that 'sendRequest' will follow redirects and
-                      -- search for a leader, so 'NoKnownLeader' is unrecoverable.
-                      (Left NoKnownLeader) -> giveUp "No cluster leader known"
-                      Left (ExpiredSession _) -> fail "Expired session"
-                      (Right result) -> pure (Just result)
+                attempt payload = attemptsLeft retryAttempts
                   where
+                    -- We purposefully retry A LOT to exercise the client idempotency system.
+                    retryAttempts = 10 :: Int
+                    perAttempt = max 1 (maxTime `div` fromIntegral retryAttempts)
+
+                    attemptsLeft n = do
+                      threadDelay (fromIntegral clientRetryTick)
+                      Client.sendRequest payload perAttempt >>= \case
+                        Left Timeout | n > 1 -> attemptsLeft (n - 1)
+                        Left Timeout ->
+                          giveUp $
+                            "no response at all within "
+                              <> show (toInteger maxTime)
+                              <> " microseconds"
+                        -- Note that 'sendRequest' will follow redirects and
+                        -- search for a leader, so 'NoKnownLeader' is unrecoverable.
+                        (Left NoKnownLeader) -> giveUp "No cluster leader known"
+                        Left (ExpiredSession _) -> fail "Expired session"
+                        (Right result) -> pure (Just result)
+
                     giveUp why =
                       case faultInjection of
                         -- In a real Raft cluster (i.e. subject to faults), there's no guarantee of liveness.
@@ -560,7 +563,7 @@ genEnduranceInputs config end = do
         partitionSeed = pSeed,
         partitionProbability = pProb,
         numInitialClusterNodes = clusterSize,
-        numInitialLoneNodes = 0, -- TODO: also exercise a node joining
+        numInitialLoneNodes = 0,
         numClientNodes = numClients,
         loneNodesWait = [],
         commands = CommandsUntil commandSeed end
@@ -666,12 +669,12 @@ untilMembership direction adminSession initialContact requestTimeout betweenAtte
       | attemptsLeft <= 0 = pure ()
       | otherwise =
           attempt
-            ( Admin.getClusterConfiguration adminSession
+            ( Admin.withRequest adminSession Admin.GetClusterConfiguration $ \req ->
                 -- using a 'maxBound' timeout here because timing out is managed
                 -- one level up (in 'attempt').
                 -- TODO: refactor this whole thing to rely on the 'sendRequest'
                 --       timeout
-                >>= Admin.sendRequest adminSession maxBound (Just contact)
+                Admin.sendRequest req maxBound (Just contact)
             )
             >>= \case
               -- Settled: the configuration says what we wanted it to say.
@@ -690,7 +693,7 @@ type TopologyConstraints s = TVar (IOSim s) (Map Node (Set Node))
 
 data NetworkFabric s
   = NetworkFabric
-  { rpcMailbox :: Mailbox s (RPC Command Node State),
+  { rpcMailbox :: Mailbox s (RPC Command Node Result State),
     rpcResultsMailbox :: Mailbox s (RPCResult Node Result),
     requestsMailbox :: Mailbox s (ClientRequest Command Node),
     responsesMailbox :: Mailbox s (ClientResponse Node Result),
@@ -712,7 +715,7 @@ data Environment s
     logPersistence :: IntMap (TVar (IOSim s) (Map LogIndex (Term, LogEntry Command Node))),
     votePersistence :: IntMap (TVar (IOSim s) (Map Term Node)),
     termPersistence :: IntMap (TVar (IOSim s) Term),
-    snapshotPersistence :: IntMap (TVar (IOSim s) (Maybe (Snapshot Node State))),
+    snapshotPersistence :: IntMap (TVar (IOSim s) (Maybe (Snapshot Node Result State))),
     commitIndexPersistence :: IntMap (TVar (IOSim s) LogIndex)
   }
 
@@ -972,10 +975,10 @@ readTest storage self = case IntMap.lookup (fromIntegral self) storage of
 
 writeSnapshotTest ::
   (MonadSTM m) =>
-  IntMap (TVar m (Maybe (Snapshot Node State))) ->
+  IntMap (TVar m (Maybe (Snapshot Node Result State))) ->
   IntMap (TVar m (Map LogIndex (Term, LogEntry Command Node))) ->
   Node ->
-  Snapshot Node State ->
+  Snapshot Node Result State ->
   m ()
 writeSnapshotTest snapshots logs self snapshot =
   case (IntMap.lookup (fromIntegral self) snapshots, IntMap.lookup (fromIntegral self) logs) of

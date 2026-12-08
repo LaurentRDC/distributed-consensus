@@ -1,5 +1,9 @@
 # Revision history for raft-consensus-wal
 
+## 0.2.0.0
+
+* Support for `raft-consensus-0.3`
+
 ## 0.1.1.0
 
 * Support for `raft-consensus-0.2`.

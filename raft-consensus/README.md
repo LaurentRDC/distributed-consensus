@@ -12,6 +12,7 @@ Features of the Raft algorithm include:
 * Membership changes;
 * Client request pipelining;
 * Read-only query optimizations;
+* Automatic client request idempotency;
 
 The goal is to have feature-parity with industry standard implementations such as [etcd's Raft implementation](https://github.com/etcd-io/raft).
 

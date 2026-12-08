@@ -12,6 +12,7 @@ module Distributed.Consensus.Raft.Transformer.Definition
     configuration,
     eventQueue,
     persistenceQueue,
+    sessionTimers,
     heartBeatTimer,
     electionTimer,
     exitLock,
@@ -46,6 +47,7 @@ module Distributed.Consensus.Raft.Transformer.Definition
     readOnlySequenceNum,
     readOnlySeqBroadcast,
     snapshotInProgress,
+    clientSessions,
     randomGen,
 
     -- ** Follower state
@@ -76,21 +78,51 @@ module Distributed.Consensus.Raft.Transformer.Definition
   )
 where
 
-import Control.Concurrent.Class.MonadSTM (TMVar, TQueue, newEmptyTMVarIO, newTQueueIO)
+import Control.Concurrent.Class.MonadSTM
+  ( TMVar,
+    TQueue,
+    TVar,
+    newEmptyTMVarIO,
+    newTQueueIO,
+    newTVarIO,
+  )
 import Control.Monad (void)
 import Control.Monad.Class.MonadAsync (MonadAsync, async)
 import Control.Monad.Class.MonadSTM (MonadSTM)
 import Control.Monad.IO.Class (MonadIO)
 import Control.Monad.Trans.Class (lift)
-import Control.Monad.Trans.RWS.CPS (RWST, ask, asks, evalRWST, get, gets, local, modify, put, state)
+import Control.Monad.Trans.RWS.CPS
+  ( RWST,
+    ask,
+    asks,
+    evalRWST,
+    get,
+    gets,
+    local,
+    modify,
+    put,
+    state,
+  )
 import Control.Monad.Trans.Reader (ReaderT, runReaderT)
 import Data.Map.Strict (Map)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Word (Word64)
 import Distributed.Consensus.Raft.Client (ClientRequestId)
-import Distributed.Consensus.Raft.Domain (ClusterConfiguration (..), LogIndex, ReadOnlySequenceNum, Role (..), Term)
-import Distributed.Consensus.Raft.Implementation (Event (..), Implementation, LogEntry)
+import Distributed.Consensus.Raft.Domain
+  ( ClientSessionState,
+    ClusterConfiguration (..),
+    LogIndex,
+    ReadOnlySequenceNum,
+    Role (..),
+    SessionId,
+    Term,
+  )
+import Distributed.Consensus.Raft.Implementation
+  ( Event (..),
+    Implementation,
+    LogEntry,
+  )
 import Distributed.Consensus.Raft.Log (Log, newLog)
 import Distributed.Consensus.Raft.Timer (Microseconds, Timer, newTimer)
 import Lens.Micro.Platform (makeLenses)
@@ -179,6 +211,7 @@ data RaftState entry node result state = RaftState
     _readOnlySeqBroadcast :: !ReadOnlySequenceNum,
     -- | 'True' if a snapshot is currently being written to storage, which is done asynchronously.
     _snapshotInProgress :: !Bool,
+    _clientSessions :: !(Map SessionId (ClientSessionState result)),
     _randomGen :: !StdGen
   }
 
@@ -231,6 +264,7 @@ initialRaftState initRole seed clusterConf initialState =
       _readOnlySeqBroadcast = 0,
       -- We use mkStdGen64 for reproducibility across 32-bit and 64-bit architectures
       _snapshotInProgress = False,
+      _clientSessions = mempty,
       _randomGen = mkStdGen64 seed
     }
 
@@ -261,6 +295,7 @@ runRaftT ::
 runRaftT config startingState internalState impl f = do
   queue <- newTQueueIO
   persistQueue <- newTQueueIO
+  sess <- newTVarIO mempty
   hbTimer <- newTimer
   elTimer <- newTimer
   exitLock <- newEmptyTMVarIO
@@ -275,6 +310,7 @@ runRaftT config startingState internalState impl f = do
             _implementation = impl,
             _eventQueue = queue,
             _persistenceQueue = persistQueue,
+            _sessionTimers = sess,
             _heartBeatTimer = hbTimer,
             _electionTimer = elTimer,
             _exitLock = exitLock
@@ -288,6 +324,7 @@ data RaftEnv entry node result state m
     _implementation :: !(Implementation entry node result state m),
     _eventQueue :: TQueue m (Event entry node result state),
     _persistenceQueue :: TQueue m (PersistenceBatch entry node),
+    _sessionTimers :: TVar m (Map SessionId (Timer m)),
     -- Handle to a thread which will send a heartbeat timeout
     -- event after the appropriate amount of time.
     _heartBeatTimer :: Timer m,

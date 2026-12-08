@@ -26,7 +26,7 @@ import Control.Concurrent.Async (Async, async, cancel, forConcurrently_, link)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Concurrent.STM (TQueue, atomically, flushTQueue, newTQueueIO, readTQueue, retry, writeTQueue)
 import Control.DeepSeq (NFData)
-import Control.Monad (forever, unless, (>=>))
+import Control.Monad (forever, unless)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Char8 as BS8
 import Data.Functor ((<&>))
@@ -57,7 +57,6 @@ import Distributed.Consensus.Raft.Client
     ClientRequest,
     ClientResponse,
     SessionError (..),
-    newRequest,
     sendClientRequest,
   )
 import qualified Distributed.Consensus.Raft.Client as Client
@@ -219,8 +218,8 @@ benchHarness
           withClient = \clientNode useClient ->
             Client.withSession clientNode (0 :| []) (clientSpec networkFabric clientNode) $ \session ->
               useClient
-                ( newRequest session
-                    >=> Client.sendRequest session maxBound
+                ( \c ->
+                    Client.withRequest session c (`Client.sendRequest` maxBound)
                 )
         }
     where
@@ -277,7 +276,7 @@ instance Show Storage where
       <> show (fromIntegral us `div` (1000 :: Int))
       <> "ms"
 
-storagePersistence :: Storage -> Persistence Command Node State IO
+storagePersistence :: Storage -> Persistence Command Node Result State IO
 storagePersistence EphemeralStorage = ephemeralPersistence
 storagePersistence (SimulatedDisk latency) =
   let durableWrite = threadDelay (fromIntegral latency)
@@ -318,7 +317,7 @@ networkingImplementation node network fabric =
 
 data NetworkFabric
   = NetworkFabric
-  { rpcMailbox :: Mailbox (RPC Command Node State),
+  { rpcMailbox :: Mailbox (RPC Command Node Result State),
     rpcResultsMailbox :: Mailbox (RPCResult Node Result),
     requestsMailbox :: Mailbox (ClientRequest Command Node),
     responsesMailbox :: Mailbox (ClientResponse Node Result),

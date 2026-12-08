@@ -111,7 +111,6 @@ module Distributed.Consensus.Raft
     RPC (..),
     RPCResult (..),
     Command (..),
-    CommandResponse (..),
     AppendEntries (..),
     AppendEntriesResult (..),
     RequestVote (..),
@@ -127,10 +126,13 @@ module Distributed.Consensus.Raft
     Term,
     Role (..),
     ClientRequestId (..),
+    ClientSessionState (..),
     ClusterConfiguration (..),
     ClusterView (..),
     LogIndex,
     Nonce (..),
+    CommandResponse (..),
+    SessionRegistrationResponse (..),
     ReadOnlySequenceNum,
     Snapshot (..),
     SnapshotMetadata (..),
@@ -168,7 +170,8 @@ import Control.Monad.Class.MonadThrow (MonadMask)
 import Control.Monad.Class.MonadTimer (MonadTimer)
 import Distributed.Consensus.Raft.Algorithm (server)
 import Distributed.Consensus.Raft.Domain
-  ( ClusterConfiguration (..),
+  ( ClientSessionState (..),
+    ClusterConfiguration (..),
     ClusterView (..),
     LogIndex,
     Nonce (..),
@@ -211,6 +214,7 @@ import Distributed.Consensus.Raft.Implementation
     RaftTrace (..),
     RequestVote (..),
     RequestVoteResult (..),
+    SessionRegistrationResponse (..),
     ephemeralPersistence,
     nullTracer,
   )

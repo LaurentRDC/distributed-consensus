@@ -1,4 +1,5 @@
 {-# LANGUAGE OverloadedRecordDot #-}
+{-# LANGUAGE RankNTypes #-}
 
 -- |
 -- Module:      $module
@@ -20,7 +21,7 @@
 -- Try to keep sessions open as long as possible -- ideally for the length
 -- of a client's lifetime.
 --
--- Clients create requests using 'newRequest', and send those requests
+-- Clients create requests using 'withRequest', and send those requests
 -- to a cluster via 'sendRequest'.
 module Distributed.Consensus.Raft.Client
   ( -- * Interface
@@ -32,10 +33,9 @@ module Distributed.Consensus.Raft.Client
     lowestUnacknowledgedSequenceNum,
     setLeader,
 
-    -- ** Creating requests
-    newRequest,
-
-    -- ** Sending requests
+    -- ** Requests
+    withRequest,
+    ClientPendingRequest,
     sendRequest,
     SessionError (..),
 
@@ -80,7 +80,6 @@ import Distributed.Consensus.Raft.Domain.Client
     ClientResponse,
     SequenceNum,
     SessionId (..),
-    clientRequestSequenceNum,
   )
 import Distributed.Consensus.Raft.Session
   ( Request (..),
@@ -99,7 +98,7 @@ import Distributed.Consensus.Raft.Timer (Microseconds)
 
 -- | Implementation of communication between a client and a cluster.
 --
--- Besides the requests you create with 'newRequest', a session sends requests
+-- Besides the requests you create with 'withRequest', a session sends requests
 -- with a 'Heartbeat' payload to the leader periodically
 --
 -- See the @raft-consensus-distributed-process@ package for an example
@@ -148,18 +147,17 @@ clientToSessionImplementation clientImpl =
 -- The typical way you would use 'withSession' is like so:
 --
 -- @
--- 'withSession' self seeds impl $ \\session -> do
---     req <- 'newRequest' session entry
+-- 'withSession' self seeds impl $ \\session ->
+--     'withRequest' session entry $ \\req -> do
+--         let go = do
+--                 result <- 'sendRequest' req 1_000_000
+--                 case result of
+--                     Left 'Timeout' -> go -- retry
+--                     Left 'NoKnownLeader' -> go -- retry
+--                     Left 'SessionError' -> exitFailure
+--                     Right r -> pure r
 --
---     let go = do
---             result <- 'sendRequest' session 1_000_000 req
---             case result of
---                 Left 'Timeout' -> go -- retry
---                 Left 'NoKnownLeader' -> go -- retry
---                 Left 'SessionError' -> exitFailure
---                 Right r -> pure r
---
---     go
+--         go
 -- @
 --
 -- It is perfectly fine to either share the 'ClientSession' across threads,
@@ -205,27 +203,32 @@ lowestUnacknowledgedSequenceNum (ClientSession session) = Session.lowestUnacknow
 setLeader :: (MonadSTM m) => ClientSession entry node result m -> node -> m ()
 setLeader (ClientSession session) = Session.setLeader session
 
--- | Create a request to apply an entry to the replicated state machine.
+-- | A client request prior to a response.
+newtype ClientPendingRequest s entry node result m
+  = ClientPendingRequest (Session.PendingRequest s ClientRequestId node entry result m)
+
+-- | Create a request to apply an entry to the replicated state machine, and run
+-- an action which may send it, possibly several times. The only useful thing you
+-- can do with a 'ClientPendingRequest' is to call 'sendRequest', but you have control
+-- over retrying.
 --
--- Creating a request does not send anything; use 'sendRequest'. Each call creates
--- a distinct request, even for equal entries. See also the notes on retrying
--- in the module documentation.
-newRequest ::
-  (MonadSTM m) =>
+-- @since 0.3.0.0
+withRequest ::
+  (MonadSTM m, MonadMask m) =>
   ClientSession entry node result m ->
   entry ->
-  m (ClientRequest entry node)
-newRequest (ClientSession session) payload =
-  Session.newRequest session (RequestPayload payload)
+  (forall s. ClientPendingRequest s entry node result m -> m a) ->
+  m a
+withRequest (ClientSession session) entry f =
+  Session.withRequest session (RequestPayload entry) (f . ClientPendingRequest)
 
--- | Send a client request to a Raft cluster, and wait for its result.
+-- | Send a client request to a Raft cluster once, and wait for its result.
 --
 -- The request is sent to the leader the session currently knows about, and follows
 -- redirects if the leader has changed. Retrying may continue -- until the timeout expires,
 -- according to the retry policy of 'ClientImplementation'.
 --
--- If the request times out, retrying should be performed by the client, re-using
--- the same 'ClientRequest'.
+-- If the request times out, you may call 'sendRequest' again with the same request.
 --
 -- It is perfectly safe, and encouraged, to send separate requests in
 -- separate threads. However, you should call 'withSession' only once.
@@ -234,18 +237,16 @@ newRequest (ClientSession session) payload =
 -- 'Microseconds' is a 32-bit integer, timeouts are limited to about 35 minutes.
 sendRequest ::
   (MonadTimer m, MonadMask m, Ord node) =>
-  ClientSession entry node result m ->
+  ClientPendingRequest s entry node result m ->
   -- | Maximum time to wait for a response.
   Microseconds ->
-  ClientRequest entry node ->
   m
     ( Either
         SessionError
         result
     )
-sendRequest (ClientSession session) timeout =
+sendRequest (ClientPendingRequest pending) timeout =
   Session.sendRequest
-    clientRequestSequenceNum
-    session
+    pending
     timeout
     Nothing -- clients always send requests to the leader

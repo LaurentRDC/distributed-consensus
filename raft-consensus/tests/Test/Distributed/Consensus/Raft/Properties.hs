@@ -25,7 +25,17 @@ import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import qualified Data.Set as Set
 import qualified Data.Text as Text
-import Distributed.Consensus.Raft (CommandResponse (..), EventContext (..), LogEntry (LogEntryMembershipChange), LogIndex, RaftTrace (..), SnapshotMetadata (SnapshotMetadata), Term)
+import Distributed.Consensus.Raft
+  ( Command (..),
+    CommandResponse (..),
+    EventContext (..),
+    LogEntry (..),
+    LogIndex,
+    RaftTrace (..),
+    SessionRegistrationResponse (..),
+    SnapshotMetadata (SnapshotMetadata),
+    Term,
+  )
 import Test.Distributed.Consensus.Raft.Scenario
   ( Scenario,
     clusterMembershipChangeCompleted,
@@ -35,6 +45,8 @@ import Test.Distributed.Consensus.Raft.Scenario
     joinClusterCommandReceived,
     leaveClusterCommandReceived,
     membershipSettled,
+    sessionRegistrationReceived,
+    sessionRegistrationResponded,
   )
 
 -- | Whether we expect the cluster to always respond, or not.
@@ -70,11 +82,13 @@ allProperties faultInjection =
           indexRelationshipProperty,
           monotonicallyIncreasingLastAppliedIndexProperty,
           monotonicallyIncreasingCommitIndexProperty,
+          clientRequestExecutedAtMostOnceProperty,
           singleConfigurationChangeInFlight
         ]
       noFaultProperties = case faultInjection of
         NoFaultInjection ->
           [ allAcceptedCommandReceiveResponseProperty,
+            allRequestedSessionRegistrationsReceiveResponseProperty,
             allAcceptedClusterMembershipRequestsResultInNewClusterConfiguration,
             allAdminRequestToJoinComplete,
             allAdminRequestToLeaveComplete
@@ -187,6 +201,40 @@ monotonicallyIncreasingCommitIndexProperty = go mempty <?> "Commit index not inc
             _ -> go acc
         )
 
+-- | Ensure that a request can only be applied to the state once.
+--
+-- Note that it can still be appended to the log more than once; idempotency is on
+-- the state machine application only.
+clientRequestExecutedAtMostOnceProperty :: Scenario entry node result state
+clientRequestExecutedAtMostOnceProperty = go mempty mempty <?> "A client request was executed more than once"
+  where
+    go !appended !applied =
+      step
+        ()
+        ( \case
+            LogEntryAppended _ term ix (LogEntryCommand (Command reqId _ _)) ->
+              go (Map.insert (term, ix) reqId appended) applied
+            LogEntryApplied _ term ix _ ->
+              case Map.lookup (term, ix) appended of
+                Nothing -> go appended applied
+                Just reqId -> case Map.lookup reqId applied of
+                  Nothing -> go appended (Map.insert reqId ix applied)
+                  Just firstAppliedIx -> do
+                    assert
+                      ( mconcat
+                          [ "Request ",
+                            Text.show reqId,
+                            " applied at log index ",
+                            Text.show firstAppliedIx,
+                            " and again at log index ",
+                            Text.show ix
+                          ]
+                      )
+                      (firstAppliedIx == ix)
+                    go appended applied
+            _ -> go appended applied
+        )
+
 -- | Ensure that every command that was acknowledged by the leader
 -- receives a response with the same request ID.
 allAcceptedCommandReceiveResponseProperty :: Scenario entry node result state
@@ -197,6 +245,17 @@ allAcceptedCommandReceiveResponseProperty = go
             commandResponded >>= \(_, CommandResponse _result' reqId') ->
               predicate $ \_ -> unless (reqId == reqId') Nothing
        in eventually thisCommandResponded <?> "Never received a response for " <> Text.show reqId
+
+-- | Ensure that every session registration that was acknowledged by the leader
+-- receives a response with the same request ID.
+allRequestedSessionRegistrationsReceiveResponseProperty :: Scenario entry node result state
+allRequestedSessionRegistrationsReceiveResponseProperty = go
+  where
+    go = void $ whenever sessionRegistrationReceived $ \(_, reqId, sessId) ->
+      let thisSessionRegistrationResponded =
+            sessionRegistrationResponded >>= \(_, SessionRegistrationResponse sessId' reqId') ->
+              predicate $ \_ -> unless (reqId == reqId' && sessId == sessId') Nothing
+       in eventually thisSessionRegistrationResponded <?> "Never received a response for session registration " <> Text.show reqId
 
 singleConfigurationChangeInFlight :: (Ord node) => Scenario entry node result state
 singleConfigurationChangeInFlight = go mempty <?> "A leader appended a configuration change while another was not completed"

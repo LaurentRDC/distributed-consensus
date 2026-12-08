@@ -24,13 +24,13 @@ import Distributed.Consensus.Raft
     AppendEntries (..),
     AppendEntriesResult (..),
     ClientRequestId (..),
+    ClientSessionState (..),
     ClusterConfiguration (..),
     ClusterMembershipError (..),
     ClusterMembershipRequest (..),
     ClusterMembershipResult (..),
     ClusterView (..),
     Command (..),
-    CommandResponse (..),
     InstallSnapshot (..),
     InstallSnapshotResult (..),
     LogEntry (..),
@@ -176,31 +176,35 @@ instance (Ord node, Serialise node) => Serialise (ClusterView node) where
   encode (ClusterView ix conf) = fields [encode ix, encode conf]
   decode = decodeFields 2 (ClusterView <$> decode <*> decode)
 
+instance (Serialise result) => Serialise (ClientSessionState result) where
+  encode (ClientSessionState lowest cache) = fields [encode lowest, encode cache]
+  decode = decodeFields 2 (ClientSessionState <$> decode <*> decode)
+
 instance Serialise SnapshotMetadata where
   encode m = fields [encode (smLastIncludedIndex m), encode (smLastIncludedTerm m)]
   decode = decodeFields 2 (SnapshotMetadata <$> decode <*> decode)
 
-instance (Ord node, Serialise node, Serialise state) => Serialise (Snapshot node state) where
-  encode s = fields [encode (sMetadata s), encode (sData s), encode (sCluster s)]
-  decode = decodeFields 3 (Snapshot <$> decode <*> decode <*> decode)
+instance (Ord node, Serialise node, Serialise result, Serialise state) => Serialise (Snapshot node result state) where
+  encode (Snapshot meta dat sessions cluster) = fields [encode meta, encode dat, encode sessions, encode cluster]
+  decode = decodeFields 4 (Snapshot <$> decode <*> decode <*> decode <*> decode)
 
 instance (Serialise entry) => Serialise (Command entry) where
-  encode (Command rid e) = fields [encode rid, encode e]
-  decode = decodeFields 2 (Command <$> decode <*> decode)
-
-instance (Serialise result) => Serialise (CommandResponse node result) where
-  encode (CommandResponse r rid) = fields [encode r, encode rid]
-  decode = decodeFields 2 (CommandResponse <$> decode <*> decode)
+  encode (Command rid outstandingSeq e) = fields [encode rid, encode outstandingSeq, encode e]
+  decode = decodeFields 3 (Command <$> decode <*> decode <*> decode)
 
 instance (Ord node, Serialise node, Serialise entry) => Serialise (LogEntry entry node) where
   encode = \case
     LogEntryCommand c -> variant 0 [encode c]
     LogEntryLeaderChange -> variant 1 []
     LogEntryMembershipChange c -> variant 2 [encode c]
+    LogEntrySessionRegistered reqId sessId -> variant 3 [encode reqId, encode sessId]
+    LogEntrySessionExpired sessId -> variant 4 [encode sessId]
   decode = decodeVariant $ \case
     0 -> LogEntryCommand <$> decode
     1 -> pure LogEntryLeaderChange
     2 -> LogEntryMembershipChange <$> decode
+    3 -> LogEntrySessionRegistered <$> decode <*> decode
+    4 -> LogEntrySessionExpired <$> decode
     t -> unknownTag t
 
 instance (Ord node, Serialise node, Serialise entry) => Serialise (AppendEntries entry node) where
@@ -232,7 +236,7 @@ instance (Serialise node) => Serialise (AppendEntriesResult node result) where
     decodeFields 6 $
       AppendEntriesResult <$> decode <*> decode <*> decode <*> decode <*> decode <*> decode
 
-instance (Ord node, Serialise node, Serialise state) => Serialise (InstallSnapshot node state) where
+instance (Ord node, Serialise node, Serialise result, Serialise state) => Serialise (InstallSnapshot node result state) where
   encode m = fields [encode (isLeaderTerm m), encode (isLeaderNode m), encode (isSnapshot m)]
   decode = decodeFields 3 (InstallSnapshot <$> decode <*> decode <*> decode)
 
@@ -281,7 +285,7 @@ instance (Serialise node) => Serialise (RequestVoteResult node) where
   encode m = fields [encode (rvrVoterNode m), encode (rvrVoterTerm m), encode (rvrVoteGranted m)]
   decode = decodeFields 3 (RequestVoteResult <$> decode <*> decode <*> decode)
 
-instance (Ord node, Serialise node, Serialise entry, Serialise state) => Serialise (RPC entry node state) where
+instance (Ord node, Serialise node, Serialise entry, Serialise result, Serialise state) => Serialise (RPC entry node result state) where
   encode = \case
     AE m -> variant 0 [encode m]
     IS m -> variant 1 [encode m]

@@ -17,13 +17,21 @@ import Distributed.Consensus.Raft.Messaging (Request (..), Response (..))
 import GHC.Generics (Generic)
 
 data AdminCommand node
-  = JoinCluster
+  = -- | Command that a node join a Raft cluster. This has no effect if the node
+    -- is already a member of the cluster.
+    JoinCluster
       -- | Target node
       node
-  | LeaveCluster
+  | -- | Command that a node leave the Raft cluster. Note that this node will
+    -- not shut down unless 'ShutDown' is also sent to it.
+    LeaveCluster
   | -- | Ask a node for the cluster configuration it has committed.
+    --
+    -- This is the only way for an admin to tell whether a 'JoinCluster' or
+    -- 'LeaveCluster' has actually taken effect.
     GetClusterConfiguration
-  | ShutDown
+  | -- | Request that a node shuts down.
+    ShutDown
   deriving (Eq, Show, Ord, Generic)
 
 instance (Binary node) => Binary (AdminCommand node)

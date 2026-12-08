@@ -1,4 +1,5 @@
 {-# LANGUAGE OverloadedRecordDot #-}
+{-# LANGUAGE RankNTypes #-}
 
 -- |
 -- Module:      $module
@@ -20,7 +21,7 @@
 -- Try to keep sessions open as long as possible -- ideally for the length
 -- of an admin's lifetime.
 --
--- Administrators create requests using 'leaveCluster', 'joinCluster', or other builders.
+-- Administrators create requests from an 'AdminCommand' using 'withRequest'.
 -- Requests are then sent using 'sendRequest'.
 module Distributed.Consensus.Raft.Admin
   ( -- * Interface
@@ -32,13 +33,9 @@ module Distributed.Consensus.Raft.Admin
     lowestUnacknowledgedSequenceNum,
     setLeader,
 
-    -- ** Creating commands
-    leaveCluster,
-    joinCluster,
-    getClusterConfiguration,
-    shutDown,
-
-    -- ** Sending commands
+    -- ** Requests
+    withRequest,
+    AdminPendingRequest,
     sendRequest,
     SessionError (..),
 
@@ -89,7 +86,6 @@ import Distributed.Consensus.Raft.Domain.Admin
     AdminRequest,
     AdminRequestId (..),
     AdminResponse,
-    adminRequestSequenceNum,
   )
 import Distributed.Consensus.Raft.Session
   ( Request (..),
@@ -108,7 +104,7 @@ import Distributed.Consensus.Raft.Timer (Microseconds)
 
 -- | Implementation of communication between an administrator and a cluster.
 --
--- Besides the requests you create with the builders in this module, a session
+-- Besides the requests you create with 'withRequest', a session
 -- sends requests with a 'Heartbeat' payload to the leader periodically.
 --
 -- See the @raft-consensus-distributed-process@ package for an example
@@ -158,16 +154,15 @@ adminToSessionImplementation adminImpl =
 -- The typical way you would use 'withSession' is like so:
 --
 -- @
--- 'withSession' self seeds impl $ \\session -> do
---     req <- 'shutDown' session
+-- 'withSession' self seeds impl $ \\session ->
+--     'withRequest' session 'ShutDown' $ \\req -> do
+--         let go = do
+--                 result <- 'sendRequest' req 1_000_000 (Just nodeToShutDown)
+--                 case result of
+--                     Left _ -> go
+--                     Right r -> pure r
 --
---     let go = do
---             result <- 'sendRequest' session 1_000_000 (Just nodeToShutDown) req
---             case result of
---                 Left _ -> go
---                 Right r -> pure r
---
---     go
+--         go
 -- @
 withSession ::
   ( MonadAsync m,
@@ -208,72 +203,46 @@ lowestUnacknowledgedSequenceNum (AdminSession session) = Session.lowestUnacknowl
 setLeader :: (MonadSTM m) => AdminSession node m -> node -> m ()
 setLeader (AdminSession session) = Session.setLeader session
 
--- | Create a request to run an administrative command.
+-- | An administrative request prior to a response.
+newtype AdminPendingRequest s node m
+  = AdminPendingRequest (Session.PendingRequest s AdminRequestId node (AdminCommand node) (AdminCommandResult node) m)
+
+-- | Create a request to run an administrative command, and run an action which
+-- may send it, possibly several times. The only useful thing you
+-- can do with an 'AdminPendingRequest' is to call 'sendRequest', but you have control
+-- over retrying.
 --
--- Creating a request does not send anything; use 'sendRequest'.
-newRequest ::
-  (MonadSTM m) =>
+-- @since 0.3.0.0
+withRequest ::
+  (MonadSTM m, MonadMask m) =>
   AdminSession node m ->
   AdminCommand node ->
-  m (AdminRequest node)
-newRequest (AdminSession session) command =
-  Session.newRequest session (RequestPayload command)
+  (forall s. AdminPendingRequest s node m -> m a) ->
+  m a
+withRequest (AdminSession session) command f =
+  Session.withRequest session (RequestPayload command) (f . AdminPendingRequest)
 
--- | Command that a node join a Raft cluster.
---
--- This has no effect if the node is already a member of the
--- cluster.
-joinCluster ::
-  (MonadSTM m) =>
-  AdminSession node m ->
-  -- | Leader of the cluster to join
-  node ->
-  m (AdminRequest node)
-joinCluster session = newRequest session . JoinCluster
-
--- | Command that a node leave the Raft cluster.
---
--- Note that this node will not shut down unless the 'shutDown'
--- command is also sent to it.
-leaveCluster :: (MonadSTM m) => AdminSession node m -> m (AdminRequest node)
-leaveCluster session = newRequest session LeaveCluster
-
--- | Ask a node for the cluster configuration it has committed.
---
--- This is the only way for an admin to tell whether a 'joinCluster' or
--- 'leaveCluster' has actually taken effect.
-getClusterConfiguration :: (MonadSTM m) => AdminSession node m -> m (AdminRequest node)
-getClusterConfiguration session = newRequest session GetClusterConfiguration
-
--- | Request that a node shuts down.
-shutDown :: (MonadSTM m) => AdminSession node m -> m (AdminRequest node)
-shutDown session = newRequest session ShutDown
-
--- | Send an administrative request to a Raft cluster, and wait for its result.
+-- | Send an administrative request to a Raft cluster once, and wait for its result.
 --
 -- If the target node is @Nothing@, the request follows redirects if the leader has changed.
 -- Retrying may continue until the timeout expires, according to the retry policy of 'AdminImplementation'.
 --
--- If the request times out, retrying should be performed by the admin, re-using
--- the same 'AdminRequest'.
+-- If the request times out, you may call 'sendRequest' again with the same request.
+-- Once a result is received, the request cannot be sent again.
 --
 -- Note that 'JoinInitiated' and 'LeaveInitiated' only mean that the change
--- was started; use 'getClusterConfiguration' to see whether it took effect.
+-- was started; send 'GetClusterConfiguration' to see whether it took effect.
 sendRequest ::
   (MonadTimer m, MonadMask m, Ord node) =>
-  AdminSession node m ->
+  AdminPendingRequest s node m ->
   -- | Maximum time to wait for a response.
   Microseconds ->
   -- | Node to command. If @Nothing@, the command is sent to
   -- the leader of the cluster
   Maybe node ->
-  AdminRequest node ->
   m
     ( Either
         SessionError
         (AdminCommandResult node)
     )
-sendRequest (AdminSession session) =
-  Session.sendRequest
-    adminRequestSequenceNum
-    session
+sendRequest (AdminPendingRequest pending) = Session.sendRequest pending

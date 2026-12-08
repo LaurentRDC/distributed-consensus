@@ -1,6 +1,7 @@
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE NumericUnderscores #-}
 {-# LANGUAGE OverloadedRecordDot #-}
+{-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE TupleSections #-}
 
 -- |
@@ -22,10 +23,9 @@ module Distributed.Consensus.Raft.Session
     lowestUnacknowledgedSequenceNum,
     setLeader,
 
-    -- ** Creating requests
-    newRequest,
-
-    -- ** Sending requests
+    -- ** Requests
+    withRequest,
+    PendingRequest,
     sendRequest,
     SessionError (..),
 
@@ -231,7 +231,7 @@ newRequest ::
   (MonadSTM m) =>
   Session id node request response m ->
   RequestPayload request ->
-  m (Request id node request)
+  m (SequenceNum, Request id node request)
 newRequest session payload = do
   (seqNum, oldestOutstanding) <- atomically $ do
     nextSeqNum <- stateTVar (nextSequenceNum session) (\n -> (n, succ n))
@@ -240,13 +240,15 @@ newRequest session payload = do
     unless isControlMessage $ modifyTVar' (outstanding session) (Set.insert nextSeqNum)
     (nextSeqNum,) <$> lowestUnacknowledgedSequenceNum session
 
-  pure $
-    Request
-      { requestId = session.channel.implementation.implMakeRequestId (sessionId session) seqNum,
-        requestOriginator = session.channel.node,
-        requestOldestOutstanding = oldestOutstanding,
-        requestPayload = payload
-      }
+  pure
+    ( seqNum,
+      Request
+        { requestId = session.channel.implementation.implMakeRequestId (sessionId session) seqNum,
+          requestOriginator = session.channel.node,
+          requestOldestOutstanding = oldestOutstanding,
+          requestPayload = payload
+        }
+    )
   where
     isControlMessage = isNothing (Messaging.request payload)
 
@@ -271,36 +273,85 @@ data UnexpectedResponse = UnexpectedResponse
 
 instance Exception UnexpectedResponse
 
--- | Send a request to a Raft cluster.
+-- | Thrown by 'sendRequest' when the 'PendingRequest' is no longer
+-- outstanding.
+--
+-- This exception is not exported because it should be
+-- unrecoverable; don't mess with the fabric of reality.
+data RequestReleased = RequestReleased
+  deriving (Eq, Show)
+
+instance Exception RequestReleased
+
+-- | A request that the cluster has not yet answered, and that can be retried.
+-- See 'withRequest'.
+data PendingRequest s id node request response m
+  = PendingRequest
+  { pendingSession :: Session id node request response m,
+    pendingSeqNum :: !SequenceNum,
+    pendingRequest :: Request id node request,
+    -- This is a bit weird, but the 'released' flag prevents someone
+    -- from forking a thread inside 'withRequest' and re-using
+    -- a pending request. This is admittedly incredibly paranoid, but
+    -- I don't want someone to be able to mis-use this.
+    pendingReleased :: !(TVar m Bool)
+  }
+
+-- | Create a request of type 'PendingRequest', and run an action with it. The only
+-- useful action is 'sendRequest', but you may choose to implement your own retry
+-- logic by calling 'sendRequest' multiple times.
+--
+-- To prevent requests being duplicated by the cluster, the 'PendingRequest' needs
+-- to be appropriately cleaned up when 'withRequest' returns.
+withRequest ::
+  (MonadSTM m, MonadMask m) =>
+  Session id node request response m ->
+  RequestPayload request ->
+  (forall s. PendingRequest s id node request response m -> m a) ->
+  m a
+withRequest session payload =
+  bracket acquire release
+  where
+    acquire = do
+      released <- newTVarIO False
+      (seqNum, req) <- newRequest session payload
+      pure $
+        PendingRequest
+          { pendingSession = session,
+            pendingSeqNum = seqNum,
+            pendingRequest = req,
+            pendingReleased = released
+          }
+
+release :: (MonadSTM m) => PendingRequest s id node request response m -> m ()
+release pending = atomically $ do
+  writeTVar pending.pendingReleased True
+  modifyTVar' pending.pendingSession.outstanding (Set.delete pending.pendingSeqNum)
+
+-- | Send a pending request to a Raft cluster.
 --
 -- This function follows redirects; if the leader has changed since
 -- the last request, 'sendRequest' will detect this and follow
 -- the redirect, until the timeout expires. Once a result is received,
--- the request is no longer outstanding.
---
--- It is perfectly safe, and encouraged, to send separate requests in
--- separate threads.
+-- the request is no longer outstanding, and cannot be sent again.
 sendRequest ::
   (MonadTimer m, MonadMask m, Ord id, Ord node) =>
-  (id -> Maybe SequenceNum) ->
-  Session id node request response m ->
+  PendingRequest s id node request response m ->
   -- | Maximum time to wait for a response.
   Microseconds ->
   -- | Destination. If @Nothing@, the request will
   -- be sent to the leader. Otherwise, send to the node directly.
   Maybe node ->
-  Request id node request ->
   m (Either SessionError response)
-sendRequest getSeqNum session timeout mContact req@(Request reqId _ _ _) =
-  exchange session.channel (pure (ExpiredSession (sessionId session))) timeout mContact req >>= \case
-    Right (_, ResponsePayload resp) -> Right resp <$ atomically acknowledge
+sendRequest pending timeout mContact = do
+  released <- readTVarIO pending.pendingReleased
+  when released $ throwIO RequestReleased
+
+  let session = pending.pendingSession
+  exchange session.channel (pure (ExpiredSession (sessionId session))) timeout mContact pending.pendingRequest >>= \case
+    Right (_, ResponsePayload resp) -> Right resp <$ release pending
     Right _ -> throwIO UnexpectedResponse
     Left err -> pure $ Left err
-  where
-    acknowledge =
-      traverse_
-        (modifyTVar' session.outstanding . Set.delete)
-        (getSeqNum reqId)
 
 heartbeat ::
   (MonadTimer m, MonadMask m, Ord id, Ord node) =>
@@ -309,7 +360,7 @@ heartbeat ::
   m (Either SessionError ())
 heartbeat session timeout =
   newRequest session Heartbeat
-    >>= exchange session.channel (pure (ExpiredSession (sessionId session))) timeout Nothing
+    >>= exchange session.channel (pure (ExpiredSession (sessionId session))) timeout Nothing . snd
     >>= \case
       -- Cluster view is updated in 'exchange'
       Right (_, HeartbeatEcho _newClusterView) -> pure $ Right ()
