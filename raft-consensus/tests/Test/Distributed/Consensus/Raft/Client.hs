@@ -66,6 +66,8 @@ checkLinearizability clientEvents =
         commandKey (Insert k _) = k
         commandKey (Delete k) = k
         commandKey (Get k) = k
+        commandKey (Incr k) = k
+
     -- TODO: extend model to accept events where there was no 'Result' (e.g. timeout),
     --       in which case the state of a particular key is considered 'unknown'.
     --
