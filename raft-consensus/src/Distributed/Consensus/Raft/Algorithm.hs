@@ -124,6 +124,7 @@ import Distributed.Consensus.Raft.Transformer
     yesVotes,
   )
 import qualified Distributed.Consensus.Raft.Transformer as Transformer
+import qualified Data.Sequence as Seq
 import Lens.Micro.Platform (at, filtered, traversed, use, view, (%=), (.=), (.~), (^.))
 
 server ::
@@ -248,7 +249,16 @@ handleEvent (EventIncomingClientRequest requests) = do
   queued <- lift (atomically go)
   handleClientRequest (NonEmpty.appendList requests (concatMap NonEmpty.toList queued))
 handleEvent (EventRPC (RV requestVote)) = handleRequestVote requestVote
-handleEvent (EventRPC (AE appendEntries)) = handleAppendEntries appendEntries
+handleEvent (EventRPC (AE appendEntries)) = do
+  -- In high-pressure scenarios, 'AppendEntries' RPCs may queue up, just like client
+  -- requests -- a perfect opportunity for batching!
+  queue <- view eventQueue
+  let go acc =
+        tryPeekTQueue queue >>= \case
+          Just (EventRPC (AE next)) | Just merged <- mergeAppendEntries acc next -> readTQueue queue *> go merged
+          _ -> pure acc
+
+  lift (atomically (go appendEntries)) >>= handleAppendEntries
 handleEvent (EventRPC (IS installSnapshot)) = handleInstallSnapshot installSnapshot
 handleEvent (EventRPC (CM clusterMembershipRequest)) = handleClusterMembershipRequest clusterMembershipRequest
 handleEvent (EventRPCResult (RVR requestVoteResult)) = handleRequestVoteResult requestVoteResult
@@ -304,6 +314,26 @@ handleClientRequest requests = do
         (NonEmpty.nonEmpty $ filter isNotReadOnly commands)
 
       broadcastForPendingReads
+
+mergeAppendEntries :: (Eq node) => AppendEntries entry node 
+  -> AppendEntries entry node -> Maybe (AppendEntries entry node)
+mergeAppendEntries first second
+  | first.aeLeaderTerm == second.aeLeaderTerm,
+    first.aeLeaderNode == second.aeLeaderNode,
+    second.aePreviousLogIndex == first.aePreviousLogIndex + fromIntegral (Seq.length first.aeEntries),
+    second.aePreviousLogTerm == lastTerm =
+      Just
+        second
+          { aePreviousLogIndex = first.aePreviousLogIndex,
+            aePreviousLogTerm = first.aePreviousLogTerm,
+            aeEntries = first.aeEntries <> second.aeEntries,
+            aeCommitIndex = max first.aeCommitIndex second.aeCommitIndex
+          }
+  | otherwise = Nothing
+  where
+    lastTerm = case Seq.viewr first.aeEntries of
+      Seq.EmptyR -> first.aePreviousLogTerm
+      _ Seq.:> (t, _) -> t
 
 handleAppendEntries ::
   ( Ord node,
