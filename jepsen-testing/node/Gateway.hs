@@ -2,8 +2,9 @@
 {-# LANGUAGE NumericUnderscores #-}
 
 -- | A line-oriented TCP gateway between Jepsen clients and the Raft cluster.
---
--- TODO: a servant-based networking interface for `raft-consensus`!
+-- This is required because session management falls squarely out of
+-- Jepsen's concern. Therefore, there needs to be an intermediary
+-- between Jepsen's control node and the cluster
 module Gateway (runGateway) where
 
 import Control.Concurrent (forkIO, killThread, threadDelay)
@@ -26,9 +27,10 @@ import Control.Distributed.Process
   )
 import Control.Distributed.Process.Node (LocalNode, runProcess)
 import qualified Control.Distributed.Process.Raft.Client as Client
-import Control.Exception (IOException, bracket, finally, try)
-import Control.Monad (forever, void)
+import Control.Exception (IOException, bracket, finally, onException, try)
+import Control.Monad (forever, void, when)
 import Control.Monad.IO.Class (liftIO)
+import Data.IORef (IORef, atomicWriteIORef, newIORef, readIORef)
 import Data.List.NonEmpty (NonEmpty)
 import Network.Socket
   ( AddrInfo (..),
@@ -58,80 +60,145 @@ import System.IO
   )
 import Text.Read (readMaybe)
 
-runGateway :: LocalNode -> NonEmpty NodeId -> String -> Process ()
-runGateway node cluster port = forever $ do
-  attempt <- spawnLocal (serveSession node cluster port)
-  ref <- monitor attempt
-  receiveWait
-    [ matchIf
-        (\(ProcessMonitorNotification ref' _ _) -> ref' == ref)
-        (\(ProcessMonitorNotification _ _ reason) -> liftIO $ hPutStrLn stderr ("gateway: session ended (" <> show reason <> "), reopening"))
-    ]
-  liftIO $ threadDelay 1_000_000
-
-serveSession :: LocalNode -> NonEmpty NodeId -> String -> Process ()
-serveSession node cluster port = do
-  expired <- liftIO newEmptyMVar
-  Client.withSession cluster $ \session ->
-    liftIO . withListener port (serveConnection node session expired) $
-      takeMVar expired
+data Live
+  = Live
+      Session
+      (MVar ()) -- expired
 
 type Session = Client.ClientSession Command NodeId Result Process
 
-withListener :: String -> (Handle -> IO ()) -> IO a -> IO a
-withListener port serve action = do
-  addr : _ <- getAddrInfo (Just defaultHints {addrFlags = [AI_PASSIVE], addrSocketType = Stream}) Nothing (Just port)
-  bracket (openSocket addr) close $ \sock -> do
-    setSocketOption sock ReuseAddr 1
-    bind sock (addrAddress addr)
-    listen sock 128
-    let acceptLoop = forever $ do
-          (conn, _) <- accept sock
-          h <- socketToHandle conn ReadWriteMode
-          hSetBuffering h LineBuffering
-          void $ forkIO (serve h `finally` hClose h)
-    bracket (forkIO acceptLoop) killThread (const action)
+runGateway :: LocalNode -> NonEmpty NodeId -> String -> Process ()
+runGateway node cluster port = liftIO $ do
+  current <- newIORef Nothing
+  bracket (startListener port (serveConnection node current)) id . const $
+    runProcess node . forever $ do
+      attempt <- spawnLocal (serveSession cluster current)
+      ref <- monitor attempt
+      receiveWait
+        [ matchIf
+            (\(ProcessMonitorNotification ref' _ _) -> ref' == ref)
+            (\(ProcessMonitorNotification _ _ reason) -> liftIO $ logLine ("session ended (" <> show reason <> "), reopening"))
+        ]
+      liftIO $ threadDelay 1_000_000
 
-serveConnection :: LocalNode -> Session -> MVar () -> Handle -> IO ()
-serveConnection node session expired h = loop
+serveSession :: NonEmpty NodeId -> IORef (Maybe Live) -> Process ()
+serveSession cluster current = do
+  expired <- liftIO newEmptyMVar
+  Client.withSession cluster $ \session -> liftIO $ do
+    logLine "session registered"
+    atomicWriteIORef current (Just (Live session expired))
+    takeMVar expired `finally` atomicWriteIORef current Nothing
+
+logLine :: String -> IO ()
+logLine = hPutStrLn stderr . ("gateway: " <>)
+
+startListener :: String -> (Handle -> IO ()) -> IO (IO ())
+startListener port serve = do
+  addr : _ <- getAddrInfo (Just defaultHints {addrFlags = [AI_PASSIVE], addrSocketType = Stream}) Nothing (Just port)
+  sock <- openSocket addr
+  ( do
+      setSocketOption sock ReuseAddr 1
+      bind sock (addrAddress addr)
+      listen sock 128
+    )
+    `onException` close sock
+  let acceptLoop = forever $ do
+        (conn, _) <- accept sock
+        h <- socketToHandle conn ReadWriteMode
+        hSetBuffering h LineBuffering
+        void $ forkIO (serve h `finally` hClose h)
+  acceptor <- forkIO acceptLoop
+  pure (killThread acceptor >> close sock)
+
+serveConnection :: LocalNode -> IORef (Maybe Live) -> Handle -> IO ()
+serveConnection node current h = loop
   where
     loop = do
       line <- try (hGetLine h) :: IO (Either IOException String)
       case line of
         Left _ -> pure () -- connection closed
         Right l -> do
-          reply <- handleLine node session expired l
-          sent <- try (hPutStrLn h reply) :: IO (Either IOException ())
+          reply <- handleLine node current l
+          sent <- try (hPutStrLn h (renderResponse reply)) :: IO (Either IOException ())
           case (sent, reply) of
             (Left _, _) -> pure ()
-            (_, "info expired-session") -> pure ()
+            (_, Info ExpiredSession) -> pure ()
             _ -> loop
 
-handleLine :: LocalNode -> Session -> MVar () -> String -> IO String
-handleLine node session expired line = case parse (words line) of
-  Nothing -> pure "error bad-request"
-  Just cmd -> do
-    result <- newEmptyMVar
-    runProcess node $
-      liftIO . putMVar result
-        =<< Client.withRequest session cmd (`Client.sendRequest` 2_000_000)
-    tryTakeMVar result >>= \case
-      Nothing -> pure "info internal-error"
-      Just outcome -> respond outcome
-  where
-    respond outcome = case outcome of
-      Right (Value (Just v)) -> pure ("ok " <> show v)
-      Right (Value Nothing) -> pure "ok nil"
-      Right Written -> pure "ok"
-      Right CompareAndSwapSuccess -> pure "ok"
-      Right CompareAndSwapFailed -> pure "fail"
-      Left Client.Timeout -> pure "info timeout"
-      Left Client.NoKnownLeader -> pure "info no-leader"
-      Left (Client.ExpiredSession _) -> do
-        void $ tryPutMVar expired ()
-        pure "info expired-session"
+handleLine :: LocalNode -> IORef (Maybe Live) -> String -> IO Response
+handleLine node current line = case parseRequest line of
+  Nothing -> pure BadRequest
+  Just cmd ->
+    readIORef current >>= \case
+      Nothing -> pure (Fail NoSession)
+      Just (Live session expired) -> do
+        result <- newEmptyMVar
+        runProcess node $
+          liftIO . putMVar result
+            =<< Client.withRequest session cmd (`Client.sendRequest` 2_000_000)
+        tryTakeMVar result >>= \case
+          Nothing -> pure (Info InternalError)
+          Just outcome -> do
+            let response = fromOutcome outcome
+            when (response == Info ExpiredSession) $
+              void (tryPutMVar expired ())
+            pure response
 
-    parse ["r", k] = ReadKey <$> readMaybe k
-    parse ["w", k, v] = WriteKey <$> readMaybe k <*> readMaybe v
-    parse ["cas", k, old, new] = CompareAndSwapKey <$> readMaybe k <*> readMaybe old <*> readMaybe new
-    parse _ = Nothing
+-- | Parsing input from Jepsen's control node. Expecting one of:
+--
+-- * @r KEY@
+-- * @w KEY VALUE@
+-- * @cas KEY EXPECTED NEW@
+parseRequest :: String -> Maybe Command
+parseRequest line = case words line of
+  ["r", k] -> ReadKey <$> readMaybe k
+  ["w", k, v] -> WriteKey <$> readMaybe k <*> readMaybe v
+  ["cas", k, old, new] -> CompareAndSwapKey <$> readMaybe k <*> readMaybe old <*> readMaybe new
+  _ -> Nothing
+
+data Response
+  = Ok Success
+  | Fail Failure
+  | Info Indeterminate
+  | BadRequest
+  deriving (Eq, Show)
+
+data Success
+  = Acknowledged
+  | ReadValue (Maybe Int)
+  deriving (Eq, Show)
+
+data Failure
+  = CompareMismatch
+  | NoSession
+  deriving (Eq, Show)
+
+data Indeterminate
+  = Timeout
+  | NoLeader
+  | ExpiredSession
+  | InternalError
+  deriving (Eq, Show)
+
+fromOutcome :: Either Client.SessionError Result -> Response
+fromOutcome = \case
+  Right (Value v) -> Ok (ReadValue v)
+  Right Written -> Ok Acknowledged
+  Right CompareAndSwapSuccess -> Ok Acknowledged
+  Right CompareAndSwapFailed -> Fail CompareMismatch
+  Left Client.Timeout -> Info Timeout
+  Left Client.NoKnownLeader -> Info NoLeader
+  Left (Client.ExpiredSession _) -> Info ExpiredSession
+
+renderResponse :: Response -> String
+renderResponse = \case
+  Ok Acknowledged -> "ok"
+  Ok (ReadValue Nothing) -> "ok nil"
+  Ok (ReadValue (Just v)) -> "ok " <> show v
+  Fail CompareMismatch -> "fail"
+  Fail NoSession -> "fail no-session"
+  Info Timeout -> "info timeout"
+  Info NoLeader -> "info no-leader"
+  Info ExpiredSession -> "info expired-session"
+  Info InternalError -> "info internal-error"
+  BadRequest -> "error bad-request"

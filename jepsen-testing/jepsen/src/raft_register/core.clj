@@ -1,10 +1,7 @@
 (ns raft-register.core
   "Jepsen test for the register service (see ../node).
 
-  Random reads, writes and compare-and-sets are issued against independent
-  registers, while a nemesis partitions the network, kills and pauses nodes. The
-  resulting history must be linearizable, and every node must serve requests
-  again once the cluster has been healed."
+  Random reads, writes and compare-and-swaps are issued against keys"
   (:require [clojure.string :as str]
             [clojure.tools.logging :refer [info]]
             [jepsen [checker :as checker]
@@ -84,20 +81,49 @@
 
 ;; Client ---------------------------------------------------------------------
 
+;; Modeling of requests and responses to/from the gateway.
+;; I miss sum types :(
+;;
+;;   {:request :read,  :key k}
+;;   {:request :write, :key k, :value v}
+;;   {:request :cas,   :key k, :expected a, :new b}
+;;
+;;   {:status :ok,    :reply :acknowledged}
+;;   {:status :ok,    :reply :read, :value v-or-nil}
+;;   {:status :fail,  :reason :compare-mismatch | :no-session}
+;;   {:status :info,  :reason :timeout | :no-leader | :expired-session | :internal-error}
+;;   {:status :error, :reason :bad-request}
+
+(defn request->line
+  [{:keys [request key value expected new]}]
+  (case request
+    :read  (str "r " key)
+    :write (str "w " key " " value)
+    :cas   (str "cas " key " " expected " " new)))
+
+(defn line->response
+  [line]
+  (let [[status detail] (str/split line #" ")]
+    (case status
+      "ok"    (cond (nil? detail)    {:status :ok, :reply :acknowledged}
+                    (= "nil" detail) {:status :ok, :reply :read, :value nil}
+                    :else            {:status :ok, :reply :read, :value (parse-long detail)})
+      "fail"  {:status :fail, :reason (if detail (keyword detail) :compare-mismatch)}
+      "info"  {:status :info, :reason (keyword detail)}
+      "error" {:status :error, :reason (keyword detail)})))
+
+;; Every request uses its own connection because then there's nothing to
+;; repair when a node was killed.
 (defn request!
-  "Sends one line to the gateway of a node, and returns the words of its reply.
-  Every request uses its own connection: that is cheap, and there is nothing to
-  repair when a node was killed in the meantime."
-  [node line]
+  [node request]
   (with-open [sock (Socket.)]
     (.connect sock (InetSocketAddress. ^String (name node) (int gateway-port)) 5000)
-    ;; The gateway gives up on a request after 2 s. Wait a bit longer than that.
+    ;; The gateway request timeout is 2 s. Wait a bit longer than that.
     (.setSoTimeout sock 5000)
     (let [out (PrintWriter. (.getOutputStream sock) true)
           in  (BufferedReader. (InputStreamReader. (.getInputStream sock)))]
-      (.println out ^String line)
-      (str/split (or (.readLine in) (throw (java.io.EOFException. "connection closed")))
-                 #" "))))
+      (.println out ^String (request->line request))
+      (line->response (or (.readLine in) (throw (java.io.EOFException. "connection closed")))))))
 
 (defrecord Client [node]
   client/Client
@@ -108,7 +134,7 @@
     ;; Wait for a leader to be elected, so that the test doesn't begin with a
     ;; flurry of failed operations.
     (loop [attempts 60]
-      (when-not (try (= "ok" (first (request! node "r -1")))
+      (when-not (try (= :ok (:status (request! node {:request :read, :key -1})))
                      (catch java.io.IOException _ false))
         (when (zero? attempts)
           (throw (ex-info "cluster did not become available" {:node node})))
@@ -120,21 +146,20 @@
           ;; A read changes nothing: if it fails, we can say so definitively.
           ;; A write that fails may or may not have happened.
           unknown (if (= :read (:f op)) :fail :info)
-          line    (case (:f op)
-                    :read  (str "r " k)
-                    :write (str "w " k " " v)
-                    :cas   (let [[old new] v] (str "cas " k " " old " " new)))]
+          request (case (:f op)
+                    :read  {:request :read, :key k}
+                    :write {:request :write, :key k, :value v}
+                    :cas   (let [[old new] v] {:request :cas, :key k, :expected old, :new new}))]
       (try
-        (let [[status detail] (request! node line)]
+        (let [{:keys [status value reason]} (request! node request)]
           (case status
-            "ok"   (assoc op :type :ok
-                          :value (if (= :read (:f op))
-                                   (independent/tuple k (when-not (= "nil" detail)
-                                                          (parse-long detail)))
-                                   (:value op)))
-            "fail" (assoc op :type :fail)
-            ;; "info REASON": the gateway doesn't know what happened
-            (assoc op :type unknown :error (keyword detail))))
+            :ok   (assoc op :type :ok
+                         :value (if (= :read (:f op))
+                                  (independent/tuple k value)
+                                  (:value op)))
+            :fail (cond-> (assoc op :type :fail)
+                    (not= :compare-mismatch reason) (assoc :error reason))
+            (assoc op :type unknown :error reason)))
         (catch ConnectException _
           ;; The request never left this machine. Don't spin on a node that is
           ;; down, or all of the operations of this thread are used up at once.
@@ -153,13 +178,11 @@
 (defn cas [_ _] {:type :invoke, :f :cas,   :value [(rand-int 5) (rand-int 5)]})
 
 (def final-read
-  "Read issued by every client thread once the cluster has been healed."
+  "Read issued by every client thread once the cluster has healed."
   {:type :invoke, :f :read, :value (independent/tuple 0 nil), :final? true})
 
 (defn recovery-checker
-  "Linearizability can't tell a cluster that is slow from one that is dead:
-  requests that fail are simply not in the history. After everything has been
-  healed, every node must be able to serve a read again."
+  "Check that after everything has been healed, every node can serve a read again."
   []
   (reify checker/Checker
     (check [_ test history _opts]
@@ -176,8 +199,6 @@
 ;; Nemesis --------------------------------------------------------------------
 
 (def faults
-  "Each fault that can be injected: how to inject it, and the operation that
-  heals it. The operations are understood by jepsen.nemesis.combined."
   {:partition [(fn [] {:type :info, :f :start-partition
                        :value (rand-nth [:one :majority :majorities-ring])})
                {:type :info, :f :stop-partition}]
@@ -189,9 +210,6 @@
                {:type :info, :f :resume, :value :all}]})
 
 (defn nemesis-schedule
-  "Endlessly: inject one of the enabled faults, wait, heal it, wait again.
-  (jepsen.nemesis.combined mixes injections and heals at random, which can leave
-  most of the cluster dead for the whole test.)"
   [enabled]
   (let [enabled (vec (filter faults enabled))]
     (when (seq enabled)
