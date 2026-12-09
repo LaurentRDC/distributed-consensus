@@ -177,8 +177,8 @@ instance (Ord node, Serialise node) => Serialise (ClusterView node) where
   decode = decodeFields 2 (ClusterView <$> decode <*> decode)
 
 instance (Serialise result) => Serialise (ClientSessionState result) where
-  encode (ClientSessionState nonce lowest cache) = fields [encode nonce, encode lowest, encode cache]
-  decode = decodeFields 3 (ClientSessionState <$> decode <*> decode <*> decode)
+  encode (ClientSessionState lowest cache) = fields [encode lowest, encode cache]
+  decode = decodeFields 2 (ClientSessionState <$> decode <*> decode)
 
 instance Serialise SnapshotMetadata where
   encode m = fields [encode (smLastIncludedIndex m), encode (smLastIncludedTerm m)]
@@ -197,13 +197,13 @@ instance (Ord node, Serialise node, Serialise entry) => Serialise (LogEntry entr
     LogEntryCommand c -> variant 0 [encode c]
     LogEntryLeaderChange -> variant 1 []
     LogEntryMembershipChange c -> variant 2 [encode c]
-    LogEntrySessionRegistered reqId nonce sessId -> variant 3 [encode reqId, encode nonce, encode sessId]
+    LogEntrySessionRegistered reqId sessId -> variant 3 [encode reqId, encode sessId]
     LogEntrySessionExpired sessId -> variant 4 [encode sessId]
   decode = decodeVariant $ \case
     0 -> LogEntryCommand <$> decode
     1 -> pure LogEntryLeaderChange
     2 -> LogEntryMembershipChange <$> decode
-    3 -> LogEntrySessionRegistered <$> decode <*> decode <*> decode
+    3 -> LogEntrySessionRegistered <$> decode <*> decode
     4 -> LogEntrySessionExpired <$> decode
     t -> unknownTag t
 

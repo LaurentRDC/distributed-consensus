@@ -42,7 +42,6 @@ import Data.Sequence (Seq)
 import Distributed.Consensus.Raft.Domain
   ( ClusterConfiguration (..),
     LogIndex,
-    Nonce,
     ReadOnlySequenceNum,
     SequenceNum,
     SessionId,
@@ -236,7 +235,7 @@ data LogEntry entry node
   = LogEntryCommand (Command entry)
   | LogEntryLeaderChange
   | LogEntryMembershipChange (ClusterConfiguration node)
-  | LogEntrySessionRegistered !ClientRequestId !Nonce !SessionId
+  | LogEntrySessionRegistered !ClientRequestId !SessionId
   | LogEntrySessionExpired !SessionId
   deriving (Eq, Show, Ord, Generic)
 
@@ -401,7 +400,7 @@ data RaftTrace entry node result state
     -- All Commands should have the same request ID
     CommandReceived (EventContext node) !ClientRequestId !SequenceNum entry
   | CommandResultResponded (EventContext node) (CommandResponse node result)
-  | SessionRegistrationReceived (EventContext node) !ClientRequestId !Nonce !SessionId
+  | SessionRegistrationReceived (EventContext node) !ClientRequestId !SessionId
   | SessionRegistrationResponded (EventContext node) !SessionRegistrationResponse
   | -- TODO: better traching of new joining/leaving cluster
     MembershipChangeInitiated (EventContext node)

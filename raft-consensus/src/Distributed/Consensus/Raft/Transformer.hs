@@ -95,9 +95,8 @@ import Distributed.Consensus.Raft.Domain
   ( ClusterConfiguration (..),
     ClusterView (ClusterView),
     LogIndex,
-    Nonce (..),
     Role (..),
-    SessionId (SessionId),
+    SessionId,
     Snapshot (..),
     SnapshotMetadata (..),
     StateMachineStep (..),
@@ -106,6 +105,7 @@ import Distributed.Consensus.Raft.Domain
     cssResponseCache,
     hasQuorum,
     newClientSessionState,
+    newSessionId,
   )
 import Distributed.Consensus.Raft.Domain.Admin (AdminResponse)
 import Distributed.Consensus.Raft.Domain.Client (ClientRequest, ClientRequestId (..), ClientResponse, clientRequestSessionId)
@@ -349,18 +349,23 @@ applyEntry
 applyEntry _entryTerm _entryIndex (LogEntryCommand (Command (ClientRegistrationId {}) _ _)) =
   -- This should be impossible!
   pure Nothing
-applyEntry _entryTerm _entryIndex (LogEntrySessionRegistered reqId nonce sessionId) = do
-  clientSessions %= Map.insert sessionId (newClientSessionState nonce)
-  st <- view sessionTimers
-  r <- use role
-  lift $ do
-    t <- newTimer
-    atomically (modifyTVar' st (Map.insert sessionId t))
-    -- Session timers should only be managed by leaders
-    when (r == Leader) $ resetTimer 60_000_000 t
+applyEntry _entryTerm _entryIndex (LogEntrySessionRegistered reqId sessionId) = do
+  -- Recall that there's a deterministic function between the client-supplied 'Nonce'
+  -- and 'SessionId'. Hence, we can check for a duplicate registered session by checking
+  -- for an existing 'SessionId'!
+  alreadyRegistered <- use clientSessions <&> Map.member sessionId
 
-  -- TODO: check that nonce doesn't already exist
-  trace (`ClientSessionRegistered` sessionId)
+  unless alreadyRegistered $ do
+    clientSessions %= Map.insert sessionId newClientSessionState
+    st <- view sessionTimers
+    r <- use role
+    lift $ do
+      t <- newTimer
+      atomically (modifyTVar' st (Map.insert sessionId t))
+      -- Session timers should only be managed by leaders
+      when (r == Leader) $ resetTimer 60_000_000 t
+
+    trace (`ClientSessionRegistered` sessionId)
   pure $ Just $ SRR (SessionRegistrationResponse sessionId reqId)
 applyEntry _entryTerm _entryIndex (LogEntrySessionExpired sessionId) = do
   evictSession sessionId
@@ -590,10 +595,10 @@ acceptClientRequests requests = do
   s <- self
   forMaybeM requests $ \(Request clientReqId clientId lowestOutstandingSeqNum payload) -> do
     case payload of
-      RegisterSession nonce@(Nonce hi lo) -> do
+      RegisterSession nonce -> do
         currentClientRequests %= Map.insert clientReqId clientId
-        let sessionId = SessionId hi lo -- TODO: generate at random from Nonce
-        pure $ Just $ LogEntrySessionRegistered clientReqId nonce sessionId
+        let sessionId = newSessionId nonce
+        pure $ Just $ LogEntrySessionRegistered clientReqId sessionId
       Heartbeat -> do
         for_ (clientRequestSessionId clientReqId) $ \sessionId -> do
           st <- view sessionTimers
@@ -610,7 +615,6 @@ acceptClientRequests requests = do
             )
         pure Nothing
       RequestPayload entry -> do
-        -- TODO: update session state
         case sm entry of
           -- Read-only requests don't go to the log, and so
           -- we need to persist more information about them.

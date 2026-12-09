@@ -22,6 +22,7 @@ as well as adapter packages meant to get you started quickly:
 | `raft-consensus-wal`                 | [![Release](https://img.shields.io/hackage/v/raft-consensus-wal.svg)](https://hackage.haskell.org/package/raft-consensus-wal)                                 |
 | `raft-consensus-distributed-process` | [![Release](https://img.shields.io/hackage/v/raft-consensus-distributed-process.svg)](https://hackage.haskell.org/package/raft-consensus-distributed-process) |
 | `raft-consensus-serialise-instances` | [![Release](https://img.shields.io/hackage/v/raft-consensus-serialise-instances.svg)](https://hackage.haskell.org/package/raft-consensus-serialise-instances) |
+
 ## Examples
 
 The `/examples` directory contains example programs that use the packages developed here. Again, see `just --list` for examples you can run.

@@ -144,7 +144,7 @@ commandResponded = predicate $ \case
 
 sessionRegistrationReceived :: Predicate (RaftTrace entry node result state) (EventContext node, ClientRequestId, SessionId)
 sessionRegistrationReceived = predicate $ \case
-  (SessionRegistrationReceived ctx reqId _ sessionId) -> Just (ctx, reqId, sessionId)
+  (SessionRegistrationReceived ctx reqId sessionId) -> Just (ctx, reqId, sessionId)
   _ -> Nothing
 
 sessionRegistrationResponded :: Predicate (RaftTrace entry node result state) (EventContext node, SessionRegistrationResponse)

@@ -14,13 +14,13 @@ module Distributed.Consensus.Raft.Domain
 
     -- * Sessions and sequences
     SessionId (..),
-    SequenceNum,
+    newSessionId,
     Nonce (..),
+    SequenceNum,
 
     -- ** Client session state
     ClientSessionState (..),
     newClientSessionState,
-    cssNonce,
     cssLowestOutstanding,
     cssResponseCache,
 
@@ -38,13 +38,14 @@ module Distributed.Consensus.Raft.Domain
 where
 
 import Data.Binary (Binary)
+import Data.Bits (xor)
 import Data.Map.Strict (Map)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Word (Word64)
 import GHC.Generics (Generic)
 import Lens.Micro.Platform (makeLenses)
-import System.Random (Uniform)
+import System.Random (Uniform, mkStdGen64, uniform)
 
 -- | Election term
 newtype Term = Term Word64
@@ -124,6 +125,13 @@ instance Binary SessionId
 
 instance Uniform SessionId
 
+-- | Generating a 'SessionId' from a 'Nonce'.
+--
+-- Note that since a client may register its session multiple times (e.g. by retrying),
+-- we /want/ a deterministic function here.
+newSessionId :: Nonce -> SessionId
+newSessionId (Nonce hi lo) = fst (uniform (mkStdGen64 (hi `xor` lo)))
+
 -- | Uniquely identifies a session registration between a cluster and a client or admin, globally.
 -- This value should be generated at random.
 data Nonce = Nonce Word64 Word64
@@ -141,16 +149,15 @@ newtype SequenceNum = SequenceNum Word64
 
 data ClientSessionState result
   = ClientSessionState
-  { _cssNonce :: !Nonce,
-    _cssLowestOutstanding :: !SequenceNum,
+  { _cssLowestOutstanding :: !SequenceNum,
     _cssResponseCache :: !(Map SequenceNum result)
   }
   deriving (Eq, Ord, Show, Generic)
 
 instance (Binary result) => Binary (ClientSessionState result)
 
-newClientSessionState :: Nonce -> ClientSessionState result
-newClientSessionState nonce = ClientSessionState nonce 0 mempty
+newClientSessionState :: ClientSessionState result
+newClientSessionState = ClientSessionState 0 mempty
 
 -- | Incrementing counter for each round of approval for a read-only query.
 newtype ReadOnlySequenceNum = ReadOnlySequenceNum Word64

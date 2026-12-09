@@ -322,8 +322,8 @@ handleClientRequest requests = do
       for_ entries $ \case
         LogEntryCommand (Command rid oldestOutstanding entry) ->
           trace (\ctx -> CommandReceived ctx rid oldestOutstanding entry)
-        LogEntrySessionRegistered rid nonce sessId ->
-          trace (\ctx -> SessionRegistrationReceived ctx rid nonce sessId)
+        LogEntrySessionRegistered rid sessId ->
+          trace (\ctx -> SessionRegistrationReceived ctx rid sessId)
         _ -> pure ()
 
       -- Special case: if this leader is the only node in the cluster,
@@ -791,9 +791,10 @@ handleClusterMembershipResult = \case
   ClusterMembershipLeaveResult (Left _) -> pure ()
 
 handleAdminRequest :: (MonadMVar m, MonadAsync m) => AdminRequest node -> RaftT entry node result state m ()
--- TODO: handle lowestOutstandingSeqNum
 handleAdminRequest (Request reqId adminId _lowestOutstandingSeqNum (RegisterSession (Nonce hi lo))) = do
   -- TODO: register session and generate a session ID
+  --       Currently, admins do not have non-idempotent request types,
+  --       so it doesn't have the same mechanism that clients do
   cv <- currentClusterView
   mLeader <- use currentLeader
   runSend (Transformer.sendAdminResponse adminId (Response reqId mLeader (SessionRegistered (SessionId hi lo) cv)))

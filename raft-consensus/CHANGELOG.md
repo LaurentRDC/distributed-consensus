@@ -2,6 +2,12 @@
 
 ## 0.3.0.0
 
+The major improvement in this release is that client requests are now automatically idempotent, with no added configuration
+needed.
+
+To support this, breaking changes were needed, including the way requests are managed client-side, and what data
+needs to be persisted by the cluster. See details below.
+
 ### Breaking changes
 
 * Added a session registration system for clients and admins. This means that calling `withSession` will first communicate
