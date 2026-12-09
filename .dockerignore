@@ -1,0 +1,8 @@
+# Keep the Docker build context small and the dependency cache stable
+.git
+**/dist-newstyle
+dist-profiling
+**/.distfs
+**/store
+**/.lein-*
+**/target

@@ -54,3 +54,29 @@ distfs-client *args:
 [group('example: dstm')]
 dstm-bank n="5":
     ./examples/distributed-stm/run-servers.sh {{n}}
+
+jepsen_compose := "docker compose --file jepsen-testing/docker-compose.yml"
+
+# Run the Jepsen test on cluster, e.g. `just jepsen --time-limit 120`
+[group('jepsen')]
+[positional-arguments]
+jepsen *args:
+    #!/bin/sh
+    set -eu
+    {{jepsen_compose}} build
+
+    trap '{{just_executable()}} --justfile "{{justfile()}}" jepsen-chown jepsen-clean > /dev/null 2>&1 || true' EXIT
+    {{jepsen_compose}} run --rm control test \
+        --nodes n1,n2,n3,n4,n5 \
+        --username root \
+        --ssh-private-key /keys/id_ed25519 \
+        --time-limit 60 \
+        "$@"
+
+[group('jepsen')]
+jepsen-chown:
+    {{jepsen_compose}} run --rm --no-deps --entrypoint chown control -R "$(id -u):$(id -g)" /jepsen/store
+
+[group('jepsen')]
+jepsen-clean:
+    {{jepsen_compose}} down --volumes --remove-orphans

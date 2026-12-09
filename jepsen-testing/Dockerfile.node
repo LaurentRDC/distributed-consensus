@@ -1,0 +1,40 @@
+FROM haskell:9.14-bookworm AS build
+
+WORKDIR /src
+
+COPY cabal.project ./
+COPY raft-consensus/raft-consensus.cabal raft-consensus/
+COPY raft-consensus-wal/raft-consensus-wal.cabal raft-consensus-wal/
+COPY raft-consensus-distributed-process/raft-consensus-distributed-process.cabal raft-consensus-distributed-process/
+COPY raft-consensus-serialise-instances/raft-consensus-serialise-instances.cabal raft-consensus-serialise-instances/
+COPY wal/wal.cabal wal/
+COPY linearizable/linearizable.cabal linearizable/
+COPY examples/distributed-filesystem/distfs.cabal examples/distributed-filesystem/
+COPY examples/distributed-stm/dstm.cabal examples/distributed-stm/
+COPY jepsen-testing/jepsen-testing.cabal jepsen-testing/
+
+# --keep-going is required because --only-dependencies will try
+# to build local dependencies as well. Don't worry about it
+RUN cabal update \
+ && (cabal build jepsen-testing:exe:register-node \
+      --only-dependencies --keep-going --disable-tests --disable-benchmarks || true)
+
+COPY . .
+
+RUN cabal build jepsen-testing:exe:register-node --disable-tests --disable-benchmarks \
+ && mkdir -p /out \
+ && cp "$(cabal list-bin jepsen-testing:exe:register-node)" /out/register-node
+
+
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      openssh-server openssh-client sudo iptables iproute2 dnsutils procps psmisc \
+      libgmp10 libffi8 \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY --from=build /out/register-node /opt/register/register-node
+COPY jepsen-testing/node-entrypoint.sh /usr/local/bin/node-entrypoint.sh
+
+ENTRYPOINT ["/usr/local/bin/node-entrypoint.sh"]

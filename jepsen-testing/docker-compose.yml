@@ -1,0 +1,47 @@
+# Use `just jepsen` rather than calling docker compose directly.
+name: raft-jepsen
+
+x-node: &node
+  image: raft-jepsen-node
+  build:
+    context: ..
+    dockerfile: jepsen-testing/Dockerfile.node
+  init: true
+  cap_add:
+    # Needed to partition the network
+    - NET_ADMIN
+  volumes:
+    - keys:/keys:ro
+  depends_on:
+    keygen:
+      condition: service_completed_successfully
+
+services:
+  keygen:
+    image: raft-jepsen-node
+    build:
+      context: ..
+      dockerfile: jepsen-testing/Dockerfile.node
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - '[ -f /keys/id_ed25519 ] || ssh-keygen -q -t ed25519 -N "" -f /keys/id_ed25519'
+    volumes:
+      - keys:/keys
+
+  n1: { <<: *node, hostname: n1 }
+  n2: { <<: *node, hostname: n2 }
+  n3: { <<: *node, hostname: n3 }
+  n4: { <<: *node, hostname: n4 }
+  n5: { <<: *node, hostname: n5 }
+
+  control:
+    build:
+      context: .
+      dockerfile: Dockerfile.control
+    depends_on: [n1, n2, n3, n4, n5]
+    volumes:
+      - keys:/keys:ro
+      - ./store:/jepsen/store
+
+volumes:
+  keys:

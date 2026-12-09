@@ -193,15 +193,15 @@ jobs:
     steps:
     - uses: actions/checkout@v4
 
-    # Note that we do not check example packages because they are not meant to be released
+    # Note that we do not check example packages, nor jepsen-testing, because they are not meant to be released
     - name: Check packages for common mistakes
       run: |
-          # Find each *.cabal file, print out their parent directory, ignore cabal files in the `examples` directory,
+          # Find each *.cabal file, print out their parent directory, ignore cabal files in the `examples` and `jepsen-testing` directories,
           # and remote the prefix `./`
           #
           # Since packages are stored in directories with matching names, this gnarly bash command
           # effectively lists all package
-          for pkg in $(find . -type f -name '*.cabal' -printf '%h\n' | sort -u | grep -v '^./examples/' | sed 's|^\./||')
+          for pkg in $(find . -type f -name '*.cabal' -printf '%h\n' | sort -u | grep -v '^./examples/' | grep -v '^./jepsen-testing$' | sed 's|^\./||')
           do
               cd $pkg
               echo "Checking $pkg"
@@ -209,10 +209,16 @@ jobs:
               cd $GITHUB_WORKSPACE
           done
 
+  # This re-uses the Jepsen nightly workflow, although the runtime is shorter
+  # See 'workflow_dispatch' section in jepsen.yaml
+  jepsen:
+    uses: ./.github/workflows/jepsen.yaml
+
   release-artifacts:
     needs:
       - test
       - cabal-check
+      - jepsen
 
     runs-on: ubuntu-24.04
 
