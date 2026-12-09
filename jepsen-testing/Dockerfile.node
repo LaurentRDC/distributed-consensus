@@ -1,3 +1,20 @@
+# LazyFS is a way to simulate a filesystem that loses non-durable
+# writes while still testing inside a Docker container
+FROM debian:bookworm-slim AS lazyfs
+
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      g++ cmake make pkg-config libfuse3-dev git ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+
+# Commit of the 0.3.0 tag is 9c5685e828da8b5d113d2f9134f6671e481d7162
+RUN git clone https://github.com/dsrhaslab/lazyfs.git /opt/jepsen/lazyfs \
+ && cd /opt/jepsen/lazyfs \
+ && git checkout 9c5685e828da8b5d113d2f9134f6671e481d7162 \
+ && (cd libs/libpcache && ./build.sh) \
+ && (cd lazyfs && ./build.sh)
+
+
 FROM haskell:9.14-bookworm AS build
 
 WORKDIR /src
@@ -30,10 +47,11 @@ FROM debian:bookworm-slim
 
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      openssh-server openssh-client sudo iptables iproute2 dnsutils procps psmisc \
+      openssh-server openssh-client sudo iptables iproute2 dnsutils procps psmisc fuse3 \
       libgmp10 libffi8 \
  && rm -rf /var/lib/apt/lists/*
 
+COPY --from=lazyfs /opt/jepsen/lazyfs /opt/jepsen/lazyfs
 COPY --from=build /out/register-node /opt/register/register-node
 COPY jepsen-testing/node-entrypoint.sh /usr/local/bin/node-entrypoint.sh
 

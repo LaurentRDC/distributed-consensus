@@ -15,6 +15,7 @@
                     [tests :as tests]]
             [jepsen.checker.timeline :as timeline]
             [jepsen.control.util :as cu]
+            [jepsen.lazyfs :as lazyfs] ;; testing file durability >:D
             [jepsen.nemesis.combined :as nc]
             [knossos.model :as model])
   (:import (java.io BufferedReader InputStreamReader PrintWriter)
@@ -35,6 +36,7 @@
 (def binary "/opt/register/register-node")
 (def logfile "/var/log/register-node.log")
 (def pidfile "/var/run/register-node.pid")
+(def lazy (lazyfs/lazyfs (str dir "/data")))
 
 (defn db
   "Starts, kills and pauses the register service on a node."
@@ -44,11 +46,15 @@
     (setup! [this test node]
       (info node "starting register-node")
       (c/su (c/exec :mkdir :-p dir))
+      (lazyfs/mount! lazy)
       (db/start! this test node))
 
     (teardown! [this test node]
       (info node "tearing down register-node")
       (db/kill! this test node)
+      ;; Not lazyfs/umount!, which doesn't seem to work in CI
+      (when (lazyfs/mounted? lazy)
+        (c/su (c/exec :umount :-l (:dir lazy))))
       (c/su (c/exec :rm :-rf dir logfile)))
 
     db/Process
@@ -66,7 +72,10 @@
                       (remove #{node} (:nodes test))))))
 
     (kill! [_ test node]
-      (c/su (cu/stop-daemon! binary pidfile)))
+      (c/su (cu/stop-daemon! binary pidfile))
+      ;; Every kill is a power loss. (Not mounted yet when tearing down.)
+      (when (lazyfs/mounted? lazy)
+        (lazyfs/lose-unfsynced-writes! lazy)))
 
     db/Pause
     (pause! [_ test node]
@@ -125,6 +134,10 @@
       (.println out ^String (request->line request))
       (line->response (or (.readLine in) (throw (java.io.EOFException. "connection closed")))))))
 
+(def highest-key
+  "The highest register used so far"
+  (atom 0))
+
 (defrecord Client [node]
   client/Client
   (open! [this test node]
@@ -150,12 +163,14 @@
                     :read  {:request :read, :key k}
                     :write {:request :write, :key k, :value v}
                     :cas   (let [[old new] v] {:request :cas, :key k, :expected old, :new new}))]
+      (swap! highest-key max k)
       (try
         (let [{:keys [status value reason]} (request! node request)]
           (case status
             :ok   (assoc op :type :ok
                          :value (if (= :read (:f op))
-                                  (independent/tuple k value)
+                                  ;; :absent instead of nil because Knossos accepts a read of nil for some reason
+                                  (independent/tuple k (or value :absent))
                                   (:value op)))
             :fail (cond-> (assoc op :type :fail)
                     (not= :compare-mismatch reason) (assoc :error reason))
@@ -180,6 +195,14 @@
 (def final-read
   "Read issued by every client thread once the cluster has healed."
   {:type :invoke, :f :read, :value (independent/tuple 0 nil), :final? true})
+
+(defn read-back
+  []
+  (let [asked (atom false)]
+    (fn []
+      (when (compare-and-set! asked false true)
+        (map (fn [k] {:type :invoke, :f :read, :value (independent/tuple k nil)})
+             (range (inc @highest-key)))))))
 
 (defn recovery-checker
   "Check that after everything has been healed, every node can serve a read again."
@@ -248,7 +271,7 @@
                          :linear     (independent/checker
                                       (checker/compose
                                        {:linearizable (checker/linearizable
-                                                       {:model     (model/cas-register)
+                                                       {:model     (model/cas-register :absent)
                                                         :algorithm :wgl})
                                         :timeline     (timeline/html)}))})
             :generator (gen/phases
@@ -268,7 +291,10 @@
                          30
                          (gen/clients
                           (gen/each-thread
-                           (gen/until-ok (gen/delay 1 (gen/repeat final-read)))))))})))
+                           (gen/until-ok (gen/delay 1 (gen/repeat final-read))))))
+                        (gen/log "Reading back every register")
+                        ;; We use read-back to notice data losses
+                        (gen/time-limit 30 (gen/clients (read-back))))})))
 
 (def cli-opts
   [[nil "--faults FAULTS" "Faults to inject, among partition, kill and pause"
