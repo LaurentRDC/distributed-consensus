@@ -3,6 +3,7 @@
 ## 0.2.0.0
 
 * Support for `raft-consensus-0.3`
+* Fixed a decoding issue whereby a crash could lead the commit index and term unreadable, causing a crash-loop.
 
 ## 0.1.1.0
 

@@ -18,13 +18,15 @@ module Distributed.Consensus.Raft.WAL
   )
 where
 
-import Control.Exception (SomeException, try)
+import Control.Exception (SomeException, evaluate, try)
 import Control.Monad (when)
 import Control.Monad.Catch (MonadMask)
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.Binary (Binary)
 import qualified Data.Binary as Binary
 import Data.Binary.Get (runGetOrFail)
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString.Lazy as BSL
 import Data.Foldable (traverse_)
 import Data.Functor ((<&>))
@@ -38,7 +40,7 @@ import qualified System.File.OsPath as IO
 import System.IO (IOMode (..))
 import qualified System.IO.File.Durable as Durable
 import System.IO.WAL (WALCodec (..), WALConfig (..), activeSegment, append, appendMany, binaryWALCodec, replaySegment, rotate, withWriteAheadLog)
-import System.OsPath (OsPath, unsafeEncodeUtf, (</>))
+import System.OsPath (OsPath, decodeFS, unsafeEncodeUtf, (</>))
 import qualified System.OsPath as OsPath
 
 data RaftRecord entry node result state
@@ -145,11 +147,24 @@ withPersistence dir codec f = do
     voteFile term = dir </> unsafeEncodeUtf "vote" <> OsPath.unsafeEncodeUtf (show (toInteger term))
     commitIndexFile = dir </> unsafeEncodeUtf "commit_index"
 
-    readTermFromFile _node = liftIO $ try (IO.readFile termFile) >>= either (\(_ :: SomeException) -> pure 0) (pure . Binary.decode)
+    -- Note that it's important to decode inside the `try`, with `evaluate`, since otherwise
+    -- a torn file might fail to be decoded.
+    --
+    -- BS.readFile is required to read the entire file strictly. Otherwise, subsequent writes might
+    -- fail due to resource contention
+    readSafe :: (Binary a) => OsPath -> IO (Either SomeException a)
+    readSafe fp = try (decodeFS fp >>= BS.readFile >>= evaluate . Binary.decode . BL.fromStrict)
+
+    readTermFromFile _node =
+      liftIO $
+        readSafe termFile >>= either (\(_ :: SomeException) -> pure 0) pure
 
     writeTermToFile _node = writeDurably termFile
 
-    readCommitIndexFromFile _node = liftIO $ try (IO.readFile commitIndexFile) >>= either (\(_ :: SomeException) -> pure 0) (pure . Binary.decode)
+    readCommitIndexFromFile _node =
+      liftIO $
+        readSafe commitIndexFile
+          >>= either (\(_ :: SomeException) -> pure 0) pure
     -- Recall that the commit index doesn't need to be persisted durably like other parts of the
     -- Raft state. By using 'writeFile' instead of something more durable, we considerably increase the
     -- throughput of a Raft cluster (at least 2x on my laptop)
