@@ -13,7 +13,7 @@ jobs:
 
   endurance:
     runs-on: 'ubuntu-latest'
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       GHC_VERSION: '9.14'
       DURATION: ${{ inputs.duration || '43200' }} # 43200 seconds = 12 hours
