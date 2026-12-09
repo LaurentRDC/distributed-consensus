@@ -29,9 +29,18 @@ The `/examples` directory contains example programs that use the packages develo
 
 Do you want to contribute an example? Great! See the contributing guide below.
 
+## Testing
+
+Don't trust software. Trust distributed systems software even less!
+
+Two types of testing are used in this project to ensure system integrity in the face of calamity:
+
+* Deterministic simulation testing, especially for the `raft-consensus` logic
+* Black-box fault-injection testing via the excellent suite of tools over at [Jepsen](https://github.com/jepsen-io)
+
 ## Development
 
-This project can be built with `cabal`:
+This project can be built with [`cabal`](https://www.haskell.org/cabal/):
 
 ```sh
 $ cabal build all

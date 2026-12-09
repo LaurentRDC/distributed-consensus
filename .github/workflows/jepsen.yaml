@@ -1,0 +1,76 @@
+name: Jepsen
+
+on:
+  workflow_call:
+    # Short run for pull requests and commits to master
+    inputs:
+      time-limit:
+        description: "Seconds of testing (excluding setup and recovery)"
+        type: string
+        default: '60'
+  schedule:
+    # Longer run (see the default time limit below)
+    - cron: '0 5 * * *'
+  workflow_dispatch:
+    inputs:
+      time-limit:
+        description: "Seconds of testing (excluding setup and recovery)"
+        required: false
+        default: '60'
+
+jobs:
+  jepsen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      TIME_LIMIT: ${{ inputs.time-limit || (github.event_name == 'schedule' && '300') || '60' }}
+      FAULTS: ${{ inputs.faults || 'partition,kill,pause' }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: extractions/setup-just@v3
+
+      - name: Set up BuildKit
+        run: docker buildx create --use --driver docker-container
+
+      - uses: actions/cache/restore@v4
+        id: cache
+        with:
+          path: /tmp/jepsen-buildx-cache
+          key: jepsen-buildx-${{ hashFiles('cabal.project', '**/*.cabal', 'jepsen-testing/Dockerfile.*', 'jepsen-testing/jepsen/project.clj') }}
+
+      - name: Build images
+        run: |
+          docker buildx build --load --tag raft-jepsen-node \
+            --file jepsen-testing/Dockerfile.node \
+            --cache-from type=local,src=/tmp/jepsen-buildx-cache/node \
+            --cache-to type=local,dest=/tmp/jepsen-buildx-cache/node,mode=max .
+          docker buildx build --load --tag raft-jepsen-control \
+            --file jepsen-testing/Dockerfile.control \
+            --cache-from type=local,src=/tmp/jepsen-buildx-cache/control \
+            --cache-to type=local,dest=/tmp/jepsen-buildx-cache/control,mode=max jepsen-testing
+
+      
+      - uses: actions/cache/save@v4
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: /tmp/jepsen-buildx-cache
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      - name: Run Jepsen
+        run: just jepsen --time-limit "$TIME_LIMIT" --faults "partition,kill,pause"
+
+      # Jepsen's result directories are named after the time of the test, which contains colons. 
+      # Github Actions doesn't like that so much! Hence the tarball.
+      - name: Archive results
+        if: always()
+        run: tar -czf jepsen-store.tar.gz -C jepsen-testing store
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jepsen-store
+          path: jepsen-store.tar.gz
+          retention-days: 14

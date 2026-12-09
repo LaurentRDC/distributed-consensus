@@ -5,6 +5,7 @@ packages: raft-consensus/raft-consensus.cabal
           raft-consensus-serialise-instances/raft-consensus-serialise-instances.cabal
           examples/distributed-filesystem/distfs.cabal
           examples/distributed-stm/dstm.cabal
+          jepsen-testing/jepsen-testing.cabal
           linearizable/linearizable.cabal
 
 -- Needed until serialise sees a new release

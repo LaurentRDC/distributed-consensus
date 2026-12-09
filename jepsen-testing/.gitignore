@@ -1,0 +1,4 @@
+# Jepsen results, and Leiningen build output
+store/
+jepsen/target/
+jepsen/.lein-*
