@@ -14,6 +14,27 @@
 -- License:     BSD 3-Clause
 --
 -- This module implements write-ahead logs, for durable, append-only persistence to disk.
+--
+-- === How to use @wal@ efficiently
+--
+-- Here's the bad news: calling 'append' is slow, because it forces the operating system to truly, completely write to
+-- disk, which is not true of using e.g. 'appendFile'. For reference, calling 'append' / 'appendMany' on most systems
+-- should take at least 1 millisecond -- that's the cost of durability!
+--
+-- Therefore, the key to using @wal@ efficiently is to call 'append' the fewest number of times. Prefer 'appendMany'
+-- if you can; calling 'appendMany' with 100 log records to append may take the same amount of time as calling
+-- 'append' 100 times.
+--
+-- Another way to improve performance is to call 'append'/'appendMany' from multiple threads. This is because
+-- 'encodeEntry' is called in the thread where 'append'/'appendMany' is called, whereas IO happens in a separate
+-- writer thread that is started with 'withWriteAheadLog'. Therefore, throughput for calling 'append'/'appendMany'
+-- from @N@ threads should be roughly @N@ times higher, until 'encodeEntry' execution time reaches a fraction of
+-- 'append'/'appendMany' execution time.
+--
+-- Beyond writing from multiple threads, the next place to squeeze performance is in the 'WALCodec' you use. The
+-- one that is provided with @wal@ by default, 'binaryWALCodec', is not necessarily the most performant, but it is
+-- convenient. You might prefer to created your own 'WALCodec' from the building blocks provided by other packages,
+-- such as <https://hackage.haskell.org/package/serialise serialise>.
 module System.IO.WAL
   ( -- * Write-ahead log
     withWriteAheadLog,
