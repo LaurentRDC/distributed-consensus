@@ -1,7 +1,7 @@
 cabal-version:      3.4
 name:               raft-consensus-serialise-instances
 -- Matching the major version of the supported 'raft-consensus'
-version:            0.3.0.0
+version:            0.3.0.1
 synopsis:           Serialise instances for the raft-consensus library
 -- description:
 homepage:           https://github.com/LaurentRDC/distributed-consensus
@@ -38,7 +38,7 @@ library
     default-language: Haskell2010
     build-depends:    base >= 4.18 && <4.23
                     , raft-consensus ^>=0.3
-                    , serialise ^>=0.2
+                    , serialise >=0.2 && <0.4
 
 -- The following "test suite" only exists to ensure that all types
 -- required to implement a server and clients are exported.
@@ -58,7 +58,7 @@ test-suite rcsi-interface-test
                     , bytestring
                     , raft-consensus
                     , raft-consensus-serialise-instances
-                    , serialise ^>=0.2
+                    , serialise
 test-suite rcsi-roundtrip-test
     import:           warnings
     default-language: Haskell2010
@@ -71,6 +71,6 @@ test-suite rcsi-roundtrip-test
                     , QuickCheck
                     , raft-consensus
                     , raft-consensus-serialise-instances
-                    , serialise ^>=0.2
+                    , serialise
                     , tasty ^>=1.5
                     , tasty-quickcheck ^>=0.11

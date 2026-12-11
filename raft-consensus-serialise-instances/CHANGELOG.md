@@ -1,5 +1,9 @@
 # Revision history for raft-consensus-serialise-instances
 
+## 0.3.0.1
+
+* Support for `serialise-0.3`
+
 ## 0.3.0.0
 
 * Support for `raft-consensus-0.3.0.0`, which adds serialisation for new types including `Nonce`.

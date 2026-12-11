@@ -8,11 +8,6 @@ packages: raft-consensus/raft-consensus.cabal
           jepsen-testing/jepsen-testing.cabal
           linearizable/linearizable.cabal
 
--- Needed until serialise sees a new release
--- https://github.com/well-typed/cborg/issues/386
-allow-newer: cborg:base
-           , serialise:base
-
 program-options
     ghc-options: +RTS -A64m -RTS
 
