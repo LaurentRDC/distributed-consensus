@@ -1,0 +1,71 @@
+{-# LANGUAGE DataKinds #-}
+{-# LANGUAGE ImportQualifiedPost #-}
+
+module Network.GRPC.Raft.Client
+  ( -- * Interface
+    withSession,
+    ClientSession,
+    Node (..),
+
+    -- ** Session information
+    Generic.sessionId,
+    Generic.lowestUnacknowledgedSequenceNum,
+    Generic.setLeader,
+
+    -- ** Requests
+    withRequest,
+    ClientPendingRequest,
+    sendRequest,
+    SessionError (..),
+
+    -- * Other exports
+    Microseconds,
+  )
+where
+
+import Control.Concurrent.STM (atomically, newTBQueueIO)
+import Control.Concurrent.STM.TQueue (newTQueueIO, readTQueue, writeTQueue)
+import Data.List.NonEmpty (NonEmpty)
+import Distributed.Consensus.Raft (ClientRequest, ClientResponse)
+import Distributed.Consensus.Raft.Client
+  ( ClientImplementation (..),
+    ClientPendingRequest,
+    ClientSession,
+    Microseconds,
+    SessionError,
+    sendRequest,
+    withRequest,
+  )
+import Distributed.Consensus.Raft.Client qualified as Generic
+import Network.GRPC.Raft.Common (Node (..), Protobuf, anonymousNode, deliverTo, enqueue, sendLoop, withPeers)
+
+-- | Open a session with a cluster.
+withSession ::
+  (Protobuf (ClientRequest entry Node), Protobuf (ClientResponse Node result)) =>
+  -- | Certificates which the certificates of the cluster must chain to.
+  FilePath ->
+  -- | Initial server seed list
+  NonEmpty Node ->
+  (ClientSession entry Node result IO -> IO a) ->
+  IO a
+withSession trusted peers f = do
+  responses <- newTQueueIO
+  self <- anonymousNode <$> Generic.randomNonce
+  withPeers
+    trusted
+    (newTBQueueIO 1024)
+    (\requests conn -> sendLoop @"client-request" conn False requests (Just (deliverTo (writeTQueue responses))))
+    $ \requestsTo ->
+      let impl =
+            ClientImplementation
+              { sendClientRequest = \to request -> requestsTo to >>= \requests -> enqueue requests request,
+                receiveClientResponse = atomically $ readTQueue responses,
+                generateClientNonce = Generic.randomNonce,
+                -- TODO: configuration
+                clientRetryPolicy = Generic.defaultRetryPolicy
+              }
+       in Generic.withSession
+            self
+            peers
+            impl
+            f

@@ -1,0 +1,287 @@
+syntax = "proto3";
+
+// The Raft messages of raft-consensus, for a state machine whose entries are `Operation`s, whose
+// results are counters, and whose state is `Sequences`. Messages carry no service definition: they
+// are exchanged by raft-consensus-grapesy.
+package sequencer;
+
+message Unit {}
+
+message Uint128 {
+  uint64 hi = 1;
+  uint64 lo = 2;
+}
+
+message Node {
+  string host = 1;
+  uint32 port = 2;
+}
+
+message NodeSet {
+  repeated Node nodes = 1;
+}
+
+// The state machine
+
+message Sequences {
+  map<string, uint64> counters = 1;
+}
+
+message Operation {
+  oneof kind {
+    string next = 1;
+    string peek = 2;
+  }
+}
+
+// Cluster
+
+message JointConfiguration {
+  NodeSet first = 1;
+  NodeSet second = 2;
+}
+
+message ClusterConfiguration {
+  oneof kind {
+    NodeSet simple = 1;
+    JointConfiguration joint = 2;
+  }
+}
+
+message ClusterView {
+  uint64 log_index = 1;
+  ClusterConfiguration configuration = 2;
+}
+
+// Requests are identified by a session and sequence number, or by the nonce which registers a session
+message SessionRequest {
+  Uint128 session_id = 1;
+  uint64 sequence_num = 2;
+}
+
+message RequestId {
+  oneof kind {
+    SessionRequest session = 1;
+    Uint128 registration = 2;
+  }
+}
+
+// Log
+
+message Command {
+  RequestId request_id = 1;
+  uint64 lowest_outstanding = 2;
+  Operation operation = 3;
+}
+
+message SessionRegistration {
+  RequestId request_id = 1;
+  Uint128 session_id = 2;
+}
+
+message LogEntry {
+  oneof kind {
+    Command command = 1;
+    Unit leader_change = 2;
+    ClusterConfiguration membership_change = 3;
+    SessionRegistration session_registration = 4;
+    Uint128 session_expired = 5;
+  }
+}
+
+message TermEntry {
+  uint64 term = 1;
+  LogEntry entry = 2;
+}
+
+// Snapshots
+
+message SnapshotMetadata {
+  uint64 last_included_index = 1;
+  uint64 last_included_term = 2;
+}
+
+message ClientSession {
+  uint64 lowest_outstanding = 1;
+  // Sequence number to counter
+  map<uint64, uint64> response_cache = 2;
+}
+
+message SessionCacheEntry {
+  Uint128 session_id = 1;
+  ClientSession session = 2;
+}
+
+message Snapshot {
+  SnapshotMetadata metadata = 1;
+  Sequences state = 2;
+  repeated SessionCacheEntry session_cache = 3;
+  ClusterConfiguration cluster = 4;
+}
+
+// RPCs between cluster members
+
+message AppendEntries {
+  uint64 leader_term = 1;
+  Node leader = 2;
+  uint64 previous_log_index = 3;
+  uint64 previous_log_term = 4;
+  repeated TermEntry entries = 5;
+  uint64 commit_index = 6;
+  uint64 read_only_seq_num = 7;
+}
+
+message AppendEntriesResult {
+  uint64 current_term = 1;
+  Node node = 2;
+  bool match = 3;
+  uint64 new_entry_log_index = 4;
+  uint64 previous_log_index = 5;
+  uint64 read_only_seq_num = 6;
+}
+
+message InstallSnapshot {
+  uint64 leader_term = 1;
+  Node leader = 2;
+  Snapshot snapshot = 3;
+}
+
+message InstallSnapshotResult {
+  uint64 term = 1;
+  Node node = 2;
+  SnapshotMetadata snapshot_metadata = 3;
+}
+
+message ClusterMembershipRequest {
+  oneof kind {
+    Node join = 1;
+    Node leave = 2;
+  }
+}
+
+message ClusterMembershipError {
+  oneof kind {
+    Node no_known_leader = 1;
+    Node ongoing_change = 2;
+  }
+}
+
+message MembershipOutcome {
+  oneof kind {
+    Node node = 1;
+    ClusterMembershipError failure = 2;
+  }
+}
+
+message ClusterMembershipResult {
+  oneof kind {
+    MembershipOutcome join = 1;
+    MembershipOutcome leave = 2;
+  }
+}
+
+message RequestVote {
+  uint64 candidate_term = 1;
+  Node candidate = 2;
+  uint64 last_log_index = 3;
+  uint64 last_log_term = 4;
+}
+
+message RequestVoteResult {
+  Node voter = 1;
+  uint64 voter_term = 2;
+  bool vote_granted = 3;
+}
+
+message RPC {
+  oneof kind {
+    AppendEntries append_entries = 1;
+    InstallSnapshot install_snapshot = 2;
+    ClusterMembershipRequest cluster_membership = 3;
+    RequestVote request_vote = 4;
+  }
+}
+
+message RPCResult {
+  oneof kind {
+    AppendEntriesResult append_entries = 1;
+    InstallSnapshotResult install_snapshot = 2;
+    ClusterMembershipResult cluster_membership = 3;
+    RequestVoteResult request_vote = 4;
+  }
+}
+
+// Clients
+
+message ClientRequest {
+  RequestId request_id = 1;
+  Node originator = 2;
+  uint64 oldest_outstanding = 3;
+  oneof payload {
+    Uint128 register_session = 4;
+    Unit heartbeat = 5;
+    Operation request = 6;
+  }
+}
+
+message SessionRegistered {
+  Uint128 session_id = 1;
+  ClusterView cluster = 2;
+}
+
+message ClientResponse {
+  RequestId request_id = 1;
+  // Absent if the leader is not known
+  Node cluster_leader = 2;
+  oneof payload {
+    SessionRegistered session_registered = 3;
+    ClusterView heartbeat_echo = 4;
+    ClusterView not_leader = 5;
+    Unit session_expired = 6;
+    uint64 result = 7;
+  }
+}
+
+// Administrators
+
+message AdminCommand {
+  oneof kind {
+    Node join_cluster = 1;
+    Unit leave_cluster = 2;
+    Unit get_cluster_configuration = 3;
+    Unit shut_down = 4;
+  }
+}
+
+message AdminCommandResult {
+  oneof kind {
+    Unit join_initiated = 1;
+    Unit leave_initiated = 2;
+    Unit shutdown_initiated = 3;
+    ClusterConfiguration cluster_configuration = 4;
+  }
+}
+
+message AdminRequest {
+  RequestId request_id = 1;
+  Node originator = 2;
+  uint64 oldest_outstanding = 3;
+  oneof payload {
+    Uint128 register_session = 4;
+    Unit heartbeat = 5;
+    AdminCommand request = 6;
+  }
+}
+
+message AdminResponse {
+  RequestId request_id = 1;
+  // Absent if the leader is not known
+  Node cluster_leader = 2;
+  oneof payload {
+    SessionRegistered session_registered = 3;
+    ClusterView heartbeat_echo = 4;
+    ClusterView not_leader = 5;
+    Unit session_expired = 6;
+    AdminCommandResult result = 7;
+  }
+}
