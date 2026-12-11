@@ -31,10 +31,11 @@ module Test.Distributed.Consensus.Raft.Scenario
 where
 
 import Control.Applicative ((<|>))
+import Control.Exception (displayException)
 import Control.Monad.IOSim
   ( SimEvent,
     SimEventType (EventLog),
-    SimResult (MainReturn),
+    SimResult (..),
     Trace (..),
     traceSelectTraceEvents,
   )
@@ -84,7 +85,6 @@ checkScenario ::
     Show result,
     Show node,
     Show state,
-    Show a,
     Typeable entry,
     Typeable result,
     Typeable node,
@@ -110,7 +110,10 @@ checkScenario scenario foldClientRequests initial checkClientRequests =
       Nil MainReturn {} -> case endMonitor monitor of
         Left errs -> failure recent errs
         Right _ -> counterexample "No events emitted" (ix > 0) .&&. checkClientRequests acc
-      Nil result -> counterexample ("Simulation did not complete normally: " <> show result) False
+      Nil (MainException _ _ exc _) -> counterexample ("Simulated exception: " <> displayException exc) False
+      Nil (Deadlock {}) -> counterexample "Deadlock detected" False
+      Nil Loop -> counterexample "Simulation loop" False
+      Nil (InternalError msg) -> counterexample ("Internal simulation error: " <> msg) False
 
     failure recent errs =
       counterexample (Text.unpack $ ppReasonsWithTrace Text.show 3 (reverse recent) errs) False
