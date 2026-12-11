@@ -23,10 +23,12 @@ COPY cabal.project ./
 COPY raft-consensus/raft-consensus.cabal raft-consensus/
 COPY raft-consensus-wal/raft-consensus-wal.cabal raft-consensus-wal/
 COPY raft-consensus-distributed-process/raft-consensus-distributed-process.cabal raft-consensus-distributed-process/
+COPY raft-consensus-grapesy/raft-consensus-grapesy.cabal raft-consensus-grapesy/
 COPY raft-consensus-serialise-instances/raft-consensus-serialise-instances.cabal raft-consensus-serialise-instances/
 COPY wal/wal.cabal wal/
 COPY linearizable/linearizable.cabal linearizable/
 COPY examples/distributed-filesystem/distfs.cabal examples/distributed-filesystem/
+COPY examples/distributed-sequencer/dseq.cabal examples/distributed-sequencer/
 COPY examples/distributed-stm/dstm.cabal examples/distributed-stm/
 COPY jepsen-testing/jepsen-testing.cabal jepsen-testing/
 
