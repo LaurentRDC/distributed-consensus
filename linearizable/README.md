@@ -8,3 +8,7 @@ Simple linearizability checker based on
 as vulgarized by Guanzhou Hu (https://www.josehu.com/technical/2024/07/28/on-line-linearizability-checker.html)
 
 See the module documentation for a guide on how to use this package.
+
+## Correctness
+
+`linearizable` has been demonstrated to provide the same linearizability results as [`Knossos`](https://github.com/jepsen-io/knossos), the linearizability checker that underlies Jepsen testing.

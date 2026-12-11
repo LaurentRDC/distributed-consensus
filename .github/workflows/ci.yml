@@ -5,7 +5,7 @@ on:
     paths-ignore:
       - 'justfile'
       - 'hie.yaml'
-      - '*.md'
+      - '**/*.md'
       - '.helix/*/**'
       - '.github/workflows/endurance.yaml'
     branches: [master]
