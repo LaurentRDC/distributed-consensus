@@ -1,5 +1,9 @@
 # Revision history for raft-consensus
 
+## 0.3.1.0
+
+* Fixed an issue where a crashed node may be extremely slow to recover.
+
 ## 0.3.0.0
 
 The major improvement in this release is that client requests are now automatically idempotent, with no added configuration

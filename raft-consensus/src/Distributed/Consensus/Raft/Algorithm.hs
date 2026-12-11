@@ -404,7 +404,10 @@ handleAppendEntries (AppendEntries leaderTerm leaderNode prevLogIndex previousLo
     s <- self
     if leaderTerm < ourTerm || not logIsConsistent
       then do
-        let ourLastIndex = Log.lastLogIndex entries
+        let inSnapshot = leaderTerm >= ourTerm && prevLogIndex < lastIncludedIndex
+            ourLastIndex
+              | inSnapshot = lastIncludedIndex
+              | otherwise = Log.lastLogIndex entries
         runSend $
           Transformer.sendRPCResult
             leaderNode
@@ -412,7 +415,10 @@ handleAppendEntries (AppendEntries leaderTerm leaderNode prevLogIndex previousLo
                 ( AppendEntriesResult
                     { aerCurrentTerm = ourTerm,
                       aerNode = s,
-                      aerMatch = False,
+                      -- We can speed up node recovery by considering that a log entry
+                      -- that's in our snapshot has been appended, from the point-of-view
+                      -- of the leader
+                      aerMatch = inSnapshot,
                       aerNewEntryLogIndex = ourLastIndex,
                       aerPrevLogIndex = prevLogIndex,
                       aerReadOnlySeqNum = leaderReadOnlySeqNum
@@ -526,9 +532,7 @@ handleAppendEntriesResult (AppendEntriesResult responderTerm responderNode respo
         unless isStale $ do
           let backedOff =
                 max
-                  -- minimum valid log index is 0, so the minimum next index
-                  -- must be `succ 0`
-                  (succ 0)
+                  (succ (follower ^. matchIndex))
                   ( min
                       responderPrevIndex
                       (succ responderLogIndex)
