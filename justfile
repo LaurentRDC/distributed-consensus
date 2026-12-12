@@ -55,6 +55,14 @@ distfs-client *args:
 dstm-bank n="5":
     ./examples/distributed-stm/run-servers.sh {{n}}
 
+[group('example: dseq')]
+dseq-servers n="5" keep-state="false":
+    ./examples/distributed-sequencer/run-servers.sh {{n}} {{ if keep-state == "true" { "--keep-state" } else { "" } }}
+
+[group('example: dseq')]
+dseq-client *args:
+    cabal -v0 run dseq-client -- {{args}}
+
 jepsen_compose := "docker compose --file jepsen-testing/docker-compose.yml"
 
 # Run the Jepsen test on cluster, e.g. `just jepsen --time-limit 120`

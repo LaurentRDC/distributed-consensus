@@ -29,5 +29,6 @@ cabal.profiling.project.local~
 # For temporary files used by local examples
 .distfs/
 .dstm/
+.dseq/
 # For downloaded artifacts from Github actions
 artifacts/

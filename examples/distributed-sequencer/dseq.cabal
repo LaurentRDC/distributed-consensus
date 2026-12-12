@@ -1,0 +1,96 @@
+cabal-version:      3.4
+name:               dseq
+version:            0.1.0.0
+synopsis:           Distributed sequencer
+homepage:           https://github.com/LaurentRDC/distributed-consensus
+license:            BSD-3-Clause
+license-file:       LICENSE
+author:             Laurent P. René de Cotret
+maintainer:         laurent.decotret@outlook.com
+copyright:          Laurent P. René de Cotret
+category:           Distributed Systems
+build-type:         Custom
+extra-doc-files:    README.md
+extra-source-files: proto/sequencer.proto
+data-files:         certificates/*.pem
+
+custom-setup
+    setup-depends:  base >= 4.18 && <4.23
+                  , Cabal >= 3.10
+                  , proto-lens-setup ^>=0.4
+
+common warnings
+    ghc-options: -Wall
+                 -Wcompat
+                 -Widentities
+                 -Wincomplete-uni-patterns
+                 -Wincomplete-record-updates
+                 -Wredundant-constraints
+                 -fhide-source-paths
+                 -Wpartial-fields
+                 -Wunused-packages
+
+library
+    import:             warnings
+    exposed-modules:    Sequencer
+                        Sequencer.Protobuf
+    other-modules:      Proto.Sequencer
+    autogen-modules:    Proto.Sequencer
+    build-tool-depends: proto-lens-protoc:proto-lens-protoc ^>=0.9
+    build-depends:      base >= 4.18 && <4.23
+                      , binary
+                      , containers
+                      , microlens
+                      , proto-lens ^>=0.7
+                      , proto-lens-runtime ^>=0.7
+                      , raft-consensus
+                      , raft-consensus-grapesy
+                      , text
+    hs-source-dirs:     domain
+    default-language:   GHC2021
+
+executable dseq-server
+    import:           warnings
+    ghc-options:      -rtsopts -threaded -with-rtsopts=-N
+    main-is:          Main.hs
+    build-depends:    base >= 4.18 && <4.23
+                    , binary
+                    , containers
+                    , directory
+                    , dseq
+                    , filepath >=1.5 && <1.6
+                    , optparse-applicative ^>=0.19
+                    , raft-consensus
+                    , raft-consensus-grapesy
+                    , raft-consensus-wal
+    hs-source-dirs:   server
+    default-language: Haskell2010
+
+executable dseq-client
+    import:           warnings
+    ghc-options:      -rtsopts -threaded -with-rtsopts=-N
+    main-is:          Main.hs
+    build-depends:    base >= 4.18 && <4.23
+                    , raft-consensus-grapesy
+                    , directory
+                    , dseq
+                    , filepath >=1.5 && <1.6
+                    , optparse-applicative ^>=0.19
+                    -- need Data.Text.show support, which was new in 2.1.2
+                    , text >=2.1.2 && <2.3
+    hs-source-dirs:   client
+    default-language: Haskell2010
+
+test-suite dseq-test
+    import:           warnings
+    type:             exitcode-stdio-1.0
+    main-is:          Main.hs
+    hs-source-dirs:   tests
+    build-depends:    base >= 4.18 && <4.23
+                    , containers
+                    , dseq
+                    , raft-consensus
+                    , raft-consensus-grapesy
+                    , tasty ^>= 1.5
+                    , tasty-hunit ^>= 0.10
+    default-language: GHC2021
