@@ -18,7 +18,7 @@ import Control.Concurrent.Class.MonadMVar (MVar, newEmptyMVar, putMVar, readMVar
 import Control.Concurrent.Class.MonadSTM (MonadSTM, TQueue, TVar, atomically, flushTQueue, modifyTVar', newTQueueIO, newTVarIO, readTQueue, readTVar, readTVarIO, retry, writeTQueue, writeTVar)
 import qualified Control.Concurrent.Linearizable as Linearizable
 import Control.Exception (Exception)
-import Control.Monad (replicateM, unless, void)
+import Control.Monad (forM_, replicateM, unless, void)
 import Control.Monad.Class.MonadAsync (async, asyncThreadId, concurrently_, forConcurrently_, race_, wait, waitCatch, withAsync)
 import Control.Monad.Class.MonadFork (ThreadId, throwTo)
 import Control.Monad.Class.MonadTest (exploreRaces)
@@ -776,7 +776,7 @@ mkServer debug resources hbto etolb etoub faultProb seed node =
               Networking
                 { sendRPC = send resources.networkFabric.rpcMailbox resources.networkFabric.topologyConstraints node,
                   sendRPCResult = send resources.networkFabric.rpcResultsMailbox resources.networkFabric.topologyConstraints node,
-                  sendClientResponse = send resources.networkFabric.responsesMailbox resources.networkFabric.topologyConstraints node,
+                  sendClientResponses = \client reqs -> forM_ reqs $ send resources.networkFabric.responsesMailbox resources.networkFabric.topologyConstraints node client,
                   sendAdminResponse = send resources.networkFabric.adminResponsesMailbox resources.networkFabric.topologyConstraints node,
                   receiveRPC = receive resources.networkFabric.rpcMailbox node,
                   receiveRPCResult = receive resources.networkFabric.rpcResultsMailbox node,

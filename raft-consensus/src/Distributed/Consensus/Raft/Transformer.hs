@@ -18,7 +18,7 @@ module Distributed.Consensus.Raft.Transformer
     sendRPC,
     sendRPCConcurrently,
     sendRPCResult,
-    sendClientResponse,
+    sendClientResponses,
     sendAdminResponse,
     whenRole,
     sendHeartbeat,
@@ -87,7 +87,7 @@ import Data.Functor (($>), (<&>))
 import Data.List.NonEmpty (NonEmpty)
 import qualified Data.List.NonEmpty as NonEmpty
 import qualified Data.Map.Strict as Map
-import Data.Maybe (catMaybes, fromJust, fromMaybe, isJust)
+import Data.Maybe (catMaybes, fromJust, fromMaybe, isJust, mapMaybe)
 import qualified Data.Sequence as Seq
 import Data.Set (Set)
 import qualified Data.Set as Set
@@ -109,7 +109,7 @@ import Distributed.Consensus.Raft.Domain
   )
 import Distributed.Consensus.Raft.Domain.Admin (AdminResponse)
 import Distributed.Consensus.Raft.Domain.Client (ClientRequest, ClientRequestId (..), ClientResponse, clientRequestSessionId)
-import Distributed.Consensus.Raft.Implementation hiding (sendAdminResponse, sendClientResponse, sendRPC, sendRPCResult)
+import Distributed.Consensus.Raft.Implementation hiding (sendAdminResponse, sendClientResponses, sendRPC, sendRPCResult)
 import qualified Distributed.Consensus.Raft.Implementation as Impl
 import Distributed.Consensus.Raft.Log (Lookup (..), logEntries)
 import qualified Distributed.Consensus.Raft.Log as Log
@@ -191,10 +191,10 @@ sendRPCResult node rpc = do
   impl <- view implementation
   lift $ impl.networking.sendRPCResult node rpc
 
-sendClientResponse :: (Monad m) => node -> ClientResponse node result -> RaftSendT entry node result state m ()
-sendClientResponse node response = do
+sendClientResponses :: (Monad m) => node -> NonEmpty (ClientResponse node result) -> RaftSendT entry node result state m ()
+sendClientResponses node response = do
   impl <- view implementation
-  lift $ impl.networking.sendClientResponse node response
+  lift $ impl.networking.sendClientResponses node response
 
 sendAdminResponse :: (Monad m) => node -> AdminResponse node -> RaftSendT entry node result state m ()
 sendAdminResponse admin response = do
@@ -477,38 +477,38 @@ applyCommittedEntries = do
       leaderId <- self
 
       cv <- currentClusterView
-      let resultsByReqId =
+      reqs <- use currentClientRequests
+      let resultsByClient =
             results
               & Foldable.toList
-              & map
+              & mapMaybe
                 ( \case
-                    CR (CommandResponse result reqId) -> (reqId, NonEmpty.singleton (ResponsePayload result))
-                    SRR (SessionRegistrationResponse sessId reqId) -> (reqId, NonEmpty.singleton (SessionRegistered sessId cv))
+                    CR (CommandResponse result reqId) -> (,NonEmpty.singleton (reqId, ResponsePayload result)) <$> Map.lookup reqId reqs
+                    SRR (SessionRegistrationResponse sessId reqId) -> (,NonEmpty.singleton (reqId, SessionRegistered sessId cv)) <$> Map.lookup reqId reqs
                 )
               & Map.fromListWith (<>)
               & Map.map NonEmpty.reverse -- Necessary because 'fromListWith' reverses order of applied commands
-      for_ (Map.toList resultsByReqId) $ \(reqId, responses) ->
-        use currentClientRequests
-          <&> Map.lookup reqId
-          >>= \case
-            Nothing -> pure () -- TODO: isn't this unexpected?
-            Just requester -> do
-              for_ responses $ \response -> do
-                runSend $
-                  sendClientResponse
-                    requester
+      for_ (Map.toList resultsByClient) $ \(requester, responses) -> do
+        runSend $
+          sendClientResponses
+            requester
+            ( NonEmpty.map
+                ( \(reqId, payload) ->
                     ( Response
                         { responseRequestId = reqId,
                           responseClusterLeader = Just leaderId,
-                          responsePayload = response
+                          responsePayload = payload
                         }
                     )
-
-                case response of
-                  ResponsePayload r -> trace (`CommandResultResponded` CommandResponse r reqId)
-                  SessionRegistered sessId _ -> trace (`SessionRegistrationResponded` SessionRegistrationResponse sessId reqId)
-                  _ -> pure () -- TODO: trace non-command responses
-              currentClientRequests %= Map.delete reqId
+                )
+                responses
+            )
+        for_ responses $ \(reqId, response) -> do
+          case response of
+            ResponsePayload r -> trace (`CommandResultResponded` CommandResponse r reqId)
+            SessionRegistered sessId _ -> trace (`SessionRegistrationResponded` SessionRegistrationResponse sessId reqId)
+            _ -> pure () -- TODO: trace non-command responses
+          currentClientRequests %= Map.delete reqId
 
     view configuration <&> maxLogLength >>= \case
       Nothing -> pure ()
@@ -609,9 +609,9 @@ acceptClientRequests requests = do
               >>= traverse_ (resetTimer 60_000_000)
 
           runSend
-            ( sendClientResponse
+            ( sendClientResponses
                 clientId
-                (Response clientReqId (Just s) (HeartbeatEcho cv))
+                (NonEmpty.singleton $ Response clientReqId (Just s) (HeartbeatEcho cv))
             )
         pure Nothing
       RequestPayload entry -> do
@@ -732,21 +732,38 @@ serveReadOnlyQueries = whenRole Leader $ do
           && hasQuorum clusterConf (pendingRead ^. pendingReadLeaderAcknowledgedBy)
 
   (ready, notReady) <- use pendingReadRequests <&> Map.partition canBeServed
-
   st <- use internalState
-  for_ (Map.toList ready) $ \(reqId, request) -> do
-    let result = request ^. pendingReadProjection $ st
+  let reqsByClient =
+        Map.foldlWithKey'
+          ( \acc reqId pendingRead ->
+              Map.insertWith
+                (<>)
+                (pendingRead ^. pendingReadClient)
+                ( NonEmpty.singleton
+                    (reqId, pendingRead ^. pendingReadProjection $ st)
+                )
+                acc
+          )
+          mempty
+          ready
+
+  for_ (Map.toList reqsByClient) $ \(requester, reqs) -> do
     runSend $
-      sendClientResponse
-        (request ^. pendingReadClient)
-        ( Response
-            { responseRequestId = reqId,
-              responseClusterLeader = Just leaderId,
-              responsePayload = ResponsePayload result
-            }
+      sendClientResponses
+        requester
+        ( NonEmpty.map
+            ( \(reqId, result) ->
+                Response
+                  { responseRequestId = reqId,
+                    responseClusterLeader = Just leaderId,
+                    responsePayload = ResponsePayload result
+                  }
+            )
+            reqs
         )
 
-    trace (`CommandResultResponded` CommandResponse result reqId)
+    for_ reqs $ \(reqId, result) ->
+      trace (`CommandResultResponded` CommandResponse result reqId)
 
   pendingReadRequests .= notReady
 
@@ -957,7 +974,7 @@ becomeLeader = do
 
 -- | Reply to clients that the leader is stepping down. This function does nothing
 -- if the role isn't 'Leader'
-leaderStepDown :: (MonadAsync m) => Maybe node -> RaftT entry node result state m ()
+leaderStepDown :: (Ord node, MonadAsync m) => Maybe node -> RaftT entry node result state m ()
 leaderStepDown mNewLeader = whenRole Leader $ do
   -- Wait for writes to complete
   persistQueue <- view persistenceQueue
@@ -965,22 +982,49 @@ leaderStepDown mNewLeader = whenRole Leader $ do
 
   clientReqs <- use currentClientRequests
   cv <- currentClusterView
-  for_ (Map.toList clientReqs) $ \(reqId, requester) -> do
-    runSend $ sendClientResponse requester (Response reqId mNewLeader (NotLeader cv))
+  let reqsByClient =
+        Map.foldlWithKey'
+          ( \acc reqId client ->
+              Map.insertWith (<>) client (NonEmpty.singleton reqId) acc
+          )
+          mempty
+          clientReqs
+  for_ (Map.toList reqsByClient) $ \(requester, reqs) -> do
+    runSend $
+      sendClientResponses
+        requester
+        ( NonEmpty.map
+            ( \reqId ->
+                Response reqId mNewLeader (NotLeader cv)
+            )
+            reqs
+        )
 
   currentClientRequests .= mempty
 
   readRequests <- use pendingReadRequests
-  for_ (Map.toList readRequests) $ \(reqId, request) -> do
+  let readReqsByClient =
+        Map.foldlWithKey'
+          ( \acc reqId pendingRead ->
+              Map.insertWith
+                (<>)
+                (pendingRead ^. pendingReadClient)
+                (NonEmpty.singleton reqId)
+                acc
+          )
+          mempty
+          readRequests
+  for_ (Map.toList readReqsByClient) $ \(requester, reqs) -> do
     runSend $
-      sendClientResponse
-        (request ^. pendingReadClient)
-        (Response reqId mNewLeader (NotLeader cv))
+      sendClientResponses
+        requester
+        (NonEmpty.map (\reqId -> Response reqId mNewLeader (NotLeader cv)) reqs)
 
   pendingReadRequests .= mempty
 
 becomeFollower ::
-  ( MonadMVar m,
+  ( Ord node,
+    MonadMVar m,
     MonadAsync m,
     MonadTimer m
   ) =>
@@ -1052,7 +1096,7 @@ checkElection = do
   when q becomeLeader
 
 becomeNonMember ::
-  (MonadMVar m, MonadAsync m) =>
+  (Ord node, MonadMVar m, MonadAsync m) =>
   RaftT entry node result state m ()
 becomeNonMember = do
   r <- use role

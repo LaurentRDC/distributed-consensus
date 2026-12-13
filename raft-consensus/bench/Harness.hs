@@ -26,7 +26,7 @@ import Control.Concurrent.Async (Async, async, cancel, forConcurrently_, link)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Concurrent.STM (TQueue, atomically, flushTQueue, newTQueueIO, readTQueue, retry, writeTQueue)
 import Control.DeepSeq (NFData)
-import Control.Monad (forever, unless)
+import Control.Monad (forM_, forever, unless)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Char8 as BS8
 import Data.Functor ((<&>))
@@ -307,7 +307,7 @@ networkingImplementation node network fabric =
    in Networking
         { sendRPC = send latency fabric.rpcMailbox,
           sendRPCResult = send latency fabric.rpcResultsMailbox,
-          sendClientResponse = send 0 fabric.responsesMailbox, -- latency to/from client is not counter
+          sendClientResponses = \client reqs -> forM_ reqs $ send 0 fabric.responsesMailbox client, -- latency to/from client is not counted
           sendAdminResponse = send 0 fabric.adminResponsesMailbox,
           receiveRPC = receive fabric.rpcMailbox node,
           receiveRPCResult = receive fabric.rpcResultsMailbox node,

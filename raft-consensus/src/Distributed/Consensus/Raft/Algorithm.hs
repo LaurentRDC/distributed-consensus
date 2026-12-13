@@ -307,9 +307,15 @@ handleClientRequest requests = do
   mLeaderId <- use currentLeader
   let respondNotLeader = do
         cv <- currentClusterView
+        let reqByClient = Map.fromListWith (<>) [(client, NonEmpty.singleton reqId) | Request reqId client _ _ <- NonEmpty.toList requests]
         runSend $
-          for_ requests $ \(Request reqId clientId _ _) ->
-            Transformer.sendClientResponse clientId (Response reqId mLeaderId (NotLeader cv))
+          for_ (Map.toList reqByClient) $ \(client, reqs) ->
+            Transformer.sendClientResponses
+              client
+              ( NonEmpty.map
+                  (\reqId -> Response reqId mLeaderId (NotLeader cv))
+                  reqs
+              )
 
   use role >>= \case
     NonMember -> respondNotLeader
@@ -551,7 +557,8 @@ handleAppendEntriesResult (AppendEntriesResult responderTerm responderNode respo
 handleTermNumber ::
   ( MonadMVar m,
     MonadAsync m,
-    MonadTimer m
+    MonadTimer m,
+    Ord node
   ) =>
   Term -> RaftT entry node result state m Ordering
 handleTermNumber newTerm = do
@@ -679,7 +686,7 @@ handleRequestVoteResult (RequestVoteResult voter voterTerm votedForUs) = do
             trace (`VoteDeniedFrom` voter)
 
 handleInstallSnapshot ::
-  (MonadMVar m, MonadAsync m, MonadTimer m) =>
+  (MonadMVar m, MonadAsync m, MonadTimer m, Ord node) =>
   InstallSnapshot node result state -> RaftT entry node result state m ()
 handleInstallSnapshot (InstallSnapshot leaderTerm leaderNode snapshot) =
   handleTermNumber leaderTerm >>= \case
@@ -783,7 +790,8 @@ handleClusterMembershipRequest request = do
 handleClusterMembershipResult ::
   ( MonadMVar m,
     MonadAsync m,
-    MonadTimer m
+    MonadTimer m,
+    Ord node
   ) =>
   ClusterMembershipResult node -> RaftT entry node result state m ()
 handleClusterMembershipResult = \case

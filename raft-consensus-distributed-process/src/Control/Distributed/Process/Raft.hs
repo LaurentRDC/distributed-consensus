@@ -114,7 +114,7 @@ networking = do
                 liftIO $ updateSnapshotInFlight snapshotsInFlight destination
           _ -> nsendRemote destination rpcMailboxProcessName rpc,
         sendRPCResult = (`nsendRemote` rpcMailboxProcessName),
-        sendClientResponse = (`nsendRemote` remoteClientMailboxProcessName),
+        sendClientResponses = (`nsendRemote` remoteClientMailboxProcessName),
         sendAdminResponse = (`nsendRemote` adminMailboxProcessName),
         receiveRPC = liftIO $ atomically $ readTQueue rpcQueue,
         receiveRPCResult = liftIO $ atomically $ readTQueue rpcResultQueue,

@@ -106,7 +106,7 @@ data Networking entry node result state m = Networking
     -- | Send the result of a remote procedure call to another Raft node.
     sendRPCResult :: node -> RPCResult node result -> m (),
     -- | Send a response to a client.
-    sendClientResponse :: node -> ClientResponse node result -> m (),
+    sendClientResponses :: node -> NonEmpty (ClientResponse node result) -> m (),
     -- | Send a response to an administrator.
     sendAdminResponse :: node -> AdminResponse node -> m (),
     -- | Receive a remote procedure call.
