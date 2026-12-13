@@ -6,9 +6,9 @@ module Control.Distributed.Process.Raft.Client
     ClientSession,
 
     -- ** Session information
-    Raft.Client.sessionId,
-    Raft.Client.lowestUnacknowledgedSequenceNum,
-    Raft.Client.setLeader,
+    sessionId,
+    lowestUnacknowledgedSequenceNum,
+    setLeader,
 
     -- ** Requests
     withRequest,
@@ -21,6 +21,7 @@ module Control.Distributed.Process.Raft.Client
   )
 where
 
+import Control.Concurrent.Class.MonadSTM (STM)
 import Control.Concurrent.STM (atomically, newTQueueIO, readTQueue, writeTQueue)
 import Control.Distributed.Process
   ( NodeId,
@@ -45,7 +46,9 @@ import Distributed.Consensus.Raft.Client
     ClientPendingRequest,
     ClientSession,
     Microseconds,
+    SequenceNum,
     SessionError (..),
+    SessionId,
     withRequest,
   )
 import Distributed.Consensus.Raft.Client qualified as Raft.Client
@@ -94,6 +97,24 @@ clientMailboxProcessName = "raft-consensus-client-inbox"
 
 serverMailboxProcessName :: String
 serverMailboxProcessName = "raft-consensus-server-inbox"
+
+-- | Read the current session ID. This helper can be useful if you need
+-- to pin information to the current client
+sessionId :: ClientSession entry NodeId result Process -> SessionId
+sessionId = Raft.Client.sessionId
+
+-- | Returns the smallest unacknowledged 'SequenceNum' for outstanding requests.
+lowestUnacknowledgedSequenceNum :: ClientSession entry NodeId result Process -> STM Process SequenceNum
+lowestUnacknowledgedSequenceNum = Raft.Client.lowestUnacknowledgedSequenceNum
+
+-- | Force-set a leader to this session.
+--
+-- This only tells the session where to send its next request. The session
+-- already follows redirects and searches the cluster when no leader is known,
+-- so this is rarely needed: it is useful if you know something the cluster
+-- does not, for example from outside the cluster.
+setLeader :: ClientSession entry NodeId result Process -> NodeId -> Process ()
+setLeader = Raft.Client.setLeader
 
 -- | Send a client request to a Raft cluster, and wait for its result.
 --

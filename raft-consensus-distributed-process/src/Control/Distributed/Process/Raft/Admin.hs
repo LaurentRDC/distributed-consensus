@@ -6,9 +6,9 @@ module Control.Distributed.Process.Raft.Admin
     AdminSession,
 
     -- ** Session information
-    Raft.Admin.sessionId,
-    Raft.Admin.lowestUnacknowledgedSequenceNum,
-    Raft.Admin.setLeader,
+    sessionId,
+    lowestUnacknowledgedSequenceNum,
+    setLeader,
 
     -- ** Requests
     withRequest,
@@ -23,6 +23,7 @@ module Control.Distributed.Process.Raft.Admin
   )
 where
 
+import Control.Concurrent.Class.MonadSTM (STM)
 import Control.Concurrent.STM (atomically, newTQueueIO, readTQueue, writeTQueue)
 import Control.Distributed.Process
   ( NodeId,
@@ -47,7 +48,9 @@ import Distributed.Consensus.Raft.Admin
     AdminPendingRequest,
     AdminSession,
     Microseconds,
+    SequenceNum,
     SessionError (..),
+    SessionId,
     withRequest,
   )
 import Distributed.Consensus.Raft.Admin qualified as Raft.Admin
@@ -92,6 +95,24 @@ withSession clusterMembers f = do
 -- The alternative would be a tiny shared library...
 adminMailboxProcessName :: String
 adminMailboxProcessName = "raft-consensus-admin-mailbox"
+
+-- | Read the current session ID. This helper can be useful if you need
+-- to pin information to the current client
+sessionId :: AdminSession NodeId Process -> SessionId
+sessionId = Raft.Admin.sessionId
+
+-- | Returns the smallest unacknowledged 'SequenceNum' for outstanding requests.
+lowestUnacknowledgedSequenceNum :: AdminSession NodeId Process -> STM Process SequenceNum
+lowestUnacknowledgedSequenceNum = Raft.Admin.lowestUnacknowledgedSequenceNum
+
+-- | Force-set a leader to this session.
+--
+-- This only tells the session where to send its next request. The session
+-- already follows redirects and searches the cluster when no leader is known,
+-- so this is rarely needed: it is useful if you know something the cluster
+-- does not, for example from outside the cluster.
+setLeader :: AdminSession NodeId Process -> NodeId -> Process ()
+setLeader = Raft.Admin.setLeader
 
 -- | Send an admin request to a Raft cluster, and wait for its result.
 --

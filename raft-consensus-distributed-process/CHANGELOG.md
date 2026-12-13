@@ -1,5 +1,9 @@
 # Revision history for raft-consensus-distributed-process
 
+## 0.3.1.0
+
+* The types of `Control.Distributed.Process.Raft.{Admin,Client}.{sessionId,lowestUnacknowledgedSequenceNum,setLeader}` have been specialized to `NodeId` and `Process`, rather than simply be re-exports of `raft-consensus`'s implementations.
+
 ## 0.3.0.0
 
 * Support for `raft-consensus-0.3.0.0`. `withSession` now takes a non-empty list of cluster nodes to contact, rather than a single node.
