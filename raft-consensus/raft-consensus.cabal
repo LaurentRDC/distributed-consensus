@@ -90,13 +90,25 @@ test-suite raft-consensus-test
                     , tasty-quickcheck ^>=0.11
                     , text
 
+library bench-harness
+  import:           warnings
+  default-language: Haskell2010
+  hs-source-dirs:   bench
+  exposed-modules:  Harness
+  build-depends:    async
+                  , base
+                  , bytestring
+                  , containers
+                  , deepseq
+                  , raft-consensus
+                  , stm
+
 benchmark raft-cluster
   import:           warnings
   default-language: Haskell2010
   type:             exitcode-stdio-1.0
   hs-source-dirs:   bench
   main-is:          Main.hs
-  other-modules:    Harness
   ghc-options:      -rtsopts -threaded "-with-rtsopts=-N -T"
   build-depends:    async
                   , base
@@ -104,6 +116,7 @@ benchmark raft-cluster
                   , containers
                   , deepseq
                   , raft-consensus
+                  , raft-consensus:bench-harness
                   , stm
                   , tasty
                   , tasty-bench
@@ -114,7 +127,6 @@ benchmark raft-etcd-comparison
   type:             exitcode-stdio-1.0
   hs-source-dirs:   bench
   main-is:          Etcd.hs
-  other-modules:    Harness
   ghc-options:      -rtsopts -threaded "-with-rtsopts=-N -T"
   build-depends:    async
                   , base
@@ -122,6 +134,7 @@ benchmark raft-etcd-comparison
                   , containers
                   , deepseq
                   , raft-consensus
+                  , raft-consensus:bench-harness
                   , stm
                   , tasty
                   , tasty-bench
