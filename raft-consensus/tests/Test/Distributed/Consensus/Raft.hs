@@ -444,8 +444,7 @@ runScenario debug faultInjection raceOrNot scenarioInputs =
                             "no response at all within "
                               <> show (toInteger maxTime)
                               <> " microseconds"
-                        -- Note that 'sendRequest' will follow redirects and
-                        -- search for a leader, so 'NoKnownLeader' is unrecoverable.
+                        (Left NoKnownLeader) | n > 1 -> attemptsLeft (n - 1)
                         (Left NoKnownLeader) -> giveUp "No cluster leader known"
                         Left (ExpiredSession _) -> fail "Expired session"
                         (Right result) -> pure (Just result)
