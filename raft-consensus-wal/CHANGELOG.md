@@ -1,5 +1,10 @@
 # Revision history for raft-consensus-wal
 
+## 0.3.0.0
+
+* Fixed log entries being lost on restart when they were appended while a snapshot was being written. Snapshots are now stored in a `snapshot` file instead of in the write-ahead log, and log segments fully covered by a snapshot are deleted. Data directories written by earlier versions cannot be read back: their snapshots are not found.
+To support this, `withPersistence` takes a second `WALCodec`, for snapshots. `RaftRecord` no longer has a `SnapshotRecord` constructor.
+
 ## 0.2.0.0
 
 * Support for `raft-consensus-0.3`

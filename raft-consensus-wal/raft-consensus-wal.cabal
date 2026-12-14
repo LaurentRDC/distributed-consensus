@@ -1,6 +1,6 @@
 cabal-version:      3.4
 name:               raft-consensus-wal
-version:            0.2.0.0
+version:            0.3.0.0
 synopsis:           Write-ahead log support for the raft-consensus library
 -- description:
 homepage:           https://github.com/LaurentRDC/distributed-consensus
@@ -41,3 +41,19 @@ library
                     , file-io ^>=0.2
                     , raft-consensus ^>= 0.3
                     , wal ^>=0.1
+
+test-suite raft-consensus-wal-test
+    import:           warnings
+    default-language: Haskell2010
+    type:             exitcode-stdio-1.0
+    hs-source-dirs:   tests
+    main-is:          Main.hs
+    build-depends:    base
+                    , containers
+                    , directory
+                    , filepath
+                    , raft-consensus
+                    , raft-consensus-wal
+                    , tasty ^>= 1.5
+                    , tasty-hunit ^>=0.10
+                    , temporary

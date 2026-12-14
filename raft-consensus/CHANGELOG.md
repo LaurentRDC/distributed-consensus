@@ -1,8 +1,14 @@
 # Revision history for raft-consensus
 
+## Unreleased
+
+
+
 ## 0.3.1.0
 
 * Fixed an issue where a crashed node may be extremely slow to recover.
+* Fixed an issue where a snapshot being applied could leave inconsistent log entries, leading to an incoherent log.
+* Fixed a potential issue where a stale snapshot (e.g. from a delayed RPC) could be applied.
 
 ## 0.3.0.0
 

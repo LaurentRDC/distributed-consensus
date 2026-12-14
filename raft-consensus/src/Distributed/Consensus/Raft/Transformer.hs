@@ -683,11 +683,15 @@ currentClusterView =
 persistSnapshot :: (MonadAsync m) => Snapshot node result state -> RaftT entry node result state m ()
 persistSnapshot snapshot = do
   inprogress <- use snapshotInProgress
+  currentSnapshotIndex <- use commandLog <&> smLastIncludedIndex . Log.lSnapshotMetadata
 
   -- We guard persisting snapshot, since we could be appending to the log a lot,
   -- in which case we might notice that the log is too long just as often,
   -- resulting in a cascade of snapshotting.
-  if inprogress
+  --
+  -- Also, we don't want to overwrite a more recent snapshot, from e.g. a delayed 'InstallSnapshot' RPC,
+  -- hence the guard on the last included index.
+  if inprogress || smLastIncludedIndex (sMetadata snapshot) <= currentSnapshotIndex
     then pure ()
     else do
       snapshotInProgress .= True
@@ -773,6 +777,14 @@ applySnapshot (Snapshot meta st sessions cluster) = do
   lastIndexAfter <- use commandLog <&> Log.lastLogIndex
   when (lastIndexAfter /= lastIndexBefore) $
     trace (`LastLogIndexChangedTo` lastIndexAfter)
+
+  -- If the snapshot shortens the log, the log entries that have an index larger
+  -- than the snapshot /may/ disagree with the history that includes the snapshot.
+  -- The safe thing to do is to truncate the log to what the snapshot says
+  when (lastIndexAfter < lastIndexBefore) $ do
+    impl <- view implementation
+    s <- self
+    lift $ impl.persistence.truncateLogEntriesFrom s (succ lastIndexAfter)
 
   unless alreadyApplied $ do
     internalState .= st
