@@ -24,6 +24,7 @@ gen-docs:
 
 
 # Download the Github Actions artifacts associated with the current HEAD
+[group('release')]
 download-artifacts:
     #!/bin/sh
     set -eu
@@ -42,6 +43,23 @@ download-artifacts:
 
     gh run download "$run_id" \
         -D artifacts
+
+# Release a specific package, uploading it to Hackage along with its documentation
+[group('release')]
+release package: download-artifacts
+    #!/bin/sh
+    set -eu
+
+    # Using 'find' instead of 'ls' to get absolute filepaths.
+    #
+    # Note the grep pattern includes the start of the version number (which is always a digit)
+    # so 'just release raft-consensus' doesn't match 'raft-consensus-wal', for example
+    dist_artifact=$(find "$PWD/artifacts/Linux-release-artifact/" | grep '{{package}}-[[:digit:]]')
+    doc_artifact=$(find "$PWD/artifacts/haddock-artifact/" | grep '{{package}}-[[:digit:]]')
+
+    cabal upload --publish dist_artifact
+    cabal upload --publish --documentation doc_artifact
+    
 
 [group('example: distfs')]
 distfs-servers n="5" keep-state="false":
