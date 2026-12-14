@@ -82,7 +82,7 @@ main = do
     network <- Process.networking
     nid <- getSelfNode
     _ <- spawnLocal $ runGateway node (nid :| peerIds) (gatewayPort opts)
-    withPersistence (unsafeEncodeUtf (dataDir opts)) binaryWALCodec $ \persist ->
+    withPersistence (unsafeEncodeUtf (dataDir opts)) binaryWALCodec binaryWALCodec $ \persist ->
       runRaftServer
         ( Config
             { nodeId = nid,

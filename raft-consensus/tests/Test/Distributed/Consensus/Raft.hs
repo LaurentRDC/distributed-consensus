@@ -84,6 +84,7 @@ import Test.Distributed.Consensus.Raft.Options (EnduranceDuration (EnduranceDura
 import Test.Distributed.Consensus.Raft.Properties (FaultInjection (..), allProperties)
 import Test.Distributed.Consensus.Raft.Scenario (checkScenario)
 import qualified Test.Distributed.Consensus.Raft.Session as Session
+import qualified Test.Distributed.Consensus.Raft.Snapshot as Snapshot
 import Test.StateMachine (Command, Node (Node), Result, State, randomCommands, step)
 import Test.Tasty (TestTree, localOption, testGroup)
 import Test.Tasty.QuickCheck
@@ -128,7 +129,8 @@ tests =
       testGroup
         "Session tests"
         [ Session.tests
-        ]
+        ],
+      Snapshot.tests
     ]
 
 testClusterWithoutRaces :: FaultInjection -> TestTree

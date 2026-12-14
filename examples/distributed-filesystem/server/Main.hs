@@ -81,6 +81,7 @@ main = do
     withPersistence
       (cwd </> unsafeEncodeUtf ".distfs" </> unsafeEncodeUtf (port opts))
       binaryWALCodec
+      binaryWALCodec
       $ \persist ->
         runRaftServer
           ( Config

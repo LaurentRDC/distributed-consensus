@@ -18,40 +18,42 @@ module Distributed.Consensus.Raft.WAL
   )
 where
 
-import Control.Exception (SomeException, evaluate, try)
-import Control.Monad (when)
+import Control.Exception (SomeException, evaluate, try, tryJust)
+import Control.Monad (guard, when)
 import Control.Monad.Catch (MonadMask)
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.Binary (Binary)
 import qualified Data.Binary as Binary
 import Data.Binary.Get (runGetOrFail)
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString.Lazy as BSL
 import Data.Foldable (traverse_)
 import Data.Functor ((<&>))
-import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
+import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.List.NonEmpty (nonEmpty)
 import qualified Data.Map.Strict as Map
-import Distributed.Consensus.Raft (LogEntry (..), LogIndex, Persistence (..), Snapshot (..), Term)
+import qualified Data.Set as Set
+import Distributed.Consensus.Raft (LogEntry (..), LogIndex, Persistence (..), Snapshot (..), SnapshotMetadata (..), Term)
 import GHC.Generics (Generic)
 import System.File.OsPath (withBinaryFile)
 import qualified System.File.OsPath as IO
 import System.IO (IOMode (..))
+import System.IO.Error (isDoesNotExistError)
 import qualified System.IO.File.Durable as Durable
-import System.IO.WAL (WALCodec (..), WALConfig (..), activeSegment, append, appendMany, binaryWALCodec, replaySegment, rotate, withWriteAheadLog)
+import System.IO.WAL (WALCodec (..), WALConfig (..), append, appendMany, binaryWALCodec, replayAll, replaySegment, rotate, segmentPath, segments, withWriteAheadLog)
 import System.OsPath (OsPath, decodeFS, unsafeEncodeUtf, (</>))
 import qualified System.OsPath as OsPath
 
-data RaftRecord entry node result state
-  = SnapshotRecord (Snapshot node result state)
-  | LogRecord (Term, LogIndex, LogEntry entry node)
+data RaftRecord entry node
+  = LogRecord (Term, LogIndex, LogEntry entry node)
   | -- | Truncating the write-ahead log is done by changing
     -- how the read-back is done
     TruncateFrom LogIndex
   deriving (Generic)
 
-instance (Binary entry, Binary node, Binary result, Binary state) => Binary (RaftRecord entry node result state)
+instance (Binary entry, Binary node) => Binary (RaftRecord entry node)
 
 -- | A function to run a Raft cluster with the provided 'Persistence'
 -- instance based on a disk-backed write-ahead log.
@@ -61,9 +63,8 @@ instance (Binary entry, Binary node, Binary result, Binary state) => Binary (Raf
 -- small pieces of data (e.g. terms and votes) separately
 -- from the log files.
 --
--- Log files are rotated on Raft server snapshot. This means that every
--- log file is standalone; there is no need to keep any other file
--- than the most current one, except perhaps for auditing.
+-- Snapshots are stored in their own file. Log files are rotated on Raft server
+-- snapshot, and log files which the snapshot fully covers are deleted.
 --
 -- If the directory where log files should be stored doesn't exist,
 -- it will be created (including its parents if needed).
@@ -82,30 +83,32 @@ withPersistence ::
   -- This codec is only relevant for data in the write-ahead log. Smaller pieces of data
   -- (e.g. a server's current term or commit index) is serialized to small files
   -- using the 'Binary' instance.
-  WALCodec (RaftRecord entry node result state) ->
+  WALCodec (RaftRecord entry node) ->
+  -- | Codec to encode and decode snapshots
+  WALCodec (Snapshot node result state) ->
   -- | Continuation
   (Persistence entry node result state m -> m a) ->
   m a
-withPersistence dir codec f = do
+withPersistence dir codec snapshotCodec f = do
   withWriteAheadLog
     codec
     ( WALConfig
         { maxSegmentBytes = maxBound, -- Rotation happens on snapshot
-          directory = dir </> unsafeEncodeUtf "wal"
+          directory = walDir
         }
     )
     $ \wal ->
       let persistence =
-            -- In our persistence scheme, snapshots and log entries are stored in the write-ahead log,
-            -- while votes and terms are stored in local files. This is to show how we can mix things
+            -- In our persistence scheme, log entries are stored in the write-ahead log,
+            -- while snapshots, votes and terms are stored in local files. This is to show how we can mix things
             -- inside the same persistence layer. In practice, you might want to put everything in
             -- the write-ahead log.
             --
-            -- The write-ahead log is naturally broken down into segments, or files. One invariant
-            -- we will enforce below: every segment, except the first one, begins with a snapshot.
-            -- When writing a snapshot to the WAL, we first rotate to a new segment.
+            -- The snapshot is written asynchronously, while log entries keep being appended. Log entries
+            -- appended after the snapshot was taken (but before it was written) may be in any segment,
+            -- so the log is read back from all segments, and not only the active one.
             --
-            -- This means that we only ever need to read back the active segment (i.e. latest one)
+            -- We prevent long recovery by deleting known old segments automatically
             Persistence
               { readLogEntriesFrom = \_ -> readLogEntries wal,
                 writeLogEntry = \_processId -> traverse_ (appendMany wal) . nonEmpty . map LogRecord,
@@ -114,26 +117,20 @@ withPersistence dir codec f = do
                 writeTerm = writeTermToFile,
                 readVotedFor = readVotedForFromFile,
                 writeVotedFor = writeVotedForToFile,
-                readSnapshot = readSnapshotFromWAL wal,
-                writeSnapshot = writeSnapshotToWAL wal,
+                readSnapshot = readSnapshotFromFile,
+                writeSnapshot = writeSnapshotToFile wal,
                 readCommitIndex = readCommitIndexFromFile,
                 writeCommitIndex = writeCommitIndexToFile
               }
        in f persistence
   where
     readLogEntries wal minLogIndex = do
-      -- We assume that we'll never need to read log entries before the
-      -- latest snapshot, AND that every WAL file starts with a snapshot,
-      -- so we only need to read the last WAL segment
       ref <- liftIO $ newIORef mempty
-      seg <- activeSegment wal
       -- We deliberately use a Map since WAL doesn't support overwriting.
       -- "Overwriting" the WAL is done by writing the latest record instead.
-      replaySegment
+      replayAll
         wal
-        seg
         ( \case
-            SnapshotRecord _ -> pure ()
             LogRecord (term, logIx, entry) ->
               when (logIx >= minLogIndex) (modifyIORef' ref (Map.insert (term, logIx) entry))
             TruncateFrom logIndex ->
@@ -143,6 +140,8 @@ withPersistence dir codec f = do
         <&> Map.toAscList
         <&> map (\((t, ix), e) -> (t, ix, e))
 
+    walDir = dir </> unsafeEncodeUtf "wal"
+    snapshotFile = dir </> unsafeEncodeUtf "snapshot"
     termFile = dir </> unsafeEncodeUtf "term"
     voteFile term = dir </> unsafeEncodeUtf "vote" <> OsPath.unsafeEncodeUtf (show (toInteger term))
     commitIndexFile = dir </> unsafeEncodeUtf "commit_index"
@@ -185,22 +184,32 @@ withPersistence dir codec f = do
     writeVotedForToFile _node term Nothing = liftIO $ Durable.removeFileDurable (voteFile term)
     writeVotedForToFile _node term (Just v) = writeDurably (voteFile term) v
 
-    readSnapshotFromWAL wal _node = do
-      ref <- liftIO $ newIORef Nothing
-      seg <- activeSegment wal
-      replaySegment
-        wal
-        seg
-        ( \case
-            SnapshotRecord snap -> writeIORef ref (Just snap)
-            LogRecord {} -> pure ()
-            TruncateFrom {} -> pure ()
-        )
-      liftIO (readIORef ref)
+    readSnapshotFromFile _node =
+      liftIO $
+        tryJust (guard . isDoesNotExistError) (decodeFS snapshotFile >>= BS.readFile) >>= \case
+          Left () -> pure Nothing
+          Right bytes -> either (\err -> fail ("snapshot file: " <> err)) (pure . Just) (decodeEntry snapshotCodec bytes)
 
-    writeSnapshotToWAL wal _node snap = do
-      _ <- rotate wal
-      append wal (SnapshotRecord snap)
+    writeSnapshotToFile wal _node snap = do
+      liftIO $ Durable.writeFileAtomic snapshotFile (BL.toStrict (BB.toLazyByteString (encodeEntry snapshotCodec snap)))
+      -- Deleting segments is only safe once the snapshot is durable. Rotating means that
+      -- the segments inspected below are no longer being appended to.
+      active <- rotate wal
+      olds <- takeWhile (< active) . Set.toAscList <$> segments wal
+      dropCovered (smLastIncludedIndex (sMetadata snap)) olds
+      where
+        -- Delete segments, oldest first, until one holds an entry the snapshot doesn't cover. This keeps the
+        -- remaining segments contiguous, and a crash part-way only leaves extra segments behind.
+        dropCovered _ [] = pure ()
+        dropCovered upTo (seg : rest) = do
+          ref <- liftIO $ newIORef 0
+          replaySegment wal seg $ \case
+            LogRecord (_term, logIx, _entry) -> modifyIORef' ref (max logIx)
+            TruncateFrom {} -> pure ()
+          lastIx <- liftIO (readIORef ref)
+          when (lastIx <= upTo) $ do
+            liftIO $ Durable.removeFileDurable (walDir </> segmentPath seg)
+            dropCovered upTo rest
 
 writeDurably :: (MonadIO m, Binary a) => OsPath -> a -> m ()
 writeDurably file =
