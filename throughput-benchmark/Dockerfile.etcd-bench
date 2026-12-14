@@ -1,0 +1,11 @@
+FROM golang:1.23-bookworm AS build
+
+RUN git clone --depth 1 --branch v3.5.21 https://github.com/etcd-io/etcd.git /etcd \
+ && cd /etcd \
+ && CGO_ENABLED=0 go build -o /out/benchmark ./tools/benchmark
+
+
+FROM debian:bookworm-slim
+
+COPY --from=build /out/benchmark /usr/local/bin/benchmark
+ENTRYPOINT ["benchmark"]
