@@ -2,7 +2,9 @@
 
 module Main (main) where
 
+import Data.List.NonEmpty (NonEmpty, nonEmpty)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (maybeToList)
 import Data.Sequence qualified as Seq
 import Data.Set qualified as Set
 import Distributed.Consensus.Raft
@@ -10,7 +12,7 @@ import Network.GRPC.Raft (Node (..), Protobuf (..))
 import Sequencer
 import Sequencer.Protobuf ()
 import Test.Tasty (TestTree, defaultMain, testGroup)
-import Test.Tasty.HUnit (testCase, (@?=))
+import Test.Tasty.HUnit (assertBool, testCase, (@?=))
 
 main :: IO ()
 main =
@@ -20,7 +22,9 @@ main =
       [ roundTrips "RPC" rpcs,
         roundTrips "RPCResult" rpcResults,
         roundTrips "ClientRequest" clientRequests,
-        roundTrips "ClientResponse" clientResponses,
+        roundTrips "ClientResponses" (map pure clientResponses <> maybeToList (nonEmpty clientResponses)),
+        testCase "An empty batch of ClientResponses is rejected" $
+          assertBool "decoded an empty batch" (either (const True) (const False) (decodeProtobuf mempty :: Either String (NonEmpty (ClientResponse Node SequenceCounter)))),
         roundTrips "AdminRequest" adminRequests,
         roundTrips "AdminResponse" adminResponses
       ]

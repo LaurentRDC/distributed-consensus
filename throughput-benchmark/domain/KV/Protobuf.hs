@@ -7,6 +7,7 @@ module KV.Protobuf () where
 import Control.Monad ((>=>))
 import Data.Bits (toIntegralSized)
 import Data.Foldable (toList)
+import Data.List.NonEmpty (NonEmpty, nonEmpty)
 import Data.Map.Strict qualified as Map
 import Data.ProtoLens (decodeMessage, defMessage, encodeMessage)
 import Data.ProtoLens.Labels ()
@@ -32,9 +33,9 @@ instance Protobuf (ClientRequest Operation Node) where
   encodeProtobuf = encodeMessage . clientRequestToProto
   decodeProtobuf = decodeMessage >=> clientRequestFromProto
 
-instance Protobuf (ClientResponse Node Revision) where
-  encodeProtobuf = encodeMessage . clientResponseToProto
-  decodeProtobuf = decodeMessage >=> clientResponseFromProto
+instance Protobuf (NonEmpty (ClientResponse Node Revision)) where
+  encodeProtobuf = encodeMessage . clientResponsesToProto
+  decodeProtobuf = decodeMessage >=> clientResponsesFromProto
 
 instance Protobuf (AdminRequest Node) where
   encodeProtobuf = encodeMessage . adminRequestToProto
@@ -471,6 +472,12 @@ clientResponseToProto (Response rid leader payload) = case payload of
   ResponsePayload counter -> header & #result .~ revisionNumber counter
   where
     header = defMessage & #requestId .~ clientRequestIdToProto rid & #maybe'clusterLeader .~ (nodeToProto <$> leader)
+
+clientResponsesToProto :: NonEmpty (ClientResponse Node Revision) -> P.ClientResponses
+clientResponsesToProto responses = defMessage & #responses .~ map clientResponseToProto (toList responses)
+
+clientResponsesFromProto :: P.ClientResponses -> Either String (NonEmpty (ClientResponse Node Revision))
+clientResponsesFromProto m = traverse clientResponseFromProto (m ^. #responses) >>= maybe (Left "empty batch of ClientResponses") Right . nonEmpty
 
 clientResponseFromProto :: P.ClientResponse -> Either String (ClientResponse Node Revision)
 clientResponseFromProto m =

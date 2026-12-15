@@ -238,6 +238,10 @@ message ClientResponse {
   }
 }
 
+message ClientResponses {
+  repeated ClientResponse responses = 1;
+}
+
 // Administrators
 
 message AdminCommand {
