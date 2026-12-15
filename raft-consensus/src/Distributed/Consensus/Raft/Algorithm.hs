@@ -12,11 +12,11 @@ module Distributed.Consensus.Raft.Algorithm
 where
 
 import Control.Concurrent.Class.MonadMVar (MonadMVar)
-import Control.Concurrent.Class.MonadSTM (atomically, flushTQueue, readTQueue, readTVar, retry, tryPeekTQueue, tryPutTMVar, writeTQueue)
+import Control.Concurrent.Class.MonadSTM (atomically, flushTQueue, readTQueue, readTVar, readTVarIO, retry, tryPeekTQueue, tryPutTMVar, writeTQueue)
 import Control.Monad (forever, unless, void, when)
 import Control.Monad.Class.MonadAsync (MonadAsync, link, withAsync)
 import Control.Monad.Class.MonadFork (MonadFork, labelThisThread)
-import Control.Monad.Class.MonadThrow (MonadMask)
+import Control.Monad.Class.MonadThrow (MonadMask, finally)
 import Control.Monad.Class.MonadTimer (MonadTimer)
 import Control.Monad.Trans.Class (lift)
 import qualified Control.Monad.Trans.RWS.CPS as RWS
@@ -41,6 +41,7 @@ import Distributed.Consensus.Raft.Domain
     SnapshotMetadata (..),
     StateMachineStep (..),
     Term,
+    allNodes,
   )
 import Distributed.Consensus.Raft.Domain.Admin (AdminCommand (..), AdminRequest)
 import Distributed.Consensus.Raft.Domain.Client (ClientRequest)
@@ -67,6 +68,7 @@ import qualified Distributed.Consensus.Raft.Implementation as Impl
 import Distributed.Consensus.Raft.Log (Lookup (..), lastLogIndex, (!?))
 import qualified Distributed.Consensus.Raft.Log as Log
 import Distributed.Consensus.Raft.Messaging (Request (..), RequestPayload (..), Response (..), ResponsePayload (..))
+import qualified Distributed.Consensus.Raft.Messaging.Outbox as Outbox
 import Distributed.Consensus.Raft.Timer (pollTimer)
 import Distributed.Consensus.Raft.Transformer
   ( Config (..),
@@ -100,6 +102,7 @@ import Distributed.Consensus.Raft.Transformer
     matchIndex,
     newFollowerState,
     nextIndex,
+    outboxes,
     peers,
     pendingClusterMembershipChanges,
     pendingReadLeaderAcknowledgedBy,
@@ -108,12 +111,12 @@ import Distributed.Consensus.Raft.Transformer
     persistSnapshot,
     persistenceQueue,
     proposeClusterMembership,
+    registerOutbox,
     replicating,
     resetElectionTimer,
     resetHeartBeatTimer,
     restoreState,
     role,
-    runSend,
     self,
     sendAppendEntriesTo,
     serveReadOnlyQueries,
@@ -145,6 +148,7 @@ server = do
   queue <- view eventQueue
   writeQueue <- view persistenceQueue
   sessions <- view sessionTimers
+  boxes <- view outboxes
 
   s <- self
   env <- RWS.ask
@@ -160,7 +164,8 @@ server = do
           withAsyncLinked (receiveClientRequestsThread impl queue) $
             withAsyncLinked (receiveAdminRequestsThread impl queue) $
               withAsyncLinked (persistenceThread s impl queue writeQueue) $
-                fst <$> RWS.evalRWST serverMain env st
+                (fst <$> RWS.evalRWST serverMain env st)
+                  `finally` cancelOutboxes boxes
   where
     serverMain = do
       -- There are some initialization steps which require the configuration.
@@ -170,6 +175,8 @@ server = do
       followerProgress .= Map.fromSet (const (newFollowerState 0)) ps
 
       restoreState
+
+      use clusterConfiguration <&> allNodes >>= traverse_ registerOutbox
 
       -- NonMembers don't participate in elections, but also don't hold elections
       -- for themselves. This prevents a NonMember from electing itself as the leader
@@ -239,6 +246,9 @@ server = do
             go ((sessId, timer) : rest) =
               pollTimer timer >>= bool (go rest) (pure sessId)
 
+    cancelOutboxes boxes =
+      readTVarIO boxes >>= traverse_ Outbox.cancel . Map.elems
+
 handleEvent ::
   ( Ord node,
     MonadMask m,
@@ -307,9 +317,8 @@ handleClientRequest requests = do
   mLeaderId <- use currentLeader
   let respondNotLeader = do
         cv <- currentClusterView
-        runSend $
-          for_ requests $ \(Request reqId clientId _ _) ->
-            Transformer.sendClientResponse clientId (Response reqId mLeaderId (NotLeader cv))
+        for_ requests $ \(Request reqId clientId _ _) ->
+          Transformer.sendClientResponse clientId (Response reqId mLeaderId (NotLeader cv))
 
   use role >>= \case
     NonMember -> respondNotLeader
@@ -322,8 +331,8 @@ handleClientRequest requests = do
       for_ entries $ \case
         LogEntryCommand (Command rid oldestOutstanding entry) ->
           trace (\ctx -> CommandReceived ctx rid oldestOutstanding entry)
-        LogEntrySessionRegistered rid sessId ->
-          trace (\ctx -> SessionRegistrationReceived ctx rid sessId)
+        LogEntrySessionRegistered rid sessId clientNode ->
+          trace (\ctx -> SessionRegistrationReceived ctx rid sessId clientNode)
         _ -> pure ()
 
       -- Special case: if this leader is the only node in the cluster,
@@ -408,23 +417,22 @@ handleAppendEntries (AppendEntries leaderTerm leaderNode prevLogIndex previousLo
             ourLastIndex
               | inSnapshot = lastIncludedIndex
               | otherwise = Log.lastLogIndex entries
-        runSend $
-          Transformer.sendRPCResult
-            leaderNode
-            ( AER
-                ( AppendEntriesResult
-                    { aerCurrentTerm = ourTerm,
-                      aerNode = s,
-                      -- We can speed up node recovery by considering that a log entry
-                      -- that's in our snapshot has been appended, from the point-of-view
-                      -- of the leader
-                      aerMatch = inSnapshot,
-                      aerNewEntryLogIndex = ourLastIndex,
-                      aerPrevLogIndex = prevLogIndex,
-                      aerReadOnlySeqNum = leaderReadOnlySeqNum
-                    }
-                )
-            )
+        Transformer.sendRPCResult
+          leaderNode
+          ( AER
+              ( AppendEntriesResult
+                  { aerCurrentTerm = ourTerm,
+                    aerNode = s,
+                    -- We can speed up node recovery by considering that a log entry
+                    -- that's in our snapshot has been appended, from the point-of-view
+                    -- of the leader
+                    aerMatch = inSnapshot,
+                    aerNewEntryLogIndex = ourLastIndex,
+                    aerPrevLogIndex = prevLogIndex,
+                    aerReadOnlySeqNum = leaderReadOnlySeqNum
+                  }
+              )
+          )
       else do
         -- TODO: unify the logic below with
         --       appendLogEntries
@@ -460,20 +468,19 @@ handleAppendEntries (AppendEntries leaderTerm leaderNode prevLogIndex previousLo
 
         let lastVerifiedIndex = prevLogIndex + fromIntegral (length newEntries)
 
-        runSend $
-          Transformer.sendRPCResult
-            leaderNode
-            ( AER
-                ( AppendEntriesResult
-                    { aerCurrentTerm = ourTerm,
-                      aerNode = s,
-                      aerMatch = True,
-                      aerNewEntryLogIndex = lastVerifiedIndex,
-                      aerPrevLogIndex = prevLogIndex,
-                      aerReadOnlySeqNum = leaderReadOnlySeqNum
-                    }
-                )
-            )
+        Transformer.sendRPCResult
+          leaderNode
+          ( AER
+              ( AppendEntriesResult
+                  { aerCurrentTerm = ourTerm,
+                    aerNode = s,
+                    aerMatch = True,
+                    aerNewEntryLogIndex = lastVerifiedIndex,
+                    aerPrevLogIndex = prevLogIndex,
+                    aerReadOnlySeqNum = leaderReadOnlySeqNum
+                  }
+              )
+          )
         ourCommitIndex <- use commitIndex
         let newCommitIndex = min leaderCommitIndex lastVerifiedIndex
         when (newCommitIndex > ourCommitIndex) $ do
@@ -551,7 +558,8 @@ handleAppendEntriesResult (AppendEntriesResult responderTerm responderNode respo
 handleTermNumber ::
   ( MonadMVar m,
     MonadAsync m,
-    MonadTimer m
+    MonadTimer m,
+    Ord node
   ) =>
   Term -> RaftT entry node result state m Ordering
 handleTermNumber newTerm = do
@@ -582,16 +590,15 @@ handleRequestVote (RequestVote candidateTerm candidateNode candidateLastLogIndex
   trace (\ctx -> VoteRequestedBy ctx candidateTerm candidateNode)
   case termOrdering of
     LT ->
-      runSend $
-        Transformer.sendRPCResult
-          candidateNode
-          ( RVR $
-              RequestVoteResult
-                { rvrVoterNode = s,
-                  rvrVoterTerm = ourTerm,
-                  rvrVoteGranted = False
-                }
-          )
+      Transformer.sendRPCResult
+        candidateNode
+        ( RVR $
+            RequestVoteResult
+              { rvrVoterNode = s,
+                rvrVoterTerm = ourTerm,
+                rvrVoteGranted = False
+              }
+        )
     _ -> do
       when (termOrdering == GT) $ leaderStepDown Nothing
       mAlreadyVoted <- use votedFor
@@ -606,54 +613,50 @@ handleRequestVote (RequestVote candidateTerm candidateNode candidateLastLogIndex
               grantVote ourTerm
               trace (\ctx -> VotedFor ctx candidateTerm candidateNode)
             else do
-              runSend $
-                Transformer.sendRPCResult
-                  candidateNode
-                  ( RVR $
-                      RequestVoteResult
-                        { rvrVoterNode = s,
-                          rvrVoterTerm = ourTerm,
-                          rvrVoteGranted = False
-                        }
-                  )
+              Transformer.sendRPCResult
+                candidateNode
+                ( RVR $
+                    RequestVoteResult
+                      { rvrVoterNode = s,
+                        rvrVoterTerm = ourTerm,
+                        rvrVoteGranted = False
+                      }
+                )
         -- We already voted for this candidate
         Just someCandidate
           | someCandidate == candidateNode ->
-              runSend $
-                Transformer.sendRPCResult
-                  candidateNode
-                  ( RVR $
-                      RequestVoteResult
-                        { rvrVoterNode = s,
-                          rvrVoterTerm = ourTerm,
-                          rvrVoteGranted = True
-                        }
-                  )
+              Transformer.sendRPCResult
+                candidateNode
+                ( RVR $
+                    RequestVoteResult
+                      { rvrVoterNode = s,
+                        rvrVoterTerm = ourTerm,
+                        rvrVoteGranted = True
+                      }
+                )
         -- We already voted, for another candidate
         Just _ ->
-          runSend $
-            Transformer.sendRPCResult
-              candidateNode
-              ( RVR $
-                  RequestVoteResult
-                    { rvrVoterNode = s,
-                      rvrVoterTerm = ourTerm,
-                      rvrVoteGranted = False
-                    }
-              )
+          Transformer.sendRPCResult
+            candidateNode
+            ( RVR $
+                RequestVoteResult
+                  { rvrVoterNode = s,
+                    rvrVoterTerm = ourTerm,
+                    rvrVoteGranted = False
+                  }
+            )
   where
     grantVote ourTerm = do
       s <- self
-      runSend $
-        Transformer.sendRPCResult
-          candidateNode
-          ( RVR $
-              RequestVoteResult
-                { rvrVoterNode = s,
-                  rvrVoterTerm = ourTerm,
-                  rvrVoteGranted = True
-                }
-          )
+      Transformer.sendRPCResult
+        candidateNode
+        ( RVR $
+            RequestVoteResult
+              { rvrVoterNode = s,
+                rvrVoterTerm = ourTerm,
+                rvrVoteGranted = True
+              }
+        )
       r <- use role
       when (r == Follower) resetElectionTimer
 
@@ -679,7 +682,7 @@ handleRequestVoteResult (RequestVoteResult voter voterTerm votedForUs) = do
             trace (`VoteDeniedFrom` voter)
 
 handleInstallSnapshot ::
-  (MonadMVar m, MonadAsync m, MonadTimer m) =>
+  (MonadMVar m, MonadAsync m, MonadTimer m, Ord node) =>
   InstallSnapshot node result state -> RaftT entry node result state m ()
 handleInstallSnapshot (InstallSnapshot leaderTerm leaderNode snapshot) =
   handleTermNumber leaderTerm >>= \case
@@ -691,7 +694,7 @@ handleInstallSnapshot (InstallSnapshot leaderTerm leaderNode snapshot) =
         <$> use term
         <*> (view configuration <&> nodeId)
         <*> pure (sMetadata snapshot)
-        >>= runSend . Transformer.sendRPCResult leaderNode . ISR
+        >>= Transformer.sendRPCResult leaderNode . ISR
     _ -> do
       becomeFollower (Just leaderNode)
       persistSnapshot snapshot
@@ -699,7 +702,7 @@ handleInstallSnapshot (InstallSnapshot leaderTerm leaderNode snapshot) =
         <$> use term
         <*> (view configuration <&> nodeId)
         <*> pure (sMetadata snapshot)
-        >>= runSend . Transformer.sendRPCResult leaderNode . ISR
+        >>= Transformer.sendRPCResult leaderNode . ISR
 
 handleInstallSnapshotResult ::
   ( Ord node,
@@ -730,14 +733,14 @@ handleClusterMembershipRequest request = do
         ClusterMembershipJoinRequest r -> (r, ClusterMembershipJoinResult)
         ClusterMembershipLeaveRequest r -> (r, ClusterMembershipLeaveResult)
   use role >>= \case
-    NonMember -> self >>= \s -> runSend $ Transformer.sendRPCResult requester (CMR (resultCtor (Left (ClusterMembershipNoKnownLeader s))))
-    Candidate -> self >>= \s -> runSend $ Transformer.sendRPCResult requester (CMR (resultCtor (Left (ClusterMembershipNoKnownLeader s))))
+    NonMember -> self >>= \s -> Transformer.sendRPCResult requester (CMR (resultCtor (Left (ClusterMembershipNoKnownLeader s))))
+    Candidate -> self >>= \s -> Transformer.sendRPCResult requester (CMR (resultCtor (Left (ClusterMembershipNoKnownLeader s))))
     Follower ->
       use currentLeader >>= \case
         Nothing -> do
           s <- self
-          runSend $ Transformer.sendRPCResult requester (CMR (resultCtor (Left (ClusterMembershipNoKnownLeader s))))
-        Just leader -> runSend $ Transformer.sendRPC leader (CM request) -- forward to leader
+          Transformer.sendRPCResult requester (CMR (resultCtor (Left (ClusterMembershipNoKnownLeader s))))
+        Just leader -> Transformer.sendRPC leader (CM request) -- forward to leader
     Leader -> do
       s <- self
       pending <- pendingClusterMembershipChanges
@@ -747,7 +750,7 @@ handleClusterMembershipRequest request = do
             ClusterMembershipJoinRequest r -> r `Set.member` cluster
             ClusterMembershipLeaveRequest r -> r `Set.notMember` cluster
 
-          ongoing = runSend $ Transformer.sendRPCResult requester (CMR (resultCtor (Left (OngoingClusterMembershipChange s))))
+          ongoing = Transformer.sendRPCResult requester (CMR (resultCtor (Left (OngoingClusterMembershipChange s))))
       use clusterConfiguration >>= \case
         -- By design, we cannot handle more than one membership request
         -- at a time. The requester must retry later.
@@ -761,10 +764,10 @@ handleClusterMembershipRequest request = do
           -- and subsequent times to better track executions
           | alreadySettled cluster -> do
               trace (`MembershipChangeAlreadySettled` requester)
-              runSend $ Transformer.sendRPCResult requester (CMR (resultCtor (Right s)))
+              Transformer.sendRPCResult requester (CMR (resultCtor (Right s)))
           | otherwise -> do
               trace MembershipChangeInitiated
-              runSend $ Transformer.sendRPCResult requester (CMR (resultCtor (Right s)))
+              Transformer.sendRPCResult requester (CMR (resultCtor (Right s)))
 
               case request of
                 ClusterMembershipJoinRequest _ -> do
@@ -775,7 +778,7 @@ handleClusterMembershipRequest request = do
                       <*> self
                       <*> currentSnapshot
                     )
-                    >>= runSend . Transformer.sendRPC requester . IS
+                    >>= Transformer.sendRPC requester . IS
                   proposeClusterMembership (Joint cluster (Set.insert requester cluster))
                 ClusterMembershipLeaveRequest _ ->
                   proposeClusterMembership (Joint cluster (Set.delete requester cluster))
@@ -783,7 +786,8 @@ handleClusterMembershipRequest request = do
 handleClusterMembershipResult ::
   ( MonadMVar m,
     MonadAsync m,
-    MonadTimer m
+    MonadTimer m,
+    Ord node
   ) =>
   ClusterMembershipResult node -> RaftT entry node result state m ()
 handleClusterMembershipResult = \case
@@ -794,18 +798,18 @@ handleClusterMembershipResult = \case
   ClusterMembershipLeaveResult (Right _) -> pure () -- Nothing to do until log entry is applied
   ClusterMembershipLeaveResult (Left _) -> pure ()
 
-handleAdminRequest :: (MonadMVar m, MonadAsync m) => AdminRequest node -> RaftT entry node result state m ()
+handleAdminRequest :: (Ord node, MonadMVar m, MonadAsync m) => AdminRequest node -> RaftT entry node result state m ()
 handleAdminRequest (Request reqId adminId _lowestOutstandingSeqNum (RegisterSession (Nonce hi lo))) = do
   -- TODO: register session and generate a session ID
   --       Currently, admins do not have non-idempotent request types,
   --       so it doesn't have the same mechanism that clients do
   cv <- currentClusterView
   mLeader <- use currentLeader
-  runSend (Transformer.sendAdminResponse adminId (Response reqId mLeader (SessionRegistered (SessionId hi lo) cv)))
+  Transformer.sendAdminResponse adminId (Response reqId mLeader (SessionRegistered (SessionId hi lo) cv))
 handleAdminRequest (Request reqId adminId _lowestOutstandingSeqNum Heartbeat) = do
   mLeader <- use currentLeader
   clusterView <- currentClusterView
-  runSend (Transformer.sendAdminResponse adminId (Response reqId mLeader (HeartbeatEcho clusterView)))
+  Transformer.sendAdminResponse adminId (Response reqId mLeader (HeartbeatEcho clusterView))
 handleAdminRequest req@(Request reqId adminId _lowestOutstandingSeqNum (RequestPayload command)) = do
   trace (`AdminRequestReceived` req)
   mLeaderId <- use currentLeader
@@ -813,20 +817,19 @@ handleAdminRequest req@(Request reqId adminId _lowestOutstandingSeqNum (RequestP
   case command of
     ShutDown -> do
       view exitLock >>= lift . atomically . void . (`tryPutTMVar` ())
-      runSend $ Transformer.sendAdminResponse adminId (Response reqId mLeaderId (ResponsePayload Admin.ShutdownInitiated))
+      Transformer.sendAdminResponse adminId (Response reqId mLeaderId (ResponsePayload Admin.ShutdownInitiated))
     GetClusterConfiguration ->
       use role >>= \case
         Leader ->
           use clusterConfiguration >>= \conf ->
-            runSend $
-              Transformer.sendAdminResponse
-                adminId
-                (Response reqId mLeaderId (ResponsePayload $ Admin.ClusterConfigurationIs conf))
-        _ -> runSend $ Transformer.sendAdminResponse adminId (Response reqId mLeaderId (NotLeader cv))
+            Transformer.sendAdminResponse
+              adminId
+              (Response reqId mLeaderId (ResponsePayload $ Admin.ClusterConfigurationIs conf))
+        _ -> Transformer.sendAdminResponse adminId (Response reqId mLeaderId (NotLeader cv))
     (JoinCluster target) -> do
-      self >>= runSend . Transformer.sendRPC target . CM . ClusterMembershipJoinRequest
-      runSend $ Transformer.sendAdminResponse adminId (Response reqId mLeaderId (ResponsePayload Admin.JoinInitiated))
+      self >>= Transformer.sendRPC target . CM . ClusterMembershipJoinRequest
+      Transformer.sendAdminResponse adminId (Response reqId mLeaderId (ResponsePayload Admin.JoinInitiated))
     LeaveCluster -> do
       s <- self
       enqueueEvent (EventRPC (CM (ClusterMembershipLeaveRequest s)))
-      runSend $ Transformer.sendAdminResponse adminId (Response reqId mLeaderId (ResponsePayload Admin.LeaveInitiated))
+      Transformer.sendAdminResponse adminId (Response reqId mLeaderId (ResponsePayload Admin.LeaveInitiated))

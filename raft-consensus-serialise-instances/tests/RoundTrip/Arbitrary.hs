@@ -121,7 +121,7 @@ deriving via GenericArbitrary (ClusterView node) instance (Ord node, Arbitrary n
 
 deriving via GenericArbitrary SnapshotMetadata instance Arbitrary SnapshotMetadata
 
-deriving via GenericArbitrary (ClientSessionState result) instance (Arbitrary result) => Arbitrary (ClientSessionState result)
+deriving via GenericArbitrary (ClientSessionState node result) instance (Arbitrary node, Arbitrary result) => Arbitrary (ClientSessionState node result)
 
 deriving via GenericArbitrary (Snapshot node result state) instance (Ord node, Arbitrary node, Arbitrary result, Arbitrary state) => Arbitrary (Snapshot node result state)
 

@@ -1,13 +1,10 @@
 # Revision history for raft-consensus
 
-## Unreleased
-
-
-
 ## 0.3.1.0
 
+* Improved performance significantly by pinning a thread responsible for sending messages to each counterparty (client, cluster node) (#34)
 * Fixed an issue where a crashed node may be extremely slow to recover.
-* Fixed an issue where a snapshot being applied could leave inconsistent log entries, leading to an incoherent log.
+* Fixed an issue where a snapshot being applied could leave inconsistent log entries, leading to an incoherent log. (#30)
 * Fixed a potential issue where a stale snapshot (e.g. from a delayed RPC) could be applied.
 
 ## 0.3.0.0

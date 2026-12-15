@@ -235,7 +235,7 @@ data LogEntry entry node
   = LogEntryCommand (Command entry)
   | LogEntryLeaderChange
   | LogEntryMembershipChange (ClusterConfiguration node)
-  | LogEntrySessionRegistered !ClientRequestId !SessionId
+  | LogEntrySessionRegistered !ClientRequestId !SessionId node
   | LogEntrySessionExpired !SessionId
   deriving (Eq, Show, Ord, Generic)
 
@@ -400,7 +400,7 @@ data RaftTrace entry node result state
     -- All Commands should have the same request ID
     CommandReceived (EventContext node) !ClientRequestId !SequenceNum entry
   | CommandResultResponded (EventContext node) (CommandResponse node result)
-  | SessionRegistrationReceived (EventContext node) !ClientRequestId !SessionId
+  | SessionRegistrationReceived (EventContext node) !ClientRequestId !SessionId !node
   | SessionRegistrationResponded (EventContext node) !SessionRegistrationResponse
   | -- TODO: better traching of new joining/leaving cluster
     MembershipChangeInitiated (EventContext node)

@@ -1,8 +1,11 @@
 {-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE NumericUnderscores #-}
 {-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE TupleSections #-}
+
+{- HLINT ignore "Functor law" -}
 
 module Distributed.Consensus.Raft.Transformer
   ( module Distributed.Consensus.Raft.Transformer.Definition,
@@ -46,6 +49,10 @@ module Distributed.Consensus.Raft.Transformer
     pendingClusterMembershipChanges,
     proposeClusterMembership,
 
+    -- ** Messaging
+    registerOutbox,
+    deregisterOutbox,
+
     -- ** Roles
     becomeFollower,
     becomeNonMember,
@@ -71,10 +78,11 @@ import Control.Concurrent.Class.MonadSTM
     readTMVar,
     readTQueue,
     readTVarIO,
+    stateTVar,
     writeTQueue,
   )
-import Control.Monad (unless, void, when)
-import Control.Monad.Class.MonadAsync (MonadAsync, async, mapConcurrently_)
+import Control.Monad (forM_, unless, void, when)
+import Control.Monad.Class.MonadAsync (MonadAsync, async)
 import Control.Monad.Class.MonadFork (MonadFork)
 import Control.Monad.Class.MonadSTM (MonadSTM)
 import Control.Monad.Class.MonadThrow (MonadMask)
@@ -102,6 +110,7 @@ import Distributed.Consensus.Raft.Domain
     StateMachineStep (..),
     Term,
     allNodes,
+    cssNode,
     cssResponseCache,
     hasQuorum,
     newClientSessionState,
@@ -114,12 +123,17 @@ import qualified Distributed.Consensus.Raft.Implementation as Impl
 import Distributed.Consensus.Raft.Log (Lookup (..), logEntries)
 import qualified Distributed.Consensus.Raft.Log as Log
 import Distributed.Consensus.Raft.Messaging (Request (..), RequestPayload (..), Response (..), ResponsePayload (..))
+import Distributed.Consensus.Raft.Messaging.Outbox
+import qualified Distributed.Consensus.Raft.Messaging.Outbox as Outbox
 import Distributed.Consensus.Raft.Timer (Microseconds, awaitTimer, newTimer, resetTimer)
 import Distributed.Consensus.Raft.Transformer.Definition
 import Lens.Micro.Platform
   ( assign,
     at,
     filtered,
+    folding,
+    preview,
+    traverseOf_,
     use,
     view,
     (%=),
@@ -170,36 +184,42 @@ enqueueEvent event = do
   queue <- view eventQueue
   lift $ atomically $ writeTQueue queue event
 
+sendTo :: (Ord node, MonadAsync m) => node -> Outgoing entry node result state -> RaftT entry node result state m ()
+sendTo destination message = do
+  view outboxes >>= lift . readTVarIO <&> Map.lookup destination >>= \case
+    Just outbox -> lift (Outbox.enqueue message outbox)
+    -- This is the slow path, where we don't have a prepared outbox for the destination.
+    --
+    -- This should basically never happen.
+    -- TODO: figure out how to prevent this
+    Nothing -> view implementation >>= lift . void . async . (`send` message)
+  where
+    send impl = \case
+      OutRPC rpc -> impl.networking.sendRPC destination rpc
+      OutRPCResult result -> impl.networking.sendRPCResult destination result
+      OutClientResponse response -> impl.networking.sendClientResponse destination response
+      OutAdminResponse response -> impl.networking.sendAdminResponse destination response
+
 -- | Send a 'RPC' to another node.
 --
 -- To send a 'RPC' to multiple other nodes, concurrently, see 'sendRPCConcurrently'
-sendRPC :: (Monad m) => node -> RPC entry node result state -> RaftSendT entry node result state m ()
-sendRPC node rpc = do
-  impl <- view implementation
-  lift $ impl.networking.sendRPC node rpc
+sendRPC :: (MonadAsync m, Ord node) => node -> RPC entry node result state -> RaftT entry node result state m ()
+sendRPC node rpc = sendTo node (OutRPC rpc)
 
 -- | Send a 'RPC' concurrently to other nodes.
 --
 -- To send a 'RPC' to a single node, see 'sendRPC'
-sendRPCConcurrently :: (MonadAsync m) => Set node -> RPC entry node result state -> RaftSendT entry node result state m ()
-sendRPCConcurrently nodes rpc = do
-  impl <- view implementation
-  lift $ mapConcurrently_ (flip impl.networking.sendRPC rpc) nodes
+sendRPCConcurrently :: (MonadAsync m, Ord node) => Set node -> RPC entry node result state -> RaftT entry node result state m ()
+sendRPCConcurrently nodes rpc = forM_ nodes (`sendRPC` rpc)
 
-sendRPCResult :: (Monad m) => node -> RPCResult node result -> RaftSendT entry node result state m ()
-sendRPCResult node rpc = do
-  impl <- view implementation
-  lift $ impl.networking.sendRPCResult node rpc
+sendRPCResult :: (Ord node, MonadAsync m) => node -> RPCResult node result -> RaftT entry node result state m ()
+sendRPCResult node rpc = sendTo node (OutRPCResult rpc)
 
-sendClientResponse :: (Monad m) => node -> ClientResponse node result -> RaftSendT entry node result state m ()
-sendClientResponse node response = do
-  impl <- view implementation
-  lift $ impl.networking.sendClientResponse node response
+sendClientResponse :: (MonadAsync m, Ord node) => node -> ClientResponse node result -> RaftT entry node result state m ()
+sendClientResponse node response = sendTo node (OutClientResponse response)
 
-sendAdminResponse :: (Monad m) => node -> AdminResponse node -> RaftSendT entry node result state m ()
-sendAdminResponse admin response = do
-  impl <- view implementation
-  lift $ impl.networking.sendAdminResponse admin response
+sendAdminResponse :: (Ord node, MonadAsync m) => node -> AdminResponse node -> RaftT entry node result state m ()
+sendAdminResponse admin response = sendTo admin (OutAdminResponse response)
 
 whenRole ::
   (Monad m) =>
@@ -275,7 +295,7 @@ sendAppendEntriesTo destination = do
             <*> use commitIndex
             <*> use readOnlySequenceNum
           )
-          >>= runSend . sendRPC destination . AE
+          >>= sendRPC destination . AE
 
         -- Advanding 'nextIndex' optimistically is an excellent performance optimization.
         -- If the follower is known to be up-to-date ('replicating'), then we can assume
@@ -292,13 +312,15 @@ sendAppendEntriesTo destination = do
             <*> (view configuration <&> nodeId)
             <*> currentSnapshot
         )
-          >>= runSend . sendRPC destination . IS
+          >>= sendRPC destination . IS
 
 applyEntry ::
   ( Ord node,
     MonadMVar m,
     MonadAsync m,
-    MonadTimer m
+    MonadTimer m,
+    MonadFork m,
+    MonadMask m
   ) =>
   Term ->
   LogIndex ->
@@ -349,14 +371,15 @@ applyEntry
 applyEntry _entryTerm _entryIndex (LogEntryCommand (Command (ClientRegistrationId {}) _ _)) =
   -- This should be impossible!
   pure Nothing
-applyEntry _entryTerm _entryIndex (LogEntrySessionRegistered reqId sessionId) = do
+applyEntry _entryTerm _entryIndex (LogEntrySessionRegistered reqId sessionId clientNode) = do
   -- Recall that there's a deterministic function between the client-supplied 'Nonce'
   -- and 'SessionId'. Hence, we can check for a duplicate registered session by checking
   -- for an existing 'SessionId'!
   alreadyRegistered <- use clientSessions <&> Map.member sessionId
 
   unless alreadyRegistered $ do
-    clientSessions %= Map.insert sessionId newClientSessionState
+    clientSessions %= Map.insert sessionId (newClientSessionState clientNode)
+    registerOutbox clientNode
     st <- view sessionTimers
     r <- use role
     lift $ do
@@ -368,6 +391,9 @@ applyEntry _entryTerm _entryIndex (LogEntrySessionRegistered reqId sessionId) = 
     trace (`ClientSessionRegistered` sessionId)
   pure $ Just $ SRR (SessionRegistrationResponse sessionId reqId)
 applyEntry _entryTerm _entryIndex (LogEntrySessionExpired sessionId) = do
+  -- If a session exists for the node that has this session ID, deregister the outbox
+  use clientSessions >>= traverseOf_ (at sessionId . folding (preview (_Just . cssNode))) deregisterOutbox
+
   evictSession sessionId
   trace (`ClientSessionExpired` sessionId)
   pure Nothing
@@ -494,15 +520,14 @@ applyCommittedEntries = do
             Nothing -> pure () -- TODO: isn't this unexpected?
             Just requester -> do
               for_ responses $ \response -> do
-                runSend $
-                  sendClientResponse
-                    requester
-                    ( Response
-                        { responseRequestId = reqId,
-                          responseClusterLeader = Just leaderId,
-                          responsePayload = response
-                        }
-                    )
+                sendClientResponse
+                  requester
+                  ( Response
+                      { responseRequestId = reqId,
+                        responseClusterLeader = Just leaderId,
+                        responsePayload = response
+                      }
+                  )
 
                 case response of
                   ResponsePayload r -> trace (`CommandResultResponded` CommandResponse r reqId)
@@ -580,7 +605,7 @@ updateMatchIndex responder ackedIndex = do
 -- Non-command requests (e.g. heartbeats) are handled here,
 -- such that the length of the output may not match the length of the input
 acceptClientRequests ::
-  (MonadMVar m, MonadAsync m, MonadTimer m) =>
+  (MonadMVar m, MonadAsync m, MonadTimer m, Ord node) =>
   -- | Client node
   NonEmpty (ClientRequest entry node) ->
   RaftT entry node result state m [LogEntry entry node]
@@ -598,7 +623,7 @@ acceptClientRequests requests = do
       RegisterSession nonce -> do
         currentClientRequests %= Map.insert clientReqId clientId
         let sessionId = newSessionId nonce
-        pure $ Just $ LogEntrySessionRegistered clientReqId sessionId
+        pure $ Just $ LogEntrySessionRegistered clientReqId sessionId clientId
       Heartbeat -> do
         for_ (clientRequestSessionId clientReqId) $ \sessionId -> do
           st <- view sessionTimers
@@ -608,11 +633,9 @@ acceptClientRequests requests = do
               <&> Map.lookup sessionId
               >>= traverse_ (resetTimer 60_000_000)
 
-          runSend
-            ( sendClientResponse
-                clientId
-                (Response clientReqId (Just s) (HeartbeatEcho cv))
-            )
+          sendClientResponse
+            clientId
+            (Response clientReqId (Just s) (HeartbeatEcho cv))
         pure Nothing
       RequestPayload entry -> do
         case sm entry of
@@ -740,15 +763,14 @@ serveReadOnlyQueries = whenRole Leader $ do
   st <- use internalState
   for_ (Map.toList ready) $ \(reqId, request) -> do
     let result = request ^. pendingReadProjection $ st
-    runSend $
-      sendClientResponse
-        (request ^. pendingReadClient)
-        ( Response
-            { responseRequestId = reqId,
-              responseClusterLeader = Just leaderId,
-              responsePayload = ResponsePayload result
-            }
-        )
+    sendClientResponse
+      (request ^. pendingReadClient)
+      ( Response
+          { responseRequestId = reqId,
+            responseClusterLeader = Just leaderId,
+            responsePayload = ResponsePayload result
+          }
+      )
 
     trace (`CommandResultResponded` CommandResponse result reqId)
 
@@ -898,7 +920,9 @@ pendingClusterMembershipChanges =
 setClusterMembership ::
   ( Ord node,
     MonadMVar m,
-    MonadAsync m
+    MonadAsync m,
+    MonadFork m,
+    MonadMask m
   ) =>
   LogIndex ->
   ClusterConfiguration node ->
@@ -906,6 +930,18 @@ setClusterMembership ::
 setClusterMembership entryIndex clusterConf = do
   clusterConfiguration .= clusterConf
   latestClusterConfiguration .= entryIndex
+
+  let cluster = allNodes clusterConf
+  boxes <- view outboxes
+  (regNodes, deregNodes) <-
+    lift (readTVarIO boxes) <&> Map.keysSet <&> \currentNodesWithOutboxes ->
+      ( cluster `Set.difference` currentNodesWithOutboxes,
+        currentNodesWithOutboxes `Set.difference` cluster
+      )
+
+  traverse_ registerOutbox regNodes
+  traverse_ deregisterOutbox deregNodes
+
   trace (`MembershipChangeApplied` clusterConf)
   whenRole Leader $ do
     s <- self
@@ -934,6 +970,37 @@ unifyCluster = do
   use clusterConfiguration >>= \case
     Joint _ after | not pending -> proposeClusterMembership (Simple after)
     _ -> pure ()
+
+registerOutbox :: (Ord node, MonadAsync m, MonadFork m, MonadMask m) => node -> RaftT entry node result state m ()
+registerOutbox clientNode = do
+  boxes <- view outboxes
+  lift (readTVarIO boxes) <&> Map.lookup clientNode >>= \case
+    Just _ -> pure ()
+    Nothing -> do
+      impl <- view implementation
+      lift $ do
+        box <- Outbox.newOutbox impl clientNode
+        atomically (modifyTVar' boxes (Map.insert clientNode box))
+
+deregisterOutbox :: (Ord node, MonadAsync m) => node -> RaftT entry node result state m ()
+deregisterOutbox clientNode = do
+  boxes <- view outboxes
+  lift
+    ( atomically $
+        stateTVar
+          boxes
+          ( \bx ->
+              -- TODO: In containers 0.8.1, use Data.Map.Strict.pop
+              Map.lookup clientNode bx
+                & maybe
+                  (Nothing, bx)
+                  (\b -> (Just b, Map.delete clientNode bx))
+          )
+    )
+    -- Closing the outbox, rather than cancelling, lets the inner messaging thread send out
+    -- all of the last messages it holds. Garbage collection will then collect the box since
+    -- nothing will point to it
+    >>= traverse_ (lift . Outbox.close)
 
 becomeLeader ::
   ( Ord node,
@@ -969,7 +1036,7 @@ becomeLeader = do
 
 -- | Reply to clients that the leader is stepping down. This function does nothing
 -- if the role isn't 'Leader'
-leaderStepDown :: (MonadAsync m) => Maybe node -> RaftT entry node result state m ()
+leaderStepDown :: (MonadAsync m, Ord node) => Maybe node -> RaftT entry node result state m ()
 leaderStepDown mNewLeader = whenRole Leader $ do
   -- Wait for writes to complete
   persistQueue <- view persistenceQueue
@@ -978,23 +1045,23 @@ leaderStepDown mNewLeader = whenRole Leader $ do
   clientReqs <- use currentClientRequests
   cv <- currentClusterView
   for_ (Map.toList clientReqs) $ \(reqId, requester) -> do
-    runSend $ sendClientResponse requester (Response reqId mNewLeader (NotLeader cv))
+    sendClientResponse requester (Response reqId mNewLeader (NotLeader cv))
 
   currentClientRequests .= mempty
 
   readRequests <- use pendingReadRequests
   for_ (Map.toList readRequests) $ \(reqId, request) -> do
-    runSend $
-      sendClientResponse
-        (request ^. pendingReadClient)
-        (Response reqId mNewLeader (NotLeader cv))
+    sendClientResponse
+      (request ^. pendingReadClient)
+      (Response reqId mNewLeader (NotLeader cv))
 
   pendingReadRequests .= mempty
 
 becomeFollower ::
   ( MonadMVar m,
     MonadAsync m,
-    MonadTimer m
+    MonadTimer m,
+    Ord node
   ) =>
   -- | Leader if known
   Maybe node ->
@@ -1050,7 +1117,7 @@ becomeCandidate = do
                 rvCandidateLastLogEntryIndex = lastLogIx,
                 rvCandidateLastLogEntryTerm = lastLogTerm
               }
-    peers >>= (runSend . (`sendRPCConcurrently` rpc))
+    peers >>= (`sendRPCConcurrently` rpc)
 
 checkElection ::
   ( Ord node,
@@ -1064,7 +1131,7 @@ checkElection = do
   when q becomeLeader
 
 becomeNonMember ::
-  (MonadMVar m, MonadAsync m) =>
+  (MonadMVar m, MonadAsync m, Ord node) =>
   RaftT entry node result state m ()
 becomeNonMember = do
   r <- use role

@@ -13,16 +13,13 @@ module Distributed.Consensus.Raft.Transformer.Definition
     eventQueue,
     persistenceQueue,
     sessionTimers,
+    outboxes,
     heartBeatTimer,
     electionTimer,
     exitLock,
 
     -- ** Persistence batching
     PersistenceBatch (..),
-
-    -- ** Read-only operations
-    RaftSendT,
-    runSend,
 
     -- * Internal Raft state
     RaftState,
@@ -86,11 +83,8 @@ import Control.Concurrent.Class.MonadSTM
     newTQueueIO,
     newTVarIO,
   )
-import Control.Monad (void)
-import Control.Monad.Class.MonadAsync (MonadAsync, async)
 import Control.Monad.Class.MonadSTM (MonadSTM)
 import Control.Monad.IO.Class (MonadIO)
-import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.RWS.CPS
   ( RWST,
     ask,
@@ -103,7 +97,6 @@ import Control.Monad.Trans.RWS.CPS
     put,
     state,
   )
-import Control.Monad.Trans.Reader (ReaderT, runReaderT)
 import Data.Map.Strict (Map)
 import Data.Set (Set)
 import qualified Data.Set as Set
@@ -124,6 +117,7 @@ import Distributed.Consensus.Raft.Implementation
     LogEntry,
   )
 import Distributed.Consensus.Raft.Log (Log, newLog)
+import Distributed.Consensus.Raft.Messaging.Outbox (Outbox)
 import Distributed.Consensus.Raft.Timer (Microseconds, Timer, newTimer)
 import Lens.Micro.Platform (makeLenses)
 import System.Random (StdGen, mkStdGen64)
@@ -140,20 +134,6 @@ type RaftT entry node result state m =
     ()
     (RaftState entry node result state)
     m
-
--- | This type exists so that we can spin out asynchronous threads
--- for sending messages
-type RaftSendT entry node result state m =
-  ReaderT
-    (RaftEnv entry node result state m)
-    m
-
--- | Run an action of type 'RaftSendT' asynchronously
-runSend ::
-  (MonadAsync m) =>
-  RaftSendT entry node result state m () ->
-  RaftT entry node result state m ()
-runSend act = ask >>= lift . void . async . runReaderT act
 
 -- | How a server starts up with respect to a cluster.
 data ClusterState node
@@ -211,7 +191,7 @@ data RaftState entry node result state = RaftState
     _readOnlySeqBroadcast :: !ReadOnlySequenceNum,
     -- | 'True' if a snapshot is currently being written to storage, which is done asynchronously.
     _snapshotInProgress :: !Bool,
-    _clientSessions :: !(Map SessionId (ClientSessionState result)),
+    _clientSessions :: !(Map SessionId (ClientSessionState node result)),
     _randomGen :: !StdGen
   }
 
@@ -296,6 +276,7 @@ runRaftT config startingState internalState impl f = do
   queue <- newTQueueIO
   persistQueue <- newTQueueIO
   sess <- newTVarIO mempty
+  boxes <- newTVarIO mempty
   hbTimer <- newTimer
   elTimer <- newTimer
   exitLock <- newEmptyTMVarIO
@@ -311,6 +292,7 @@ runRaftT config startingState internalState impl f = do
             _eventQueue = queue,
             _persistenceQueue = persistQueue,
             _sessionTimers = sess,
+            _outboxes = boxes,
             _heartBeatTimer = hbTimer,
             _electionTimer = elTimer,
             _exitLock = exitLock
@@ -325,6 +307,7 @@ data RaftEnv entry node result state m
     _eventQueue :: TQueue m (Event entry node result state),
     _persistenceQueue :: TQueue m (PersistenceBatch entry node),
     _sessionTimers :: TVar m (Map SessionId (Timer m)),
+    _outboxes :: !(TVar m (Map node (Outbox entry node result state m))),
     -- Handle to a thread which will send a heartbeat timeout
     -- event after the appropriate amount of time.
     _heartBeatTimer :: Timer m,

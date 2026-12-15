@@ -49,7 +49,7 @@ snapshot =
   Snapshot
     { sMetadata = SnapshotMetadata 10 2,
       sData = Sequences (Map.fromList [(SequenceName "orders", SequenceCounter 42), (SequenceName "", SequenceCounter 0)]),
-      sSessionCache = Map.singleton session (ClientSessionState 2 (Map.fromList [(2, SequenceCounter 41), (3, SequenceCounter 42)])),
+      sSessionCache = Map.singleton session (ClientSessionState 2 node2 (Map.fromList [(2, SequenceCounter 41), (3, SequenceCounter 42)])),
       sCluster = Simple (Set.fromList [node1, node2])
     }
 
@@ -67,7 +67,7 @@ rpcs =
                 (2, LogEntryCommand (Command clientRequestId 2 (Peek (SequenceName "orders")))),
                 (3, LogEntryLeaderChange),
                 (3, LogEntryMembershipChange cluster),
-                (3, LogEntrySessionRegistered (ClientRegistrationId (Nonce 5 6)) session),
+                (3, LogEntrySessionRegistered (ClientRegistrationId (Nonce 5 6)) session node2),
                 (3, LogEntrySessionExpired session)
               ],
           aeCommitIndex = 8,

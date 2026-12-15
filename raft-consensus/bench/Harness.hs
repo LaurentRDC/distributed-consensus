@@ -22,11 +22,11 @@ module Harness
 where
 
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (Async, async, cancel, forConcurrently_, link)
+import Control.Concurrent.Async (Async, async, cancel, forConcurrently_, link, race_)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Concurrent.STM (TQueue, atomically, flushTQueue, newTQueueIO, readTQueue, retry, writeTQueue)
 import Control.DeepSeq (NFData)
-import Control.Monad (forever, unless)
+import Control.Monad (forM, forever, unless)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Char8 as BS8
 import Data.Functor ((<&>))
@@ -91,11 +91,14 @@ startCluster scenario storage network nClients = do
     runServers :: Harness -> IO ()
     runServers harness =
       forConcurrently_ (IntMap.elems harness.clusterServers) $ \server ->
-        runRaftServer
-          server.sConfig
-          (Raft.InCluster $ Set.fromList (map fromIntegral $ IntMap.keys harness.clusterServers))
-          mempty
-          server.sSpec
+        race_
+          server.sNetwork
+          ( runRaftServer
+              server.sConfig
+              (Raft.InCluster $ Set.fromList (map fromIntegral $ IntMap.keys harness.clusterServers))
+              mempty
+              server.sSpec
+          )
 
     startClient :: Harness -> Node -> IO (Async (), Command -> IO Result)
     startClient harness self = do
@@ -141,7 +144,8 @@ data ScenarioInputs
 data Server
   = Server
   { sConfig :: Config Node,
-    sSpec :: Implementation Command Node Result State IO
+    sSpec :: Implementation Command Node Result State IO,
+    sNetwork :: IO ()
   }
 
 type Mailbox a = IntMap (TQueue a)
@@ -150,13 +154,14 @@ mkServer ::
   Storage ->
   Network ->
   NetworkFabric ->
+  TQueue (IO ()) ->
   Microseconds ->
   Microseconds ->
   Microseconds ->
   Word64 ->
   Node ->
   Server
-mkServer storage network fabric hbto etolb etoub seed node =
+mkServer storage network fabric outgoing hbto etolb etoub seed node =
   Server
     { sConfig =
         Config
@@ -170,9 +175,10 @@ mkServer storage network fabric hbto etolb etoub seed node =
         Implementation
           { persistence = storagePersistence storage,
             stateMachine = step,
-            networking = networkingImplementation node network fabric,
+            networking = networkingImplementation node fabric outgoing,
             tracer = \_ -> pure ()
-          }
+          },
+      sNetwork = deliverInBatches network outgoing
     }
 
 data Harness
@@ -207,14 +213,13 @@ benchHarness
             Set.singleton adminNode
           ]
 
-    let mkServer' :: Word64 -> Node -> Server
-        mkServer' = mkServer storage network networkFabric hb etlb etup
+    servers <- forM serverNodesWithSeeds $ \(serverSeed, n) -> do
+      outgoing <- newTQueueIO
+      pure (n, mkServer storage network networkFabric outgoing hb etlb etup serverSeed (fromIntegral n))
 
     pure $
       Harness
-        { clusterServers =
-            IntMap.fromList $
-              map (\(serverSeed, n) -> (n, mkServer' serverSeed (fromIntegral n))) serverNodesWithSeeds,
+        { clusterServers = IntMap.fromList servers,
           withClient = \clientNode useClient ->
             Client.withSession clientNode (0 :| []) (clientSpec networkFabric clientNode) $ \session ->
               useClient
@@ -301,19 +306,32 @@ instance Show Network where
       <> show (fromIntegral us `div` (1000 :: Int))
       <> "ms"
 
-networkingImplementation :: Node -> Network -> NetworkFabric -> Networking Command Node Result State IO
-networkingImplementation node network fabric =
-  let latency = case network of Instant -> 0; SimulatedLatency lats -> fromIntegral lats
-   in Networking
-        { sendRPC = send latency fabric.rpcMailbox,
-          sendRPCResult = send latency fabric.rpcResultsMailbox,
-          sendClientResponse = send 0 fabric.responsesMailbox, -- latency to/from client is not counter
-          sendAdminResponse = send 0 fabric.adminResponsesMailbox,
-          receiveRPC = receive fabric.rpcMailbox node,
-          receiveRPCResult = receive fabric.rpcResultsMailbox node,
-          receiveClientRequests = receiveAll fabric.requestsMailbox node,
-          receiveAdminRequest = receive fabric.adminMailbox node
-        }
+-- | Messages between cluster nodes are placed in the sender's queue, which never blocks the sender.
+-- The messages are then delivered in batches: everything waiting is flushed, and the latency is paid
+-- /once/ per batch. This represents the best-case scenario for a 'Networking' implementation
+deliverInBatches :: Network -> TQueue (IO ()) -> IO ()
+deliverInBatches network outgoing =
+  forever $ do
+    deliveries <- atomically $ flushTQueue outgoing >>= \case [] -> retry; xs -> pure xs
+    threadDelay latency
+    sequence_ deliveries
+  where
+    latency = case network of Instant -> 0; SimulatedLatency lats -> fromIntegral lats
+
+networkingImplementation :: Node -> NetworkFabric -> TQueue (IO ()) -> Networking Command Node Result State IO
+networkingImplementation node fabric outgoing =
+  Networking
+    { sendRPC = enqueue fabric.rpcMailbox,
+      sendRPCResult = enqueue fabric.rpcResultsMailbox,
+      sendClientResponse = send 0 fabric.responsesMailbox, -- latency to/from client is not counter
+      sendAdminResponse = send 0 fabric.adminResponsesMailbox,
+      receiveRPC = receive fabric.rpcMailbox node,
+      receiveRPCResult = receive fabric.rpcResultsMailbox node,
+      receiveClientRequests = receiveAll fabric.requestsMailbox node,
+      receiveAdminRequest = receive fabric.adminMailbox node
+    }
+  where
+    enqueue mailbox to message = atomically $ writeTQueue outgoing (send 0 mailbox to message)
 
 data NetworkFabric
   = NetworkFabric
