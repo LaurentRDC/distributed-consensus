@@ -32,12 +32,14 @@ import Control.Concurrent.STM
     TBQueue,
     TVar,
     atomically,
+    flushTBQueue,
     isFullTBQueue,
     modifyTVar',
     newTBQueueIO,
     peekTBQueue,
     readTBQueue,
     readTVar,
+    retry,
     tryReadTBQueue,
     writeTBQueue,
   )
@@ -57,6 +59,8 @@ import Control.Monad (forever, unless, void, when)
 import Data.ByteString (StrictByteString)
 import Data.ByteString.Lazy qualified as Lazy
 import Data.Foldable (traverse_)
+import Data.Functor ((<&>))
+import Data.List.NonEmpty (NonEmpty, nonEmpty)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
@@ -133,7 +137,7 @@ class Protobuf msg where
   encodeProtobuf :: msg -> StrictByteString
   decodeProtobuf :: StrictByteString -> Either String msg
 
-type Streams = TVar (Map Node (TBQueue StrictByteString))
+type Streams resp = TVar (Map Node (TBQueue resp))
 
 anonymousNode :: Nonce -> Node
 anonymousNode (Nonce hi lo) = Node {nHost = "anonymous-" <> show hi <> "-" <> show lo, nPort = 0}
@@ -147,11 +151,21 @@ type instance ResponseTrailingMetadata (RawRpc "raft" meth) = NoMetadata
 serve :: forall meth msg. (KnownSymbol meth, Protobuf msg) => (msg -> STM ()) -> SomeRpcHandler IO
 serve deliver = someRpcHandler $ mkRpcHandler @(RawRpc "raft" meth) (receiveLoop deliver)
 
-serveRequests :: forall meth req. (KnownSymbol meth, Protobuf req) => Streams -> (req -> Node) -> (req -> STM ()) -> SomeRpcHandler IO
-serveRequests streams originator deliver = someRpcHandler $ mkRpcHandler @(RawRpc "raft" meth) $ \call -> do
+serveRequests ::
+  forall meth req resp.
+  (KnownSymbol meth, Protobuf req) =>
+  Streams resp ->
+  (NonEmpty resp -> [StrictByteString]) ->
+  (req -> Node) ->
+  (req -> STM ()) ->
+  SomeRpcHandler IO
+serveRequests streams encode originator deliver = someRpcHandler $ mkRpcHandler @(RawRpc "raft" meth) $ \call -> do
+  -- TODO: configurable?
   outbox <- newTBQueueIO 1024
   let register req = modifyTVar' streams (Map.insert (originator req) outbox) >> deliver req
-      sendResponses = forever $ atomically (readTBQueue outbox) >>= sendNextOutput call . Lazy.fromStrict
+      sendResponses = forever $ do
+        responses <- atomically $ flushTBQueue outbox <&> nonEmpty >>= maybe retry pure
+        traverse_ (sendNextOutput call . Lazy.fromStrict) (encode responses)
   (receiveLoop register call `race_` sendResponses)
     `finally` atomically (modifyTVar' streams (Map.filter (/= outbox)))
 
@@ -167,10 +181,8 @@ receiveLoop deliver call = go
 deliverTo :: (Protobuf msg) => (msg -> STM ()) -> StrictByteString -> IO ()
 deliverTo deliver = either (throwIO . userError) (atomically . deliver) . decodeProtobuf
 
-respond :: (Protobuf msg) => Streams -> Node -> msg -> IO ()
-respond streams to msg = do
-  bytes <- evaluate $ encodeProtobuf msg
-  atomically $ readTVar streams >>= traverse_ (`dropOldest` bytes) . Map.lookup to
+respond :: Streams resp -> Node -> resp -> IO ()
+respond streams to msg = atomically $ readTVar streams >>= traverse_ (`dropOldest` msg) . Map.lookup to
 
 withServer :: TLSConfig -> Node -> [SomeRpcHandler IO] -> IO a -> IO a
 withServer tls Node {nHost, nPort} handlers k = do

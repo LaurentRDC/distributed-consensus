@@ -25,7 +25,9 @@ where
 
 import Control.Concurrent.STM (atomically, newTBQueueIO)
 import Control.Concurrent.STM.TQueue (newTQueueIO, readTQueue, writeTQueue)
+import Data.Foldable (traverse_)
 import Data.List.NonEmpty (NonEmpty)
+import Data.List.NonEmpty qualified as NonEmpty
 import Distributed.Consensus.Raft (ClientRequest, ClientResponse)
 import Distributed.Consensus.Raft.Client
   ( ClientImplementation (..),
@@ -41,7 +43,9 @@ import Network.GRPC.Raft.Common (Node (..), Protobuf, anonymousNode, deliverTo, 
 
 -- | Open a session with a cluster.
 withSession ::
-  (Protobuf (ClientRequest entry Node), Protobuf (ClientResponse Node result)) =>
+  ( Protobuf (ClientRequest entry Node),
+    Protobuf (NonEmpty (ClientResponse Node result))
+  ) =>
   -- | Certificates which the certificates of the cluster must chain to.
   FilePath ->
   -- | Initial server seed list
@@ -54,7 +58,7 @@ withSession trusted peers f = do
   withPeers
     trusted
     (newTBQueueIO 1024)
-    (\requests conn -> sendLoop @"client-request" conn False requests (Just (deliverTo (writeTQueue responses))))
+    (\requests conn -> sendLoop @"client-request" conn False requests (Just (deliverTo (traverse_ (writeTQueue responses) . NonEmpty.toList))))
     $ \requestsTo ->
       let impl =
             ClientImplementation

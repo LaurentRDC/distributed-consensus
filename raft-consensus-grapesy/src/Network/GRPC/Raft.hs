@@ -18,6 +18,14 @@
 -- @'Protobuf' ('RPC' entry 'Node' result state)@. This is because only you
 -- can write the @.proto@ file; Protobuf encodings don't compose the way Haskell typeclasses do.
 --
+-- Client responses are sent in /batches/ in one message, which increases throughput significantly.
+-- The instance you provide is therefore for @'NonEmpty' ('ClientResponse' 'Node' result)@. In Protobuf,
+-- this looks like:
+--
+-- > message ClientResponses {
+-- >   repeated ClientResponse responses = 1;
+-- > }
+--
 -- All communication is over TLS, packaged under 'TLSConfig'.
 module Network.GRPC.Raft
   ( -- * Cluster networking
@@ -43,6 +51,7 @@ import Control.Concurrent.STM
     writeTQueue,
   )
 import Data.ByteString (StrictByteString)
+import Data.Foldable (toList)
 import Data.List.NonEmpty (NonEmpty (..))
 import Distributed.Consensus.Raft
   ( AdminRequest,
@@ -83,7 +92,7 @@ withNetworking ::
   ( Protobuf (RPC entry Node result state),
     Protobuf (RPCResult Node result),
     Protobuf (ClientRequest entry Node),
-    Protobuf (ClientResponse Node result),
+    Protobuf (NonEmpty (ClientResponse Node result)),
     Protobuf (AdminRequest Node),
     Protobuf (AdminResponse Node)
   ) =>
@@ -104,8 +113,8 @@ withNetworking tls self k = do
         [ serve @"rpc" (writeTQueue rpcs),
           serve @"snapshot" (writeTQueue rpcs),
           serve @"rpc-result" (writeTQueue rpcResults),
-          serveRequests @"client-request" clientStreams requestOriginator (writeTQueue clientRequests),
-          serveRequests @"admin-request" adminStreams requestOriginator (writeTQueue adminRequests)
+          serveRequests @"client-request" clientStreams (pure . encodeProtobuf) requestOriginator (writeTQueue clientRequests),
+          serveRequests @"admin-request" adminStreams (map encodeProtobuf . toList) requestOriginator (writeTQueue adminRequests)
         ]
   withServer tls self handlers $ withPeers (tcTrusted tls) newLanes sendLanes $ \peer ->
     k
