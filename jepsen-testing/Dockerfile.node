@@ -30,6 +30,7 @@ COPY linearizable/linearizable.cabal linearizable/
 COPY examples/distributed-filesystem/distfs.cabal examples/distributed-filesystem/
 COPY examples/distributed-sequencer/dseq.cabal examples/distributed-sequencer/
 COPY examples/distributed-stm/dstm.cabal examples/distributed-stm/
+COPY throughput-benchmark/throughput-benchmark.cabal throughput-benchmark/
 COPY jepsen-testing/jepsen-testing.cabal jepsen-testing/
 
 # --keep-going is required because --only-dependencies will try

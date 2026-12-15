@@ -1,0 +1,89 @@
+name: throughput-benchmark
+
+x-etcd: &etcd
+  image: quay.io/coreos/etcd:v3.5.21
+  cpus: 2
+  profiles: [etcd]
+  volumes:
+    - ./certificates:/certs:ro
+    - /data
+  healthcheck:
+    test: [CMD, etcdctl, --endpoints=https://localhost:2379, --cacert=/certs/unsafe-cert.pem, endpoint, health]
+    interval: 1s
+    retries: 30
+
+x-etcd-environment: &etcd-environment
+  ETCD_DATA_DIR: /data
+  ETCD_LISTEN_CLIENT_URLS: https://0.0.0.0:2379
+  ETCD_LISTEN_PEER_URLS: https://0.0.0.0:2380
+  ETCD_INITIAL_CLUSTER: etcd1=https://etcd1:2380,etcd2=https://etcd2:2380,etcd3=https://etcd3:2380
+  ETCD_CERT_FILE: /certs/unsafe-cert.pem
+  ETCD_KEY_FILE: /certs/unsafe-key.pem
+  ETCD_PEER_CERT_FILE: /certs/unsafe-cert.pem
+  ETCD_PEER_KEY_FILE: /certs/unsafe-key.pem
+  ETCD_PEER_TRUSTED_CA_FILE: /certs/unsafe-cert.pem
+
+x-kv: &kv
+  image: raft-throughput
+  build:
+    context: ..
+    dockerfile: throughput-benchmark/Dockerfile
+  cpus: 2
+  profiles: [kv]
+  volumes:
+    - ./certificates:/certs:ro
+    - /data
+  command:
+    - sh
+    - -c
+    - >-
+      exec kv-node --self="$$(hostname):7000"
+      --peer=kv1:7000 --peer=kv2:7000 --peer=kv3:7000 --data=/data
+
+services:
+  etcd1:
+    <<: *etcd
+    hostname: etcd1
+    environment:
+      <<: *etcd-environment
+      ETCD_NAME: etcd1
+      ETCD_ADVERTISE_CLIENT_URLS: https://etcd1:2379
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: https://etcd1:2380
+  etcd2:
+    <<: *etcd
+    hostname: etcd2
+    environment:
+      <<: *etcd-environment
+      ETCD_NAME: etcd2
+      ETCD_ADVERTISE_CLIENT_URLS: https://etcd2:2379
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: https://etcd2:2380
+  etcd3:
+    <<: *etcd
+    hostname: etcd3
+    environment:
+      <<: *etcd-environment
+      ETCD_NAME: etcd3
+      ETCD_ADVERTISE_CLIENT_URLS: https://etcd3:2379
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: https://etcd3:2380
+  kv1:
+    <<: *kv
+    hostname: kv1
+  kv2:
+    <<: *kv
+    hostname: kv2
+  kv3:
+    <<: *kv
+    hostname: kv3
+
+  kv-bench:
+    image: raft-throughput
+    profiles: [bench]
+    volumes:
+      - ./certificates:/certs:ro
+  etcd-bench:
+    build:
+      context: .
+      dockerfile: Dockerfile.etcd-bench
+    profiles: [bench]
+    volumes:
+      - ./certificates:/certs:ro

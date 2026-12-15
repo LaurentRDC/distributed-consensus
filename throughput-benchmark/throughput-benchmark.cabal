@@ -1,0 +1,65 @@
+cabal-version:      3.4
+name:               throughput-benchmark
+version:            0.1.0.0
+build-type:         Custom
+extra-source-files: proto/kv.proto
+
+custom-setup
+    setup-depends:  base >= 4.18 && <4.23
+                  , Cabal >= 3.10
+                  , proto-lens-setup ^>=0.4
+
+common warnings
+    ghc-options: -Wall
+
+library
+    import:             warnings
+    exposed-modules:    KV
+                        KV.Protobuf
+    other-modules:      Proto.Kv
+    autogen-modules:    Proto.Kv
+    build-tool-depends: proto-lens-protoc:proto-lens-protoc ^>=0.9
+    build-depends:      base >= 4.18 && <4.23
+                      , bytestring
+                      , containers
+                      , microlens
+                      , proto-lens ^>=0.7
+                      , proto-lens-runtime ^>=0.7
+                      , raft-consensus
+                      , raft-consensus-grapesy
+                      , serialise >=0.2 && <0.4
+                      , text
+    hs-source-dirs:     domain
+    default-language:   GHC2021
+
+executable kv-node
+    import:           warnings
+    ghc-options:      -threaded -rtsopts "-with-rtsopts=-N2 -qg -A64m"
+    main-is:          Main.hs
+    build-depends:    base >= 4.18 && <4.23
+                    , binary
+                    , bytestring
+                    , containers
+                    , filepath >=1.5 && <1.6
+                    , optparse-applicative ^>=0.19
+                    , raft-consensus
+                    , raft-consensus-grapesy
+                    , raft-consensus-serialise-instances
+                    , raft-consensus-wal
+                    , serialise >=0.2 && <0.4
+                    , throughput-benchmark
+    hs-source-dirs:   node
+    default-language: GHC2021
+
+executable kv-bench
+    import:           warnings
+    ghc-options:      -threaded "-with-rtsopts=-N2 -qg -A64m"
+    main-is:          Main.hs
+    build-depends:    base >= 4.18 && <4.23
+                    , async
+                    , bytestring
+                    , optparse-applicative ^>=0.19
+                    , raft-consensus-grapesy
+                    , throughput-benchmark
+    hs-source-dirs:   bench
+    default-language: GHC2021

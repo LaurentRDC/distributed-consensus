@@ -1,0 +1,48 @@
+name: Throughput
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+jobs:
+  throughput:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up BuildKit
+        run: docker buildx create --use --driver docker-container
+
+      - uses: actions/cache/restore@v4
+        id: cache
+        with:
+          path: /tmp/throughput-buildx-cache
+          key: throughput-buildx-${{ hashFiles('cabal.project', 'cabal.optimized.project', '**/*.cabal', 'throughput-benchmark/Dockerfile') }}
+
+      - name: Build kv-node image
+        run: |
+          docker buildx build --load --tag raft-throughput \
+            --file throughput-benchmark/Dockerfile \
+            --cache-from type=local,src=/tmp/throughput-buildx-cache \
+            --cache-to type=local,dest=/tmp/throughput-buildx-cache,mode=max .
+
+      - uses: actions/cache/save@v4
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: /tmp/throughput-buildx-cache
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      - name: Run benchmark
+        shell: bash
+        run: ./throughput-benchmark/run.sh 2>&1 | tee throughput.log
+
+      - name: Summarize
+        if: always()
+        run: |
+          {
+            echo '```'
+            grep -E '^===|Requests/sec|Average|50% in|99% in|requests/sec|latency ms' throughput.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
