@@ -13,10 +13,9 @@ jobs:
 
   endurance:
     runs-on: 'ubuntu-latest'
-    timeout-minutes: 60
     env:
       GHC_VERSION: '9.14'
-      DURATION: ${{ inputs.duration || '36000' }} # 30000 seconds = 10 hours
+      DURATION: ${{ inputs.duration || '36000' }} # 36000 seconds = 10 hours
 
     steps:
       - uses: actions/checkout@v4

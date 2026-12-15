@@ -20,6 +20,7 @@ jobs:
       - uses: haskell-actions/run-ormolu@v18
         with:
           mode: check
+          version: 0.8.2.0
 
   linting:
     runs-on: ubuntu-latest
