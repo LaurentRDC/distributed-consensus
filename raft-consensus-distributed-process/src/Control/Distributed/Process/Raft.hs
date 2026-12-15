@@ -5,37 +5,55 @@ module Control.Distributed.Process.Raft
   )
 where
 
-import Control.Concurrent.STM (atomically, flushTQueue, newTQueueIO, readTQueue, retry, writeTQueue)
+import Control.Concurrent.STM
+  ( TQueue,
+    TVar,
+    atomically,
+    flushTQueue,
+    isEmptyTQueue,
+    modifyTVar',
+    newTQueue,
+    newTQueueIO,
+    newTVarIO,
+    readTQueue,
+    readTVar,
+    retry,
+    writeTQueue,
+    writeTVar,
+  )
 import Control.Distributed.Process (NodeId, Process, getSelfNode, link, match, matchUnknown, nsendRemote, receiveTimeout, receiveWait, register, spawnLocal)
 -- Simply importing the instances here is enough
 -- for someone else importing Control.Distributed.Process.Raft
 -- to get access to the instances
 import Control.Distributed.Process.Raft.Instances ()
 import Control.Distributed.Process.Serializable (Serializable)
-import Control.Monad (forM_, forever, when)
+import Control.Monad (forM_, forever, unless, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Binary (Binary)
 import Data.Binary qualified as Binary
 import Data.ByteString (StrictByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BSL
+import Data.Foldable (for_)
 import Data.Function ((&))
-import Data.Functor (($>))
+import Data.Functor (($>), (<&>))
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
 import Data.List (genericLength)
-import Data.List.NonEmpty (NonEmpty (..))
+import Data.List.NonEmpty (NonEmpty (..), nonEmpty)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
 import Data.Word (Word64)
 import Distributed.Consensus.Raft
-  ( InstallSnapshotResult (isrNode),
+  ( ClientResponse,
+    InstallSnapshotResult (isrNode),
     Networking (..),
     RPC (IS),
     RPCResult (ISR),
   )
 import GHC.Clock (getMonotonicTime)
 import GHC.Generics (Generic)
+import System.Timeout (timeout)
 
 -- | Provides a 'Networking' implementation suitable for a Cloud Haskell cluster.
 --
@@ -76,6 +94,7 @@ networking = do
         <*> newTQueueIO
 
   snapshotsInFlight <- liftIO $ newIORef mempty
+  clientResponders <- liftIO $ newTVarIO mempty
 
   -- Registering the mailbox process under a name
   -- is what allows other nodes to send messages to this node
@@ -114,7 +133,7 @@ networking = do
                 liftIO $ updateSnapshotInFlight snapshotsInFlight destination
           _ -> nsendRemote destination rpcMailboxProcessName rpc,
         sendRPCResult = (`nsendRemote` rpcMailboxProcessName),
-        sendClientResponse = (`nsendRemote` remoteClientMailboxProcessName),
+        sendClientResponse = respondToClient clientResponders remoteClientMailboxProcessName,
         sendAdminResponse = (`nsendRemote` adminMailboxProcessName),
         receiveRPC = liftIO $ atomically $ readTQueue rpcQueue,
         receiveRPCResult = liftIO $ atomically $ readTQueue rpcResultQueue,
@@ -176,6 +195,50 @@ networking = do
             -- flush the queue from unknown message types.
             matchUnknown (pure ())
           ]
+
+-- * Batching client responses
+
+type Responders result = TVar (Map NodeId (TQueue (ClientResponse NodeId result)))
+
+respondToClient :: (Serializable result) => Responders result -> String -> NodeId -> ClientResponse NodeId result -> Process ()
+respondToClient responders inbox client response = do
+  -- Queueing, and starting a responder if there is none, is a single transaction. Otherwise,
+  -- a response could be queued for a responder which has just decided to stop.
+  started <- liftIO $ atomically $ do
+    queues <- readTVar responders
+    case Map.lookup client queues of
+      Just queue -> writeTQueue queue response $> Nothing
+      Nothing -> do
+        queue <- newTQueue
+        writeTQueue queue response
+        writeTVar responders (Map.insert client queue queues)
+        pure (Just queue)
+  for_ started $ spawnLocal . respondLoop
+  where
+    respondLoop queue = go
+      where
+        go =
+          liftIO
+            -- The issue with clients each having their own queue is that we need to clean up
+            -- once a client stops interacting.
+            --
+            -- In `raft-consensus`, we can rely on sessions expiring, but in the transport,
+            -- we cannot. The system below uses a long timeout; if we haven't responded
+            -- to a client in a long time, and the queue is empty, then we can clean up
+            ( timeout
+                60_000_000
+                ( atomically
+                    (flushTQueue queue <&> nonEmpty >>= maybe retry pure)
+                )
+            )
+            >>= \case
+              Just batch -> nsendRemote client inbox batch >> go
+              Nothing -> do
+                idle <- liftIO $ atomically $ do
+                  idle <- isEmptyTQueue queue
+                  when idle $ modifyTVar' responders (Map.delete client)
+                  pure idle
+                unless idle go
 
 -- * Chunking snapshots
 
