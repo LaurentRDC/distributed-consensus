@@ -153,14 +153,14 @@ server = do
   let withAsyncLinked outer inner =
         withAsync outer (\tid -> link tid >> inner)
 
-  lift $
-    withAsyncLinked (sessionsManager sessions queue) $
-      withAsyncLinked (receiveRPCsThread impl queue) $
-        withAsyncLinked (receiveRPCResultsThread impl queue) $
-          withAsyncLinked (receiveClientRequestsThread impl queue) $
-            withAsyncLinked (receiveAdminRequestsThread impl queue) $
-              withAsyncLinked (persistenceThread s impl queue writeQueue) $
-                fst <$> RWS.evalRWST serverMain env st
+  lift
+    $ withAsyncLinked (sessionsManager sessions queue)
+    $ withAsyncLinked (receiveRPCsThread impl queue)
+    $ withAsyncLinked (receiveRPCResultsThread impl queue)
+    $ withAsyncLinked (receiveClientRequestsThread impl queue)
+    $ withAsyncLinked (receiveAdminRequestsThread impl queue)
+    $ withAsyncLinked (persistenceThread s impl queue writeQueue)
+    $ fst <$> RWS.evalRWST serverMain env st
   where
     serverMain = do
       -- There are some initialization steps which require the configuration.
@@ -226,9 +226,9 @@ server = do
         atomically $ writeTQueue queue (EventLogPersisted t lastLogIx)
 
     sessionsManager timers queue =
-      forever $
-        atomically $
-          awaitAnyTimer >>= writeTQueue queue . EventSessionExpired
+      forever
+        $ atomically
+        $ awaitAnyTimer >>= writeTQueue queue . EventSessionExpired
       where
         -- I also tried to combine `foldr` with `orElse` which should work,
         -- but resulted in extremely poor performance for a large
@@ -441,15 +441,17 @@ handleAppendEntries (AppendEntries leaderTerm leaderNode prevLogIndex previousLo
         -- Not clear if there's a better way to do this,
         -- given that persistence must happen first
         let batchToWrite = zipWith (\ix (t, e) -> (t, ix, e)) [firstNewIndex ..] (toList entriesToAppend)
-        unless (null batchToWrite) $
+        unless (null batchToWrite)
+          $
           -- Note that the content of 'batchToWrite' may override
           -- previously-persisted records. 'writeLogEntry' should
           -- support that
-          lift $
-            -- Note that the content of 'batchToWrite' may override
-            -- previously-persisted records. 'writeLogEntry' should
-            -- support that
-            impl.persistence.writeLogEntry s batchToWrite
+          lift
+          $
+          -- Note that the content of 'batchToWrite' may override
+          -- previously-persisted records. 'writeLogEntry' should
+          -- support that
+          impl.persistence.writeLogEntry s batchToWrite
         for_ batchToWrite $ \(t, ix, entry) ->
           trace (\ctx -> LogEntryAppended ctx t ix entry)
 

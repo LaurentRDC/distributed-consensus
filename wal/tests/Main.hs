@@ -7,6 +7,6 @@ import Test.Tasty.Hedgehog (HedgehogTestLimit (..))
 
 main :: IO ()
 main =
-  defaultMain $
-    localOption (HedgehogTestLimit (Just 25)) $ -- durable file operations are SLOW
-      testGroup "wal" [Test.System.IO.File.Durable.tests, Test.System.IO.WAL.tests]
+  defaultMain
+    $ localOption (HedgehogTestLimit (Just 25))
+    $ testGroup "wal" [Test.System.IO.File.Durable.tests, Test.System.IO.WAL.tests] -- durable file operations are SLOW

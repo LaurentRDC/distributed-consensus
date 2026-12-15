@@ -23,13 +23,13 @@ import Text.Printf (printf)
 main :: IO ()
 main =
   defaultMain
-    [ localOption WallTime $
-        localOption (RelStDev 10) $
-          bgroup
-            "etcd-style puts"
-            [ benchPuts nClients total
-            | (nClients, total) <- [(1, 2_000), (1000, 100_000)]
-            ]
+    [ localOption WallTime
+        $ localOption (RelStDev 10)
+        $ bgroup
+          "etcd-style puts"
+          [ benchPuts nClients total
+          | (nClients, total) <- [(1, 2_000), (1000, 100_000)]
+          ]
     ]
 
 benchPuts :: Int -> Int -> Benchmark

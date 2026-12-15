@@ -68,12 +68,12 @@ withSession clusterMembers f = do
   recvQueue <- liftIO newTQueueIO
 
   mailPid <-
-    spawnLocal $
-      forever $
-        receiveWait
-          [ match $ liftIO . atomically . writeTQueue recvQueue,
-            matchUnknown $ pure ()
-          ]
+    spawnLocal
+      $ forever
+      $ receiveWait
+        [ match $ liftIO . atomically . writeTQueue recvQueue,
+          matchUnknown $ pure ()
+        ]
 
   link mailPid
 

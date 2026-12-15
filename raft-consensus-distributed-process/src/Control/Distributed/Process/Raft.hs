@@ -153,10 +153,10 @@ networking = do
               ISR answer -> liftIO (endSnapshotInFlight snapshotsInFlight (isrNode answer))
               _ -> pure ()
 
-            liftIO $
-              atomically $
-                writeTQueue rpcResultQueue result
-                  $> partialSnapshots, -- flush the queue from unknown message types.
+            liftIO
+              $ atomically
+              $ writeTQueue rpcResultQueue result
+                $> partialSnapshots, -- flush the queue from unknown message types.
           match $ accumulateRPCChunks (liftIO . atomically . writeTQueue rpcQueue) partialSnapshots,
           matchUnknown (pure partialSnapshots)
         ]

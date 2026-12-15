@@ -106,9 +106,9 @@ testEarlyFinisher = testCase "Client finishing early" $ do
 
 testPropValidHistory :: TestTree
 testPropValidHistory =
-  testProperty "Generated valid histories are linearizable" $
-    forAll genValidHistory $
-      linearizable @Int model
+  testProperty "Generated valid histories are linearizable"
+    $ forAll genValidHistory
+    $ linearizable @Int model
 
 data State
   = Unknown

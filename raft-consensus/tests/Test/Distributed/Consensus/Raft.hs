@@ -186,9 +186,9 @@ enduranceTest =
   withPrintTraceOption $ \printTrace ->
     withEnduranceDurationOption $ \(EnduranceDuration seconds) ->
       -- This is a single very long test
-      localOption (QuickCheckTests 1) $
-        testProperty "Endurance test" $
-          propEndurance printTrace seconds
+      localOption (QuickCheckTests 1)
+        $ testProperty "Endurance test"
+        $ propEndurance printTrace seconds
 
 data EnduranceRunSummary = EnduranceRunSummary
   { requestsIssued :: !Int,
@@ -356,10 +356,10 @@ runScenario debug faultInjection raceOrNot scenarioInputs =
                       -- node that is leaving would never work: it never learns
                       -- that it is out.
                       contact =
-                        fromIntegral $
-                          fst $
-                            fromJust $
-                              IntSet.minView (IntMap.keysSet harness.clusterServers)
+                        fromIntegral
+                          $ fst
+                          $ fromJust
+                          $ IntSet.minView (IntMap.keysSet harness.clusterServers)
                       betweenAttempts = snd server.sConfig.electionTimeoutRange
                       requestTimeout = 3 * server.sConfig.heartBeatTimeout
 
@@ -537,11 +537,11 @@ genScenarioInputs faultInjection = do
         numClientNodes = numClients,
         loneNodesWait = loneWaits,
         commands =
-          FixedCommands $
-            IntMap.fromList $
-              zip
-                [0 .. numClients - 1]
-                cmds
+          FixedCommands
+            $ IntMap.fromList
+            $ zip
+              [0 .. numClients - 1]
+              cmds
       }
 
 genEnduranceInputs :: Config Node -> Word64 -> Gen ScenarioInputs

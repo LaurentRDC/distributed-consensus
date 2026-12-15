@@ -24,39 +24,40 @@ import Test.Tasty.Bench (RelStDev (..), TimeMode (WallTime), bench, bgroup, defa
 main :: IO ()
 main = do
   defaultMain
-    [ localOption WallTime $
+    [ localOption WallTime
+        $
         -- Only interested in relative orders-of-magnitude
-        localOption (RelStDev 0.1) $
-          bgroup
-            -- This top-level group exists so that we only have to apply
-            -- local options once
-            "dstm benchmark suite"
-            [ bgroup
-                "stm"
+        localOption (RelStDev 0.1)
+        $ bgroup
+          -- This top-level group exists so that we only have to apply
+          -- local options once
+          "dstm benchmark suite"
+          [ bgroup
+              "stm"
+              [ bench
+                  ( mconcat
+                      [ "STM baseline (",
+                        show nt,
+                        " thread(s), ",
+                        show nl,
+                        " transactions)"
+                      ]
+                  )
+                  (nfIO (baselineSTM nt nl))
+              | nt <- [5],
+                nl <- [10, 100]
+              ],
+            withResource (startCluster 5) stopCluster $ \getNodes ->
+              bgroup
+                "dstm (5 nodes)"
                 [ bench
-                    ( mconcat
-                        [ "STM baseline (",
-                          show nt,
-                          " thread(s), ",
-                          show nl,
-                          " transactions)"
-                        ]
-                    )
-                    (nfIO (baselineSTM nt nl))
-                | nt <- [5],
-                  nl <- [10, 100]
-                ],
-              withResource (startCluster 5) stopCluster $ \getNodes ->
-                bgroup
-                  "dstm (5 nodes)"
-                  [ bench
-                      (show nl <> " transactions")
-                      $ nfIO
-                      $ getNodes >>= \(_, ns) ->
-                        forConcurrently_ ns $ \n -> putMVar (go n) nl >> takeMVar (done n)
-                  | nl <- [10, 100]
-                  ]
-            ]
+                    (show nl <> " transactions")
+                    $ nfIO
+                    $ getNodes >>= \(_, ns) ->
+                      forConcurrently_ ns $ \n -> putMVar (go n) nl >> takeMVar (done n)
+                | nl <- [10, 100]
+                ]
+          ]
     ]
 
 data Node = Node

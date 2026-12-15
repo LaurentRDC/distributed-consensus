@@ -156,14 +156,15 @@ dequeueEvent = do
   lock <- view exitLock
   el <- view electionTimer
   ht <- view heartBeatTimer
-  lift $
-    atomically $
-      -- Note the priority here: exiting, elections, and timeouts are checked before
-      -- any request is dequeued
-      (Nothing <$ readTMVar lock)
-        `orElse` (Just EventElectionTimeout <$ awaitTimer el)
-        `orElse` (Just EventHeartBeatTimeout <$ awaitTimer ht)
-        `orElse` (Just <$> readTQueue queue)
+  lift
+    $ atomically
+    $
+    -- Note the priority here: exiting, elections, and timeouts are checked before
+    -- any request is dequeued
+    (Nothing <$ readTMVar lock)
+      `orElse` (Just EventElectionTimeout <$ awaitTimer el)
+      `orElse` (Just EventHeartBeatTimeout <$ awaitTimer ht)
+      `orElse` (Just <$> readTQueue queue)
 
 enqueueEvent :: (MonadSTM m) => Event entry node result state -> RaftT entry node result state m ()
 enqueueEvent event = do
@@ -406,10 +407,10 @@ updateCommitIndex = do
       allMatchIndices = Map.insert s durable matchIndices
 
       candidates =
-        takeWhile (> commitIndex') $
-          Set.toDescList $
-            Set.fromList $
-              map (min (Log.lastLogIndex entries)) (Map.elems allMatchIndices)
+        takeWhile (> commitIndex')
+          $ Set.toDescList
+          $ Set.fromList
+          $ map (min (Log.lastLogIndex entries)) (Map.elems allMatchIndices)
 
       hasQuorumAt ix =
         hasQuorum clusterConf (Map.keysSet (Map.filter (>= ix) allMatchIndices))
@@ -817,16 +818,16 @@ appendLogEntries entries = do
           [succ startingLogIndex ..]
           (NonEmpty.toList entries)
 
-  lift $
-    atomically $
-      writeTQueue writeQueue $
-        PersistenceBatch
-          ourTerm
-          ( startingLogIndex
-              + fromIntegral
-                (length entries)
-          )
-          batchToWrite
+  lift
+    $ atomically
+    $ writeTQueue writeQueue
+    $ PersistenceBatch
+      ourTerm
+      ( startingLogIndex
+          + fromIntegral
+            (length entries)
+      )
+      batchToWrite
 
   for_ batchToWrite $ \(t, ix, entry) ->
     trace (\ctx -> LogEntryAppended ctx t ix entry)
