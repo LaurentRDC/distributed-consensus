@@ -15,9 +15,10 @@ import Control.Distributed.Process.Raft (networking)
 import qualified Control.Distributed.Process.Raft.Admin as Admin
 import Control.Distributed.Process.Raft.Client (ClientSession)
 import qualified Control.Distributed.Process.Raft.Client as Client
-import Control.Monad (replicateM, replicateM_, void)
+import Control.Monad (replicateM, replicateM_, unless, void)
 import Control.Monad.IO.Class (liftIO)
 import qualified Data.ByteString as BS
+import Data.Either (isRight)
 import Data.Foldable (for_)
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Distributed.Consensus.Raft
@@ -55,6 +56,7 @@ tests = withResource InMemory.createTransport (\_ -> pure ()) $
       "Control.Distributed.Process.Raft"
       [ testAdminCommands getTransport,
         testClientCommands getTransport,
+        testClientResponsesInBursts getTransport,
         testSnapshotNotResentWhileInFlight getTransport
       ]
 
@@ -172,6 +174,55 @@ testClientCommands getTransport = testCase "Tests that client commands are commu
               void (Client.withRequest session () (`Client.sendRequest` maxBound))
             )
             >>= link
+
+testClientResponsesInBursts :: IO Transport -> TestTree
+testClientResponsesInBursts getTransport = testCase "Tests that every response is delivered when responses are sent in bursts" $ do
+  t <- getTransport
+  node <- newLocalNode t initRemoteTable
+  ready <- newEmptyMVar
+  results <- newEmptyMVar
+  let serverNodeId = localNodeId node
+
+  timeout
+    5_000_000
+    ( withAsync (sendClientCommands ready results t serverNodeId) $ \_ -> do
+        runProcess node $ do
+          serverNetwork <- networking @() @() @()
+          liftIO $ putMVar ready ()
+
+          Request reqId originator _ (RegisterSession _) :| _ <- receiveClientRequests serverNetwork
+          sendClientResponse
+            serverNetwork
+            originator
+            (Response reqId (Just serverNodeId) (SessionRegistered (SessionId 0 0) (ClusterView 0 (Simple mempty))))
+
+          -- Respond to requests as soon as they arrive. The requests arrive together, so the
+          -- responses are produced together as well.
+          let respondToAll answered =
+                unless (answered == nRequests) $ do
+                  requests <- receiveClientRequests serverNetwork
+                  for_ requests $ \(Request rid client _ _) ->
+                    sendClientResponse serverNetwork client (Response rid (Just serverNodeId) (ResponsePayload ()))
+                  respondToAll (answered + length requests)
+
+          respondToAll 0
+
+        takeMVar results
+    )
+    >>= \case
+      Just answers -> length (filter isRight answers) @?= nRequests
+      Nothing -> liftIO $ assertFailure "Not every request received a response"
+  where
+    nRequests = 100
+    sendClientCommands ready results transport serverNodeId = do
+      _ <- liftIO $ takeMVar ready
+      node <- newLocalNode transport initRemoteTable
+      runProcess node $ Client.withSession (serverNodeId :| []) $ \(session :: ClientSession () NodeId () Process) -> do
+        answers <- replicateM nRequests $ do
+          answer <- liftIO newEmptyMVar
+          void $ spawnLocal (Client.withRequest session () (`Client.sendRequest` maxBound) >>= liftIO . putMVar answer)
+          pure answer
+        liftIO $ traverse takeMVar answers >>= putMVar results
 
 testSnapshotNotResentWhileInFlight :: IO Transport -> TestTree
 testSnapshotNotResentWhileInFlight getTransport = testCase "Test snapshot chunking" $ do

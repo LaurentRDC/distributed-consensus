@@ -1,7 +1,10 @@
 # Revision history for raft-consensus-distributed-process
 
+
+
 ## 0.3.1.0
 
+* Responses to a client are now sent in batches, for maximum throughput.
 * The types of `Control.Distributed.Process.Raft.{Admin,Client}.{sessionId,lowestUnacknowledgedSequenceNum,setLeader}` have been specialized to `NodeId` and `Process`, rather than simply be re-exports of `raft-consensus`'s implementations.
 
 ## 0.3.0.0

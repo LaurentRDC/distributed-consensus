@@ -40,7 +40,9 @@ import Control.Distributed.Process.Raft.Instances ()
 import Control.Distributed.Process.Serializable (Serializable)
 import Control.Monad (forever)
 import Control.Monad.IO.Class (liftIO)
+import Data.Foldable (traverse_)
 import Data.List.NonEmpty (NonEmpty)
+import Data.List.NonEmpty qualified as NonEmpty
 import Distributed.Consensus.Raft.Client
   ( ClientImplementation (..),
     ClientPendingRequest,
@@ -72,7 +74,13 @@ withSession clusterMembers f = do
     spawnLocal
       $ forever
       $ receiveWait
-        [ match $ liftIO . atomically . writeTQueue recvQueue,
+        [ -- Responses arrive in batches
+          match $ \responses ->
+            liftIO
+              $ atomically
+              $ traverse_
+                (writeTQueue recvQueue)
+                (NonEmpty.toList responses),
           matchUnknown $ pure ()
         ]
 
