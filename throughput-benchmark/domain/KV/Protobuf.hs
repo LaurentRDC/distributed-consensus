@@ -159,8 +159,14 @@ logEntryToProto = \case
   LogEntryCommand command -> defMessage & #command .~ commandToProto command
   LogEntryLeaderChange -> defMessage & #leaderChange .~ defMessage
   LogEntryMembershipChange configuration -> defMessage & #membershipChange .~ clusterConfigurationToProto configuration
-  LogEntrySessionRegistered rid session ->
-    defMessage & #sessionRegistration .~ (defMessage & #requestId .~ clientRequestIdToProto rid & #sessionId .~ sessionIdToProto session)
+  LogEntrySessionRegistered rid session clientNode ->
+    defMessage
+      & #sessionRegistration
+        .~ ( defMessage
+               & #requestId .~ clientRequestIdToProto rid
+               & #sessionId .~ sessionIdToProto session
+               & #clientNode .~ nodeToProto clientNode
+           )
   LogEntrySessionExpired session -> defMessage & #sessionExpired .~ sessionIdToProto session
 
 logEntryFromProto :: P.LogEntry -> Either String (LogEntry Operation Node)
@@ -172,6 +178,7 @@ logEntryFromProto m = case m ^. #maybe'kind of
     LogEntrySessionRegistered
       <$> field "request_id" clientRequestIdFromProto (r ^. #maybe'requestId)
       <*> field "session_id" sessionIdFromProto (r ^. #maybe'sessionId)
+      <*> field "client_node" nodeFromProto (r ^. #maybe'clientNode)
   Just (P.LogEntry'SessionExpired session) -> LogEntrySessionExpired <$> sessionIdFromProto session
   Nothing -> unset "LogEntry"
 
@@ -188,13 +195,18 @@ snapshotMetadataToProto (SnapshotMetadata index term) =
 snapshotMetadataFromProto :: P.SnapshotMetadata -> Either String SnapshotMetadata
 snapshotMetadataFromProto m = Right (SnapshotMetadata (fromIntegral (m ^. #lastIncludedIndex)) (fromIntegral (m ^. #lastIncludedTerm)))
 
-clientSessionToProto :: ClientSessionState Revision -> P.ClientSession
-clientSessionToProto (ClientSessionState lowestOutstanding responseCache) =
-  defMessage & #lowestOutstanding .~ fromIntegral lowestOutstanding & #responseCache .~ Map.mapKeys fromIntegral (revisionNumber <$> responseCache)
+clientSessionToProto :: ClientSessionState Node Revision -> P.ClientSession
+clientSessionToProto (ClientSessionState lowestOutstanding node responseCache) =
+  defMessage
+    & #lowestOutstanding .~ fromIntegral lowestOutstanding
+    & #node .~ nodeToProto node
+    & #responseCache .~ Map.mapKeys fromIntegral (revisionNumber <$> responseCache)
 
-clientSessionFromProto :: P.ClientSession -> Either String (ClientSessionState Revision)
+clientSessionFromProto :: P.ClientSession -> Either String (ClientSessionState Node Revision)
 clientSessionFromProto m =
-  Right (ClientSessionState (fromIntegral (m ^. #lowestOutstanding)) (Revision <$> Map.mapKeys fromIntegral (m ^. #responseCache)))
+  ClientSessionState (fromIntegral (m ^. #lowestOutstanding))
+    <$> field "node" nodeFromProto (m ^. #maybe'node)
+    <*> pure (Revision <$> Map.mapKeys fromIntegral (m ^. #responseCache))
 
 snapshotToProto :: Snapshot Node Revision Store -> P.Snapshot
 snapshotToProto (Snapshot metadata state sessionCache cluster) =

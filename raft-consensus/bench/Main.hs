@@ -9,13 +9,17 @@ import Control.Concurrent.Async (forConcurrently_)
 import qualified Data.ByteString.Char8 as BS8
 import Harness
 import Test.Tasty (TestTree, localOption, withResource)
-import Test.Tasty.Bench (TimeMode (WallTime), bench, bgroup, defaultMain, nfIO)
+import Test.Tasty.Bench (RelStDev (..), TimeMode (WallTime), bench, bgroup, defaultMain, nfIO)
 
 main :: IO ()
 main =
   defaultMain
-    [ localOption WallTime $
-        bgroup
+    [ localOption WallTime
+        $
+        -- The default confidence interval of 5% is hard to achieve in
+        -- CI, so I'm making it 10% so we don't get failues
+        localOption (RelStDev 10)
+        $ bgroup
           "Benchmark"
           [ benchmarksByTechnology storage network
           | storage <- [EphemeralStorage, SimulatedDisk 1_000],

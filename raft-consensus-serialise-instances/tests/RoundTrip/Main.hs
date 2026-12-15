@@ -34,7 +34,7 @@ main =
         roundTrip @(AdminCommandResult N) "AdminCommandResult",
         roundTrip @(ClusterConfiguration N) "ClusterConfiguration",
         roundTrip @(ClusterView N) "ClusterView",
-        roundTrip @(ClientSessionState Int) "ClientSessionState",
+        roundTrip @(ClientSessionState N Int) "ClientSessionState",
         roundTrip @SnapshotMetadata "SnapshotMetadata",
         roundTrip @(Snapshot N Int Int) "Snapshot",
         roundTrip @(Command Int) "Command",

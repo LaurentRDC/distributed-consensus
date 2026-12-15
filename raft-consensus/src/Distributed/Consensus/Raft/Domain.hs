@@ -22,6 +22,7 @@ module Distributed.Consensus.Raft.Domain
     ClientSessionState (..),
     newClientSessionState,
     cssLowestOutstanding,
+    cssNode,
     cssResponseCache,
 
     -- ** Read-only sequences
@@ -147,17 +148,18 @@ newtype SequenceNum = SequenceNum Word64
   deriving stock (Eq, Ord)
   deriving newtype (Show, Real, Num, Enum, Bounded, Integral, Binary)
 
-data ClientSessionState result
+data ClientSessionState node result
   = ClientSessionState
   { _cssLowestOutstanding :: !SequenceNum,
+    _cssNode :: !node,
     _cssResponseCache :: !(Map SequenceNum result)
   }
   deriving (Eq, Ord, Show, Generic)
 
-instance (Binary result) => Binary (ClientSessionState result)
+instance (Binary result, Binary node) => Binary (ClientSessionState node result)
 
-newClientSessionState :: ClientSessionState result
-newClientSessionState = ClientSessionState 0 mempty
+newClientSessionState :: node -> ClientSessionState node result
+newClientSessionState n = ClientSessionState {_cssLowestOutstanding = 0, _cssNode = n, _cssResponseCache = mempty}
 
 -- | Incrementing counter for each round of approval for a read-only query.
 newtype ReadOnlySequenceNum = ReadOnlySequenceNum Word64
@@ -186,7 +188,7 @@ instance Binary SnapshotMetadata
 data Snapshot node result state = Snapshot
   { sMetadata :: !SnapshotMetadata,
     sData :: !state,
-    sSessionCache :: !(Map SessionId (ClientSessionState result)),
+    sSessionCache :: !(Map SessionId (ClientSessionState node result)),
     sCluster :: !(ClusterConfiguration node)
   }
   deriving (Eq, Ord, Show, Generic)
