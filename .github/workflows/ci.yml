@@ -60,6 +60,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Restoring ghcup before `haskell-actions/setup` lets it find GHC and cabal
+      # already installed. This is an idea from https://github.com/haskell-actions/setup/issues/139
+      - name: Cache ghcup
+        # Windows installs GHC using Chocolatey
+        if: runner.os != 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.ghcup
+            /usr/local/.ghcup
+          key: ${{ runner.os }}-${{ runner.arch }}-ghcup-${{ matrix.ghc }}-v1
+
       - uses: haskell-actions/setup@v2
         id: setup
         with:
@@ -123,6 +135,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Cache ghcup
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.ghcup
+            /usr/local/.ghcup
+          key: ${{ runner.os }}-${{ runner.arch }}-ghcup-${{ env.GHC_VERSION }}-v1
+
       - uses: haskell-actions/setup@v2
         id: setup
         with:
@@ -168,6 +188,14 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: extractions/setup-just@v3
+
+      - name: Cache ghcup
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.ghcup
+            /usr/local/.ghcup
+          key: ${{ runner.os }}-${{ runner.arch }}-ghcup-${{ env.GHC_VERSION }}-v1
 
       - uses: haskell-actions/setup@v2
         id: setup

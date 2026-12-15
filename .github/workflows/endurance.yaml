@@ -21,6 +21,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # See ci.yaml for why this exists
+      - name: Cache ghcup
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.ghcup
+            /usr/local/.ghcup
+          key: ${{ runner.os }}-${{ runner.arch }}-ghcup-${{ env.GHC_VERSION }}-v1
+
       - uses: haskell-actions/setup@v2
         id: setup
         with:
