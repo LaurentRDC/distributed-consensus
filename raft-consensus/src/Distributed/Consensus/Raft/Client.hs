@@ -23,6 +23,53 @@
 --
 -- Clients create requests using 'withRequest', and send those requests
 -- to a cluster via 'sendRequest'.
+--
+-- === Example
+--
+-- The example below runs against a mock cluster, which is a single node, @"n1"@,
+-- whose state machine is a running total. Entries are numbers to add to the total,
+-- and the result of an entry is the new total.
+--
+-- To talk to a cluster, a client needs a 'ClientImplementation', which describes how
+-- to send requests to the cluster, and how to receive its responses. In a real
+-- application, this is where you plug in your networking layer; for this example,
+-- @send@ and @recv@ are mocked:
+--
+-- >>> import Data.List.NonEmpty (NonEmpty (..))
+-- >>> import qualified Distributed.Consensus.Raft.Client as Client
+-- >>> import Distributed.Consensus.Raft.Client (ClientImplementation (..))
+-- >>> :{
+-- let impl = ClientImplementation
+--       { sendClientRequest = send,
+--         receiveClientResponse = recv,
+--         generateClientNonce = Client.randomNonce,
+--         clientRetryPolicy = Client.defaultRetryPolicy
+--       }
+-- :}
+--
+-- All client interactions are done through a session. The simplest way to interact with a
+-- cluster is therefore to do the following:
+--
+-- >>> :{
+-- Client.withSession "n1" ("n1" :| []) impl $ \session ->
+--   Client.withRequest session 5 $ \req ->
+--     Client.sendRequest req 1000000
+-- :}
+-- Right 5
+--
+-- In practice, a session should be kept open as long as possible. This is because sessions
+-- carry state in the cluster and the client, both for performance and safety. In particular,
+-- it is _perfectly_ safe to retry requests in the same session, even if the request mutates
+-- the cluster's state machine; any request is applied at most _once_ per session.
+--
+-- Here's an example of sending two requests in the same session:
+--
+-- >>> :{
+-- Client.withSession "n1" ("n1" :| []) impl $ \session -> do
+--   let add n = Client.withRequest session n $ \req -> Client.sendRequest req 1000000
+--   (,) <$> add 1 <*> add 1
+-- :}
+-- (Right 6,Right 7)
 module Distributed.Consensus.Raft.Client
   ( -- * Interface
     withSession,
@@ -96,6 +143,29 @@ import Distributed.Consensus.Raft.Session
 import qualified Distributed.Consensus.Raft.Session as Session
 import Distributed.Consensus.Raft.Timer (Microseconds)
 
+-- $setup
+-- Mock cluster for the examples in the module header. This chunk is not part of
+-- the rendered documentation; doctest runs it before the examples.
+--
+-- >>> import Control.Concurrent.Chan (Chan, newChan, readChan, writeChan)
+-- >>> import Data.IORef (atomicModifyIORef', newIORef)
+-- >>> import qualified Data.Set as Set
+-- >>> import Distributed.Consensus.Raft (ClusterConfiguration (..), ClusterView (..))
+-- >>> import qualified Distributed.Consensus.Raft.Client as Client
+-- >>> import Distributed.Consensus.Raft.Client (Request (..), RequestPayload (..), Response (..), ResponsePayload (..), SessionId (..))
+--
+-- >>> inbox <- newChan :: IO (Chan (Client.ClientResponse String Int))
+-- >>> total <- newIORef (0 :: Int)
+-- >>> let view = ClusterView 0 (Simple (Set.fromList ["n1"]))
+-- >>> :{
+-- let reply req = case requestPayload req of
+--       RegisterSession _ -> pure (SessionRegistered (SessionId 0 1) view)
+--       Heartbeat -> pure (HeartbeatEcho view)
+--       RequestPayload n -> ResponsePayload <$> atomicModifyIORef' total (\t -> (t + n, t + n))
+--     send node req = reply req >>= writeChan inbox . Response (requestId req) (Just node)
+--     recv = readChan inbox
+-- :}
+
 -- | Implementation of communication between a client and a cluster.
 --
 -- Besides the requests you create with 'withRequest', a session sends requests
@@ -115,7 +185,7 @@ data ClientImplementation entry node result m = ClientImplementation
     -- the underlying monad @m@ supports IO.
     generateClientNonce :: m Nonce,
     -- | Retrying policy for client requests. This retrying mechanism
-    -- only apply within the timeout window of 'sendRequest.
+    -- only apply within the timeout window of 'sendRequest'.
     --
     -- See 'defaultRetryPolicy' for a default implementation.
     --
@@ -154,7 +224,7 @@ clientToSessionImplementation clientImpl =
 --                 case result of
 --                     Left 'Timeout' -> go -- retry
 --                     Left 'NoKnownLeader' -> go -- retry
---                     Left 'SessionError' -> exitFailure
+--                     Left ('ExpiredSession' _) -> exitFailure
 --                     Right r -> pure r
 --
 --         go

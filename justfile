@@ -17,6 +17,12 @@ build target='all':
 test target='all':
     cabal test {{target}}
 
+
+[doc('Run doctest on a given library')]
+doctest package='':
+    # We ignore the project because not all versions of 'doctest' support RTS opts
+    cabal repl "{{package}}:lib:{{package}}" --with-compiler=doctest --repl-options=-w
+
 pre-commit: format lint
 
 gen-docs:

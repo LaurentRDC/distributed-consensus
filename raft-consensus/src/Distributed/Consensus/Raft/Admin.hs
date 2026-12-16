@@ -23,6 +23,51 @@
 --
 -- Administrators create requests from an 'AdminCommand' using 'withRequest'.
 -- Requests are then sent using 'sendRequest'.
+--
+-- === Example
+--
+-- The example below runs against a mock cluster, which is a single node, @"n1"@.
+--
+-- To talk to a cluster, an administrator needs an 'AdminImplementation', which describes
+-- how to send requests to the cluster, and how to receive its responses. In a real
+-- application, this is where you plug in your networking layer; for this example,
+-- @send@ and @recv@ are mocked:
+--
+-- >>> import Data.List.NonEmpty (NonEmpty (..))
+-- >>> import qualified Distributed.Consensus.Raft.Admin as Admin
+-- >>> import Distributed.Consensus.Raft.Admin (AdminCommand (..), AdminImplementation (..))
+-- >>> :{
+-- let impl = AdminImplementation
+--       { sendAdminRequest = send,
+--         receiveAdminResponse = recv,
+--         generateAdminNonce = Admin.randomNonce,
+--         adminRetryPolicy = Admin.defaultRetryPolicy
+--       }
+-- :}
+--
+-- All admin interactions are done through a session. The simplest way to interact with a
+-- cluster is therefore to do the following, which asks the cluster for its current
+-- configuration. Passing @Nothing@ as the last argument of 'sendRequest' sends the command
+-- to the leader:
+--
+-- >>> :{
+-- Admin.withSession "n1" ("n1" :| []) impl $ \session ->
+--   Admin.withRequest session GetClusterConfiguration $ \req ->
+--     Admin.sendRequest req 1000000 Nothing
+-- :}
+-- Right (ClusterConfigurationIs (Simple (fromList ["n1"])))
+--
+-- In practice, a session should be kept open as long as possible. Here's an example of
+-- sending two commands in the same session; 'JoinInitiated' only means that
+-- the change was started, so we ask for the cluster configuration afterwards to
+-- see the result:
+--
+-- >>> :{
+-- Admin.withSession "n1" ("n1" :| []) impl $ \session -> do
+--   let run command = Admin.withRequest session command $ \req -> Admin.sendRequest req 1000000 Nothing
+--   (,) <$> run (JoinCluster "n2") <*> run GetClusterConfiguration
+-- :}
+-- (Right JoinInitiated,Right (ClusterConfigurationIs (Simple (fromList ["n1","n2"]))))
 module Distributed.Consensus.Raft.Admin
   ( -- * Interface
     withSession,
@@ -102,6 +147,30 @@ import Distributed.Consensus.Raft.Session
 import qualified Distributed.Consensus.Raft.Session as Session
 import Distributed.Consensus.Raft.Timer (Microseconds)
 
+-- $setup
+-- >>> import Control.Concurrent.Chan (Chan, newChan, readChan, writeChan)
+-- >>> import Data.IORef (modifyIORef', newIORef, readIORef)
+-- >>> import qualified Data.Set as Set
+-- >>> import Distributed.Consensus.Raft (ClusterView (..))
+-- >>> import qualified Distributed.Consensus.Raft.Admin as Admin
+-- >>> import Distributed.Consensus.Raft.Admin (AdminCommand (..), AdminCommandResult (..), ClusterConfiguration (..), Request (..), RequestPayload (..), Response (..), ResponsePayload (..), SessionId (..))
+--
+-- >>> inbox <- newChan :: IO (Chan (Admin.AdminResponse String))
+-- >>> members <- newIORef (Set.fromList ["n1"])
+-- >>> let view = ClusterView 0 (Simple (Set.fromList ["n1"]))
+-- >>> :{
+-- let reply node req = case requestPayload req of
+--       RegisterSession _ -> pure (SessionRegistered (SessionId 0 1) view)
+--       Heartbeat -> pure (HeartbeatEcho view)
+--       RequestPayload command -> ResponsePayload <$> case command of
+--         JoinCluster new -> JoinInitiated <$ modifyIORef' members (Set.insert new)
+--         LeaveCluster -> LeaveInitiated <$ modifyIORef' members (Set.delete node)
+--         GetClusterConfiguration -> ClusterConfigurationIs . Simple <$> readIORef members
+--         ShutDown -> pure ShutdownInitiated
+--     send node req = reply node req >>= writeChan inbox . Response (requestId req) (Just node)
+--     recv = readChan inbox
+-- :}
+
 -- | Implementation of communication between an administrator and a cluster.
 --
 -- Besides the requests you create with 'withRequest', a session
@@ -121,7 +190,7 @@ data AdminImplementation node m = AdminImplementation
     -- the underlying monad @m@ supports IO.
     generateAdminNonce :: m Nonce,
     -- | Retrying policy for admin requests. This retrying mechanism
-    -- only apply within the timeout window of 'sendRequest.
+    -- only apply within the timeout window of 'sendRequest'.
     --
     -- See 'defaultRetryPolicy' for a default implementation.
     --

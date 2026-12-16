@@ -54,6 +54,14 @@ $ cabal test all
 
 For your convenience, `just` can be used to perform various development-related commands. See `just --list`.
 
+### Doctesting
+
+To run doctests, `doctest` needs to be built while also supporting runtime-system options. This requires the following command:
+
+```sh
+$ cabal install --ignore-project --ghc-options=-rtsopts --overwrite-policy=always doctest
+```
+
 ## Contributing
 
 Contributions are very welcome!
