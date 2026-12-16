@@ -37,19 +37,21 @@ jobs:
       - name: Configure build
         run: |
           cabal configure --semaphore -j
-          cabal build all --dry-run
+          cabal build all --project-file=cabal.optimized.project --dry-run
 
       - name: Cache Cabal store
         uses: actions/cache@v4
         with:
           path: ${{ steps.setup.outputs.cabal-store }}
-          key: ${{ runner.os }}-ghc-${{ env.GHC_VERSION }}-test-${{ hashFiles('**/plan.json') }}
+          key: ${{ runner.os }}-ghc-${{ env.GHC_VERSION }}-endurance-${{ hashFiles('**/plan.json') }}
           restore-keys: |
-            ${{ runner.os }}-ghc-${{ env.GHC_VERSION }}-test
+            ${{ runner.os }}-ghc-${{ env.GHC_VERSION }}-endurance
 
       - name: Build
-        run: cabal build raft-consensus:test:raft-consensus-test
+        run: cabal build --project-file=cabal.optimized.project raft-consensus:test:raft-consensus-test
 
       - name: Run tests
         run: |
-          cabal test raft-consensus --test-options='-p Endurance --endurance-seconds=${{ env.DURATION }} +RTS -s -M4g -RTS'
+          cabal test raft-consensus \
+            --project-file=cabal.optimized.project \
+            --test-options='-p Endurance --endurance-seconds=${{ env.DURATION }} +RTS -s -M4g -RTS'
