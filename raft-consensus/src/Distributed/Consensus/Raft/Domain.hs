@@ -200,13 +200,21 @@ instance (Binary node, Binary state, Binary result) => Binary (Snapshot node sta
 -- differently than a mutation.
 --
 -- >>> data CounterOp = ReadCounter | Increment | Decrement
--- >>> :{ let stateMachine = \case
---    ReadCounter -> Read id
---    Increment -> Transition $ \st -> (succ st, succ st)
---    Decrement -> Transition $ \st -> (pred st, pred st)
+-- >>> :{
+-- let stateMachine :: CounterOp -> StateMachineStep Int Int
+--     stateMachine op = case op of
+--       ReadCounter -> Read id
+--       Increment -> Transition $ \st -> (succ st, succ st)
+--       Decrement -> Transition $ \st -> (pred st, pred st)
 -- :}
 --
--- Use 'runStateMachineStep' to execute.
+-- Use 'runStateMachineStep' to execute. It returns the new state, along with
+-- the result:
+--
+-- >>> runStateMachineStep (stateMachine Increment) 41
+-- (42,42)
+-- >>> runStateMachineStep (stateMachine ReadCounter) 41
+-- (41,41)
 data StateMachineStep result state
   = -- | A read-only query over the state.
     -- Such queries can be served much faster than 'Transition's

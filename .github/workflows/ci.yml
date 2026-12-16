@@ -238,6 +238,14 @@ jobs:
           path: dist-newstyle/*-docs.tar.gz
           retention-days: 7
 
+      # The default doctest installation doesn't support rtsopts, but we set them
+      # in cabal.project for faster compilation
+      - name: Install doctest
+        run: cabal install --ignore-project --ghc-options=-rtsopts --overwrite-policy=always doctest
+
+      - name: Run doctest
+        run: just doctest raft-consensus
+
   cabal-check:
     runs-on: ubuntu-24.04
 
