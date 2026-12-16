@@ -1,6 +1,23 @@
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE ImportQualifiedPost #-}
 
+-- |
+-- Module:      $module
+-- Copyright:   (c) Laurent P. René de Cotret
+-- License:     BSD 3-Clause
+--
+-- Interact with a Raft cluster as a client, over gRPC.
+--
+-- This is "Distributed.Consensus.Raft.Client" specialized to the networking of
+-- "Network.GRPC.Raft"; see that module for how sessions and requests work.
+--
+-- Open a session with 'withSession', then submit entries with 'withRequest' and 'sendRequest':
+--
+-- > Client.withSession "cert.pem" seedlist $ \session ->
+-- >   Client.withRequest session entry $ \request ->
+-- >     Client.sendRequest request 5_000_000
+--
+-- This module is intended to be imported qualified; its exports clash with "Network.GRPC.Raft.Admin".
 module Network.GRPC.Raft.Client
   ( -- * Interface
     withSession,

@@ -11,12 +11,25 @@
 --
 -- 'Networking' for @raft-consensus@ over gRPC, via @grapesy@.
 --
--- === How to use this package
+-- This module is for the /servers/ of a cluster. To talk to a cluster, see
+-- "Network.GRPC.Raft.Client" and "Network.GRPC.Raft.Admin".
+--
+-- === Usage
+--
+-- 'withNetworking' starts a gRPC server on a 'Node' and gives you a 'Networking':
+--
+-- > withNetworking tls self $ \network ->
+-- >   withRaftServer config (InCluster peers) initialState
+-- >     Implementation {networking = network, ..}
+-- >     serve
+--
+-- === Protobuf schema
 --
 -- Messages are Protobuf, but this package does not define the schema: you must provide the
 -- encoding and decoding via a 'Protobuf' instance for each of the Raft message types, for example
 -- @'Protobuf' ('RPC' entry 'Node' result state)@. This is because only you
 -- can write the @.proto@ file; Protobuf encodings don't compose the way Haskell typeclasses do.
+-- See 'Protobuf' for how to write an instance.
 --
 -- Client responses are sent in /batches/ in one message, which increases throughput significantly.
 -- The instance you provide is therefore for @'NonEmpty' ('ClientResponse' 'Node' result)@. In Protobuf,
@@ -26,7 +39,10 @@
 -- >   repeated ClientResponse responses = 1;
 -- > }
 --
--- All communication is over TLS, packaged under 'TLSConfig'.
+-- === Security
+--
+-- All communication is over TLS, packaged under 'TLSConfig'. Servers are authenticated by their
+-- certificate; clients are not.
 module Network.GRPC.Raft
   ( -- * Cluster networking
     withNetworking,

@@ -1,6 +1,22 @@
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE ImportQualifiedPost #-}
 
+-- |
+-- Module:      $module
+-- Copyright:   (c) Laurent P. René de Cotret
+-- License:     BSD 3-Clause
+--
+-- Administer a Raft cluster over gRPC.
+--
+-- This is "Distributed.Consensus.Raft.Admin" specialized to the networking of
+-- "Network.GRPC.Raft"; see that module for how sessions and requests work.
+-- Open a session with 'withSession', then submit commands with 'withRequest' and 'sendRequest':
+--
+-- > Admin.withSession "cert.pem" seedlist $ \session ->
+-- >   Admin.withRequest session GetClusterConfiguration $ \request ->
+-- >     Admin.sendRequest request 5_000_000 Nothing
+--
+-- This module is intended to be imported qualified; its exports clash with "Network.GRPC.Raft.Client".
 module Network.GRPC.Raft.Admin
   ( -- * Interface
     withSession,

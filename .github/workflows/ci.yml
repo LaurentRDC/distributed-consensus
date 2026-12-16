@@ -179,9 +179,8 @@ jobs:
               --project-file=cabal.optimized.project \
               --benchmark-options="+RTS -N4 -T -RTS"
 
-  haddock:
+  documentation:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
     env:
       GHC_VERSION: '9.14'
 
@@ -244,7 +243,9 @@ jobs:
         run: cabal install --ignore-project --ghc-options=-rtsopts --overwrite-policy=always doctest
 
       - name: Run doctest
-        run: just doctest raft-consensus
+        run: |
+          just doctest raft-consensus
+          just doctest raft-consensus-grapesy
 
   cabal-check:
     runs-on: ubuntu-24.04

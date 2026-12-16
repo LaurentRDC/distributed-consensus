@@ -133,6 +133,38 @@ data TLSConfig = TLSConfig
 --
 -- Instances for this cannot be provided for you because Protobuf definitions do not
 -- compose, the same way that Haskell typeclasses do.
+--
+-- === Writing an instance
+--
+-- In practice, you will write a @.proto@ file, generate Haskell code from it (with
+-- [proto-lens](https://hackage.haskell.org/package/proto-lens)), and convert between
+-- the generated types and the types of @raft-consensus@. An instance then only wires those together:
+--
+-- > instance Protobuf (ClientRequest Entry Node) where
+-- >   encodeProtobuf = Data.ProtoLens.encodeMessage . clientRequestToProto
+-- >   decodeProtobuf = Data.ProtoLens.decodeMessage >=> clientRequestFromProto
+--
+-- where @clientRequestToProto@ and @clientRequestFromProto@ are conversions you write.
+--
+-- The following is a self-contained illustration of the contract, with a
+-- message that has a single @uint32@ field, small enough to encode by hand:
+--
+-- > message Ping { uint32 n = 1; }
+--
+-- >>> import qualified Data.ByteString as BS
+-- >>> import Data.Word (Word8)
+-- >>> newtype Ping = Ping Word8 deriving (Eq, Show)
+-- >>> :{
+-- instance Protobuf Ping where
+--   -- Field 1, wire type 0 (varint), then a one-byte varint
+--   encodeProtobuf (Ping n) = BS.pack [0x08, n]
+--   decodeProtobuf bytes = case BS.unpack bytes of
+--     [0x08, n] | n < 0x80 -> Right (Ping n)
+--     _ -> Left "malformed Ping"
+-- :}
+--
+-- >>> decodeProtobuf (encodeProtobuf (Ping 42)) :: Either String Ping
+-- Right (Ping 42)
 class Protobuf msg where
   encodeProtobuf :: msg -> StrictByteString
   decodeProtobuf :: StrictByteString -> Either String msg

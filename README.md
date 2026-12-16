@@ -12,6 +12,7 @@ as well as adapter packages meant to get you started quickly:
 
 * `raft-consensus-wal`: an adapter package to use `raft-consensus` with a persistence layer powered by the write-ahead log of `wal`;
 * `raft-consensus-distributed-process`: an adapter package to use `raft-consensus` in the context of Cloud Haskell's `distributed-process` library;
+* `raft-consensus-grapesy`: an adapter package to use `raft-consensus` to provide networking via gRPC, in the context of the `grapesy` library;
 * `raft-consensus-serialise-instances`: `Serialise` instances, from the `serialise` package, for the types of `raft-consensus`. This is useful if you want the wire format for your cluster to be based on Concise Binary Object Representation (CBOR).
 
 | Package                              | Latest release                                                                                                                                                |
@@ -21,6 +22,7 @@ as well as adapter packages meant to get you started quickly:
 | `linearizable`                       | [![Release](https://img.shields.io/hackage/v/linearizable.svg)](https://hackage.haskell.org/package/linearizable)                                             |
 | `raft-consensus-wal`                 | [![Release](https://img.shields.io/hackage/v/raft-consensus-wal.svg)](https://hackage.haskell.org/package/raft-consensus-wal)                                 |
 | `raft-consensus-distributed-process` | [![Release](https://img.shields.io/hackage/v/raft-consensus-distributed-process.svg)](https://hackage.haskell.org/package/raft-consensus-distributed-process) |
+| `raft-consensus-grapesy`             | [![Release](https://img.shields.io/hackage/v/raft-consensus-grapesy.svg)](https://hackage.haskell.org/package/raft-consensus-grapesy)                         |
 | `raft-consensus-serialise-instances` | [![Release](https://img.shields.io/hackage/v/raft-consensus-serialise-instances.svg)](https://hackage.haskell.org/package/raft-consensus-serialise-instances) |
 
 ## Examples
