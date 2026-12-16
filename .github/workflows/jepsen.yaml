@@ -21,9 +21,8 @@ on:
 jobs:
   jepsen:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
     env:
-      TIME_LIMIT: ${{ inputs.time-limit || (github.event_name == 'schedule' && '300') || '60' }}
+      TIME_LIMIT: ${{ inputs.time-limit || (github.event_name == 'schedule' && '1800') || '60' }}
       FAULTS: ${{ inputs.faults || 'partition,kill,pause' }}
 
     steps:
