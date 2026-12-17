@@ -1,5 +1,9 @@
 # Revision history for raft-consensus-serialise-instances
 
+## 0.3.0.2
+
+* Support for `raft-consensus-0.3.0.1`
+
 ## 0.3.0.1
 
 * Support for `serialise-0.3`
