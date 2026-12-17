@@ -37,7 +37,7 @@ import Data.Functor ((<&>))
 import Data.List.NonEmpty (NonEmpty)
 import qualified Data.List.NonEmpty as NonEmpty
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Semigroup (sconcat)
 import qualified Data.Sequence as Seq
 import qualified Data.Set as Set
@@ -79,7 +79,7 @@ import Distributed.Consensus.Raft.Log (Lookup (..), lastLogIndex, (!?))
 import qualified Distributed.Consensus.Raft.Log as Log
 import Distributed.Consensus.Raft.Messaging (Request (..), RequestPayload (..), Response (..), ResponsePayload (..))
 import qualified Distributed.Consensus.Raft.Messaging.Outbox as Outbox
-import Distributed.Consensus.Raft.Timer (pollTimer)
+import Distributed.Consensus.Raft.Timer (isRunning, pollTimer)
 import Distributed.Consensus.Raft.Transformer
   ( Config (..),
     PersistenceBatch (..),
@@ -93,6 +93,7 @@ import Distributed.Consensus.Raft.Transformer
     becomeFollower,
     broadcastForPendingReads,
     checkElection,
+    checkPreVotes,
     clusterConfiguration,
     commandLog,
     commitIndex,
@@ -102,6 +103,7 @@ import Distributed.Consensus.Raft.Transformer
     currentSnapshot,
     dequeueEvent,
     durableIndex,
+    electionTimer,
     enqueueEvent,
     eventQueue,
     exitLock,
@@ -132,6 +134,7 @@ import Distributed.Consensus.Raft.Transformer
     serveReadOnlyQueries,
     sessionTimers,
     setCommitIndex,
+    startPreVote,
     term,
     trace,
     updateMatchIndex,
@@ -274,9 +277,10 @@ handleEvent EventElectionTimeout = do
   when (member && r /= Leader) $ do
     when (r == Candidate) $ do
       trace SplitElection
+      becomeCandidate
     unless (r == Candidate) $ do
       trace ElectionTriggered
-    becomeCandidate
+      startPreVote
 handleEvent EventHeartBeatTimeout = Transformer.sendHeartbeat
 handleEvent (EventIncomingClientRequest requests) = do
   -- There may be other client requests queued up. We can increase throughput by flushing them all
@@ -595,7 +599,30 @@ handleRequestVote ::
   ) =>
   RequestVote node ->
   RaftT entry node result state m ()
-handleRequestVote (RequestVote candidateTerm candidateNode candidateLastLogIndex candidateLastLogIndexTerm) = do
+handleRequestVote (RequestVote candidateTerm candidateNode candidateLastLogIndex candidateLastLogIndexTerm True) = do
+  -- A pre-vote must not change our state (term, vote, or timers)
+  ourTerm <- use term
+  s <- self
+  r <- use role
+  leader <- use currentLeader
+  heardFromLeaderRecently <- view electionTimer >>= lift . atomically . isRunning
+  entries <- use commandLog
+  let granted =
+        candidateTerm > ourTerm
+          && (candidateLastLogIndexTerm, candidateLastLogIndex) >= Log.lastLogInfo entries
+          && r /= Leader
+          && not (isJust leader && heardFromLeaderRecently)
+  Transformer.sendRPCResult
+    candidateNode
+    ( RVR $
+        RequestVoteResult
+          { rvrVoterNode = s,
+            rvrVoterTerm = ourTerm,
+            rvrVoteGranted = granted,
+            rvrPreVote = True
+          }
+    )
+handleRequestVote (RequestVote candidateTerm candidateNode candidateLastLogIndex candidateLastLogIndexTerm False) = do
   termOrdering <- handleTermNumber candidateTerm
   ourTerm <- use term
   s <- self
@@ -608,7 +635,8 @@ handleRequestVote (RequestVote candidateTerm candidateNode candidateLastLogIndex
             RequestVoteResult
               { rvrVoterNode = s,
                 rvrVoterTerm = ourTerm,
-                rvrVoteGranted = False
+                rvrVoteGranted = False,
+                rvrPreVote = False
               }
         )
     _ -> do
@@ -631,7 +659,8 @@ handleRequestVote (RequestVote candidateTerm candidateNode candidateLastLogIndex
                     RequestVoteResult
                       { rvrVoterNode = s,
                         rvrVoterTerm = ourTerm,
-                        rvrVoteGranted = False
+                        rvrVoteGranted = False,
+                        rvrPreVote = False
                       }
                 )
         -- We already voted for this candidate
@@ -643,7 +672,8 @@ handleRequestVote (RequestVote candidateTerm candidateNode candidateLastLogIndex
                     RequestVoteResult
                       { rvrVoterNode = s,
                         rvrVoterTerm = ourTerm,
-                        rvrVoteGranted = True
+                        rvrVoteGranted = True,
+                        rvrPreVote = False
                       }
                 )
         -- We already voted, for another candidate
@@ -654,7 +684,8 @@ handleRequestVote (RequestVote candidateTerm candidateNode candidateLastLogIndex
                 RequestVoteResult
                   { rvrVoterNode = s,
                     rvrVoterTerm = ourTerm,
-                    rvrVoteGranted = False
+                    rvrVoteGranted = False,
+                    rvrPreVote = False
                   }
             )
   where
@@ -666,7 +697,8 @@ handleRequestVote (RequestVote candidateTerm candidateNode candidateLastLogIndex
             RequestVoteResult
               { rvrVoterNode = s,
                 rvrVoterTerm = ourTerm,
-                rvrVoteGranted = True
+                rvrVoteGranted = True,
+                rvrPreVote = False
               }
         )
       r <- use role
@@ -679,7 +711,13 @@ handleRequestVoteResult ::
     MonadTimer m
   ) =>
   RequestVoteResult node -> RaftT entry node result state m ()
-handleRequestVoteResult (RequestVoteResult voter voterTerm votedForUs) = do
+handleRequestVoteResult (RequestVoteResult voter voterTerm votedForUs True) = do
+  _ <- handleTermNumber voterTerm
+  ourRole <- use role
+  when (ourRole == Follower && votedForUs) $ do
+    yesVotes %= Set.insert voter
+    checkPreVotes
+handleRequestVoteResult (RequestVoteResult voter voterTerm votedForUs False) = do
   handleTermNumber voterTerm >>= \case
     LT -> pure () -- Vote request for an old term
     _ -> do

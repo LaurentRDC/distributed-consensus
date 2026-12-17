@@ -1,5 +1,9 @@
 # Revision history for raft-consensus-distributed-process
 
+## 0.4.0.0
+
+* Support for `raft-consensus-0.4.0.0`
+
 ## 0.3.1.0
 
 * Responses to a client are now sent in batches, for maximum throughput.

@@ -1,5 +1,15 @@
 # Revision history for raft-consensus
 
+## 0.4.0.0
+
+### Breaking changes
+
+* Added support for a pre-vote stage, in which a node cluster that *thinks* an election round should start first asks other cluster nodes if that's the case. This prevents a slow follower from triggering a real election round, even if the leader is healthy. This is a breaking change because the `RequestVote` RPC and `RequestVoteResult` RPC result now have an additional field (#38).
+
+## 0.3.1.1
+
+* Fixed a packaging issue that resulted in the wrong source distributed being distributed.
+
 ## 0.3.1.0
 
 * Improved throughput by up to 30% under load by allocating specific threads to respond to clients and other cluster members (#34).

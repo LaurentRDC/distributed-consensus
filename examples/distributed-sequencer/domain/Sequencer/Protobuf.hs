@@ -336,12 +336,13 @@ clusterMembershipResultFromProto m = case m ^. #maybe'kind of
   Nothing -> unset "ClusterMembershipResult"
 
 requestVoteToProto :: RequestVote Node -> P.RequestVote
-requestVoteToProto (RequestVote candidateTerm candidate lastLogIndex lastLogTerm) =
+requestVoteToProto (RequestVote candidateTerm candidate lastLogIndex lastLogTerm preVote) =
   defMessage
     & #candidateTerm .~ fromIntegral candidateTerm
     & #candidate .~ nodeToProto candidate
     & #lastLogIndex .~ fromIntegral lastLogIndex
     & #lastLogTerm .~ fromIntegral lastLogTerm
+    & #preVote .~ preVote
 
 requestVoteFromProto :: P.RequestVote -> Either String (RequestVote Node)
 requestVoteFromProto m =
@@ -349,10 +350,11 @@ requestVoteFromProto m =
     <$> field "candidate" nodeFromProto (m ^. #maybe'candidate)
     <*> pure (fromIntegral (m ^. #lastLogIndex))
     <*> pure (fromIntegral (m ^. #lastLogTerm))
+    <*> pure (m ^. #preVote)
 
 requestVoteResultToProto :: RequestVoteResult Node -> P.RequestVoteResult
-requestVoteResultToProto (RequestVoteResult voter voterTerm voteGranted) =
-  defMessage & #voter .~ nodeToProto voter & #voterTerm .~ fromIntegral voterTerm & #voteGranted .~ voteGranted
+requestVoteResultToProto (RequestVoteResult voter voterTerm voteGranted preVote) =
+  defMessage & #voter .~ nodeToProto voter & #voterTerm .~ fromIntegral voterTerm & #voteGranted .~ voteGranted & #preVote .~ preVote
 
 requestVoteResultFromProto :: P.RequestVoteResult -> Either String (RequestVoteResult Node)
 requestVoteResultFromProto m =
@@ -360,6 +362,7 @@ requestVoteResultFromProto m =
     <$> field "voter" nodeFromProto (m ^. #maybe'voter)
     <*> pure (fromIntegral (m ^. #voterTerm))
     <*> pure (m ^. #voteGranted)
+    <*> pure (m ^. #preVote)
 
 rpcToProto :: RPC Operation Node SequenceCounter Sequences -> P.RPC
 rpcToProto = \case

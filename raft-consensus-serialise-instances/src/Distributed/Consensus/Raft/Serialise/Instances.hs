@@ -277,13 +277,14 @@ instance (Serialise node) => Serialise (RequestVote node) where
       [ encode (rvCandidateTerm m),
         encode (rvCandidateNode m),
         encode (rvCandidateLastLogEntryIndex m),
-        encode (rvCandidateLastLogEntryTerm m)
+        encode (rvCandidateLastLogEntryTerm m),
+        encode (rvPreVote m)
       ]
-  decode = decodeFields 4 (RequestVote <$> decode <*> decode <*> decode <*> decode)
+  decode = decodeFields 5 (RequestVote <$> decode <*> decode <*> decode <*> decode <*> decode)
 
 instance (Serialise node) => Serialise (RequestVoteResult node) where
-  encode m = fields [encode (rvrVoterNode m), encode (rvrVoterTerm m), encode (rvrVoteGranted m)]
-  decode = decodeFields 3 (RequestVoteResult <$> decode <*> decode <*> decode)
+  encode m = fields [encode (rvrVoterNode m), encode (rvrVoterTerm m), encode (rvrVoteGranted m), encode (rvrPreVote m)]
+  decode = decodeFields 4 (RequestVoteResult <$> decode <*> decode <*> decode <*> decode)
 
 instance (Ord node, Serialise node, Serialise entry, Serialise result, Serialise state) => Serialise (RPC entry node result state) where
   encode = \case

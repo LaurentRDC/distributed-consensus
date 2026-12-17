@@ -258,7 +258,8 @@ testSnapshotNotResentWhileInFlight getTransport = testCase "Test snapshot chunki
             { rvCandidateTerm = 2,
               rvCandidateNode = senderId,
               rvCandidateLastLogEntryIndex = 10,
-              rvCandidateLastLogEntryTerm = 2
+              rvCandidateLastLogEntryTerm = 2,
+              rvPreVote = False
             }
 
   timeout

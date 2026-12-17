@@ -23,6 +23,7 @@ module Distributed.Consensus.Raft.Transformer
     applySnapshot,
     broadcastAppendEntries,
     broadcastForPendingReads,
+    checkPreVotes,
     currentClusterView,
     currentSnapshot,
     dequeueEvent,
@@ -36,6 +37,7 @@ module Distributed.Consensus.Raft.Transformer
     restoreState,
     serveReadOnlyQueries,
     setCommitIndex,
+    startPreVote,
     trace,
     updateMatchIndex,
     updateTerm,
@@ -1116,9 +1118,52 @@ becomeCandidate = do
               { rvCandidateTerm = currentTerm,
                 rvCandidateNode = s,
                 rvCandidateLastLogEntryIndex = lastLogIx,
-                rvCandidateLastLogEntryTerm = lastLogTerm
+                rvCandidateLastLogEntryTerm = lastLogTerm,
+                rvPreVote = False
               }
     peers >>= (`sendRPCConcurrently` rpc)
+
+-- | Start a pre-vote by asking peers whether they /would/ vote for us, without incrementing our term.
+-- See issue #37
+startPreVote ::
+  ( Ord node,
+    MonadAsync m,
+    MonadMVar m,
+    MonadTimer m
+  ) =>
+  RaftT entry node result state m ()
+startPreVote = do
+  s <- self
+  currentLeader .= Nothing
+  yesVotes .= Set.singleton s
+  resetElectionTimer
+  checkPreVotes
+  r <- use role
+  when (r == Follower) $ do
+    nextTerm <- use term <&> (+ 1)
+    (lastLogTerm, lastLogIx) <- use commandLog <&> Log.lastLogInfo
+    peers
+      >>= ( `sendRPCConcurrently`
+              RV
+                RequestVote
+                  { rvCandidateTerm = nextTerm,
+                    rvCandidateNode = s,
+                    rvCandidateLastLogEntryIndex = lastLogIx,
+                    rvCandidateLastLogEntryTerm = lastLogTerm,
+                    rvPreVote = True
+                  }
+          )
+
+checkPreVotes ::
+  ( Ord node,
+    MonadAsync m,
+    MonadMVar m,
+    MonadTimer m
+  ) =>
+  RaftT entry node result state m ()
+checkPreVotes = do
+  q <- hasQuorum <$> use clusterConfiguration <*> use yesVotes
+  when q becomeCandidate
 
 checkElection ::
   ( Ord node,
