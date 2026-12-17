@@ -109,7 +109,8 @@ clusterMessages =
               { rvCandidateTerm = 2,
                 rvCandidateNode = a,
                 rvCandidateLastLogEntryIndex = 10,
-                rvCandidateLastLogEntryTerm = 2
+                rvCandidateLastLogEntryTerm = 2,
+                rvPreVote = False
               }
         result =
           ISR

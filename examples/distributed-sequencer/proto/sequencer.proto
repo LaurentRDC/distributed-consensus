@@ -188,12 +188,14 @@ message RequestVote {
   Node candidate = 2;
   uint64 last_log_index = 3;
   uint64 last_log_term = 4;
+  bool pre_vote = 5;
 }
 
 message RequestVoteResult {
   Node voter = 1;
   uint64 voter_term = 2;
   bool vote_granted = 3;
+  bool pre_vote = 4;
 }
 
 message RPC {

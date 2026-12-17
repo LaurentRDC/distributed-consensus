@@ -80,7 +80,7 @@ rpcs =
     IS InstallSnapshot {isLeaderTerm = 3, isLeaderNode = node1, isSnapshot = snapshot},
     CM (ClusterMembershipJoinRequest node2),
     CM (ClusterMembershipLeaveRequest node2),
-    RV RequestVote {rvCandidateTerm = 4, rvCandidateNode = node2, rvCandidateLastLogEntryIndex = 10, rvCandidateLastLogEntryTerm = 3}
+    RV RequestVote {rvCandidateTerm = 4, rvCandidateNode = node2, rvCandidateLastLogEntryIndex = 10, rvCandidateLastLogEntryTerm = 3, rvPreVote = False}
   ]
 
 rpcResults :: [RPCResult Node SequenceCounter]
@@ -91,7 +91,7 @@ rpcResults =
     CMR (ClusterMembershipJoinResult (Right node1)),
     CMR (ClusterMembershipJoinResult (Left (ClusterMembershipNoKnownLeader node2))),
     CMR (ClusterMembershipLeaveResult (Left (OngoingClusterMembershipChange node2))),
-    RVR RequestVoteResult {rvrVoterNode = node2, rvrVoterTerm = 4, rvrVoteGranted = True}
+    RVR RequestVoteResult {rvrVoterNode = node2, rvrVoterTerm = 4, rvrVoteGranted = True, rvrPreVote = False}
   ]
 
 clientRequests :: [ClientRequest Operation Node]

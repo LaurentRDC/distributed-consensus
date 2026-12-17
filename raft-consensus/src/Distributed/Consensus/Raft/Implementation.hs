@@ -327,7 +327,8 @@ data RequestVote node
   { rvCandidateTerm :: !Term,
     rvCandidateNode :: !node,
     rvCandidateLastLogEntryIndex :: !LogIndex,
-    rvCandidateLastLogEntryTerm :: !Term
+    rvCandidateLastLogEntryTerm :: !Term,
+    rvPreVote :: !Bool
   }
   deriving (Eq, Ord, Show, Generic)
 
@@ -337,7 +338,8 @@ data RequestVoteResult node
   = RequestVoteResult
   { rvrVoterNode :: !node,
     rvrVoterTerm :: !Term,
-    rvrVoteGranted :: !Bool
+    rvrVoteGranted :: !Bool,
+    rvrPreVote :: !Bool
   }
   deriving (Eq, Ord, Show, Generic)
 

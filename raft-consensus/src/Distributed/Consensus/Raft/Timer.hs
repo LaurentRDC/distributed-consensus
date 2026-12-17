@@ -10,6 +10,7 @@ module Distributed.Consensus.Raft.Timer
     resetTimer,
     awaitTimer,
     pollTimer,
+    isRunning,
   )
 where
 
@@ -66,3 +67,6 @@ pollTimer (Timer v) =
       hasFired <- readTVar fired
       when hasFired (writeTVar v Nothing)
       pure hasFired
+
+isRunning :: (MonadSTM m) => Timer m -> STM m Bool
+isRunning (Timer v) = readTVar v >>= maybe (pure False) (fmap not . readTVar)
