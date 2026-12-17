@@ -1,7 +1,7 @@
 cabal-version:      3.4
 name:               raft-consensus-grapesy
 -- Matching the major version of the supported 'raft-consensus'
-version:            0.3.0.0
+version:            0.4.0.0
 synopsis:           gRPC networking for the Raft consensus protocol
 license:            BSD-3-Clause
 license-file:       LICENSE
@@ -42,7 +42,7 @@ library
                     , bytestring ^>=0.12
                     , containers >=0.7 && <0.9
                     , grapesy >=1.2 && <1.4
-                    , raft-consensus ^>=0.3
+                    , raft-consensus ^>=0.4
                     , stm ^>=2.5
     default-language: GHC2021
 
@@ -60,7 +60,7 @@ test-suite rcg-test
                     , network
                     , raft-consensus
                     , raft-consensus-grapesy
-                    , raft-consensus-serialise-instances ^>=0.3
+                    , raft-consensus-serialise-instances ^>=0.4
                     , serialise ^>=0.2
                     , tasty ^>= 1.5
                     , tasty-hunit ^>= 0.10

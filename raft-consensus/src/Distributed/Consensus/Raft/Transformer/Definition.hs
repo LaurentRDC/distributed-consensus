@@ -357,10 +357,6 @@ data Config node
     -- for log compaction. If @Nothing@, snapshotting
     -- is disabled.
     maxLogLength :: Maybe Int
-    -- TODO: configure the maximum amount of concurrency. For example, we currently
-    --       spawn a new thread to send an RPC to each other node.
-    --       We may want to batch this concurrency via something like
-    --       `Control.Concurrent.Stream.mapConcurrentlyBounded`
   }
 
 makeLenses ''RaftEnv
