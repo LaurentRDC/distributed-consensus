@@ -18,6 +18,16 @@ package grpc-spec
 -- Needed until some Hackage revisions propagate
 allow-newer: containers
 
+-- Testing proto-lens-setup's Cabal hooks support
+source-repository-package
+    type: git
+    location: https://github.com/LaurentRDC/proto-lens.git
+    tag: 330900ffe984173a40a8f2c0d4849e37f77aabc3
+    subdir: proto-lens-setup
+
+allow-older: wal:file-io, raft-consensus-wal:file-io
+
+
 program-options
     ghc-options: +RTS -A64m -RTS
 

@@ -1,12 +1,13 @@
-cabal-version:      3.4
+cabal-version:      3.14
 name:               throughput-benchmark
 version:            0.1.0.0
-build-type:         Custom
+build-type:         Hooks
 extra-source-files: proto/kv.proto
 
 custom-setup
     setup-depends:  base >= 4.18 && <4.23
-                  , Cabal >= 3.10
+                  , Cabal >= 3.14
+                  , Cabal-hooks >= 3.14
                   , proto-lens-setup ^>=0.4
 
 common warnings
