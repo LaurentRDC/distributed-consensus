@@ -212,7 +212,7 @@ always f = go
     go =
       Step
         (Right ())
-        (\e -> if isJust (runPredicate f e) then go else Fail $ oneReason unexpectedEnd)
+        (\e -> if isJust (runPredicate f e) then go else Fail $ oneReason (unexpectedEvent e))
 
 -- | @'until' p q@ says that @q@ must eventually occur, and before it does,
 -- @p@ must hold for every e.
