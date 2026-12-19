@@ -244,6 +244,7 @@ jobs:
 
       - name: Run doctest
         run: |
+          just doctest linearizable
           just doctest raft-consensus
           just doctest raft-consensus-grapesy
 

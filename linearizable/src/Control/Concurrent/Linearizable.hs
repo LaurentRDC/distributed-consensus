@@ -16,6 +16,43 @@
 --
 -- The only useful function here is 'linearizable'. The idea is that 'linearizable' checks
 -- whether it is /possible/ that the events fed to it were ever part of a linear history.
+--
+-- === Example
+--
+-- Here's an example modeling a register, where one can either @put@ a number into
+-- this register, or @get@ the value from that register.
+--
+-- >>> import Control.Concurrent.Linearizable
+-- >>> type State = Maybe Int
+-- >>> type Timestamp = Int
+-- >>> type Node = Char
+-- >>> data Op = Put Int | Get (Maybe Int) deriving (Eq, Ord)
+-- >>> :{
+-- let model :: Model State Op
+--     model =
+--         Model
+--             { initialState = Nothing
+--             , apply = \op s -> case op of
+--                 Put x -> pure (Just x)
+--                 Get expectation
+--                     | s == expectation -> pure s -- state matches expectation
+--                     | otherwise -> Nothing       -- check has failed
+--             }
+-- :}
+--
+-- We then collect a history of events:
+--
+-- >>> :{
+-- let events :: [(Node, Event Timestamp Op)]
+--     events = [ ('a', Event 0 1   (Get Nothing))
+--              , ('b', Event 2 3   (Put 5))
+--              , ('a', Event 6 10  (Get (Just 5)))
+--              , ('c', Event 12 13 (Get (Just 6))) -- impossible!
+--              ]
+-- :}
+--
+-- >>> linearizable model events
+-- False
 module Control.Concurrent.Linearizable
   ( linearizable,
 
