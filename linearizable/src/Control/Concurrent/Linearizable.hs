@@ -85,32 +85,8 @@ data Event timestamp operation
 
 -- | Model for a state machine.
 --
--- Consider a state machine that is a single counter. The 'Model' would be:
---
--- @
--- data Command
---     = Increment
---     | Decrement
---
--- model :: Model Int (Command, Int)
--- model = Model
---       { initialState = 0
---       , apply = \\(op, result) value ->
---                   let expectedState = case op of
---                          Increment = succ value
---                          Decrement = pred value
---                   in if result == expectation
---                          then Just expectation
---                          else Nothing
---       }
--- @
---
--- Here, the @operation@ type parameter represents both what the input
--- was (here, @Command@), as well as what the experimental result of that
--- command was (here, @Int@, the new state of the counter).
---
--- In particular, note how the model returns @'Nothing'@ in case the state is
--- inconsistent with the experimental history.
+-- The model's 'apply' function should return @Nothing@ in the case of an
+-- inconsistent state.
 data Model state operation
   = Model
   { initialState :: state,
