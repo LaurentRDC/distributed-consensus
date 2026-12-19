@@ -62,12 +62,11 @@ module Control.Concurrent.Linearizable
   )
 where
 
-import Data.Foldable (foldlM)
 import Data.List (sortOn)
+import qualified Data.List.NonEmpty as NonEmpty
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (mapMaybe)
-import Data.Sequence (Seq, ViewL ((:<)), (|>))
+import Data.Sequence (Seq, ViewL ((:<)))
 import qualified Data.Sequence as Seq
 import Data.Set (Set)
 import qualified Data.Set as Set
@@ -93,19 +92,6 @@ data Model state operation
     apply :: operation -> state -> Maybe state
   }
 
-data Possibility node state timestamp operation
-  = Possibility
-  { state :: state,
-    queues :: Map node (Seq (Event timestamp operation))
-  }
-  deriving (Eq, Ord)
-
-data Checker node state timestamp operation
-  = Checker
-  { model :: Model state operation,
-    possibilities :: Set (Possibility node state timestamp operation)
-  }
-
 -- | Check a model for a state machine against an experimental
 -- history of events. Events will be sorted appropriately before
 -- linearizability is checked.
@@ -122,109 +108,93 @@ data Checker node state timestamp operation
 linearizable ::
   ( Ord node,
     Ord state,
-    Ord timestamp,
-    Ord operation
+    Ord timestamp
   ) =>
   Model state operation ->
   -- | Experimental history. The order of events need not be sorted in advance.
   [(node, Event timestamp operation)] ->
   Bool
-linearizable _ [] = True
-linearizable m events =
-  maybe
-    False
-    (any (canDrain m) . possibilities)
-    (foldlM feed (checker nodes) (zip sortedEvents stillActive))
+linearizable model events =
+  case explore model Set.empty (initialState model) pending of
+    Found -> True
+    NotFound _ -> False
   where
-    nodes = foldMap (Set.singleton . fst) events
+    pending =
+      Pending $
+        Map.fromListWith
+          (flip (<>)) -- append
+          [(node, Seq.singleton event) | (node, event) <- sortOn (timestampAck . snd) events]
 
-    sortedEvents = sortOn (timestampAck . snd) events
-    -- stillActive !! i is the set of nodes that have at least one event
-    -- /after/ the i-th event, i.e. the nodes we must still wait for
-    stillActive = drop 1 (scanr (Set.insert . fst) Set.empty sortedEvents)
+type DeadEnds state = Set (Configuration state)
 
-    checker ns =
-      Checker m $
-        Set.singleton
-          Possibility
-            { state = initialState m,
-              queues =
-                Map.fromList
-                  [ (n, mempty)
-                  | n <- Set.toList ns
-                  ]
-            }
+data LinearizationResult state
+  = Found
+  | NotFound (DeadEnds state)
 
-feed ::
-  (Ord node, Ord state, Ord timestamp, Ord operation) =>
-  Checker node state timestamp operation ->
-  ((node, Event timestamp operation), Set node) ->
-  Maybe (Checker node state timestamp operation)
-feed c ((node, event), active)
-  | Set.null newPossibilities = Nothing
-  | otherwise = Just c {possibilities = newPossibilities}
-  where
-    newPossibilities =
-      let enqueue p = p {queues = Map.adjust (|> event) node (queues p)}
-       in stepAll active (model c) (Set.map enqueue (possibilities c))
-
-stepAll ::
-  (Ord state, Ord node, Ord timestamp, Ord operation) =>
-  -- | Nodes that may still produce events
-  Set node ->
-  Model state operation ->
-  Set (Possibility node state timestamp operation) ->
-  Set (Possibility node state timestamp operation)
-stepAll active m ps
-  | Set.null ready = ps
-  | otherwise = stepAll active m (rest `Set.union` Set.fromList (concatMap (successors m) (Set.toList ready)))
-  where
-    (ready, rest) = Set.partition steppable ps
-
-    steppable p =
-      not (all null (queues p))
-        && and [not (null q) | (n, q) <- Map.toList (queues p), n `Set.member` active]
-
-successors ::
-  (Ord node, Ord timestamp) =>
-  Model state operation ->
-  Possibility node state timestamp operation ->
-  [Possibility node state timestamp operation]
-successors m p
-  | Map.null heads = []
-  | otherwise = mapMaybe step (Map.toList heads)
-  where
-    safeHead xs = case Seq.viewl xs of
-      Seq.EmptyL -> Nothing
-      (x :< _) -> Just x
-
-    heads = Map.mapMaybe safeHead (queues p)
-
-    minAck = minimum (timestampAck <$> heads)
-
-    step (n, h)
-      | timestampReq h < minAck = do
-          v <- apply m (operation h) (state p)
-          pure $ p {state = v, queues = Map.adjust (Seq.drop 1) n (queues p)}
-      | otherwise = Nothing
-
--- | Once the whole history has been read, search depth-first for /one/ way
--- to linearize all of the remaining events.
-canDrain ::
+explore ::
   (Ord node, Ord state, Ord timestamp) =>
   Model state operation ->
-  Possibility node state timestamp operation ->
-  Bool
-canDrain m p0 = fst (go Set.empty p0)
+  DeadEnds state ->
+  state ->
+  Pending node timestamp operation ->
+  LinearizationResult state
+explore model deadEnds currentState pending@(Pending queues)
+  | noneLeft = Found
+  | configuration `Set.member` deadEnds = NotFound deadEnds
+  | otherwise = markDeadEnd (tryAll deadEnds (nextEvents pending))
   where
-    key p = (state p, Seq.length <$> Map.elems (queues p))
+    noneLeft = all null queues
 
-    go seen p
-      | all null (queues p) = (True, seen)
-      | key p `Set.member` seen = (False, seen)
-      | otherwise = firstSuccess (Set.insert (key p) seen) (successors m p)
+    configuration = Configuration currentState (EventsLeft (Seq.length <$> Map.elems queues))
 
-    firstSuccess seen [] = (False, seen)
-    firstSuccess seen (q : qs) = case go seen q of
-      (True, seen') -> (True, seen')
-      (False, seen') -> firstSuccess seen' qs
+    markDeadEnd Found = Found
+    markDeadEnd (NotFound known) = NotFound (Set.insert configuration known)
+
+    tryAll known [] = NotFound known
+    tryAll known ((event, stillPending) : others) =
+      case apply model (operation event) currentState of
+        Nothing -> tryAll known others
+        -- Depth-first search baby!
+        Just nextState -> case explore model known nextState stillPending of
+          Found -> Found
+          NotFound known' -> tryAll known' others
+
+data Configuration state
+  = Configuration state EventsLeft
+  deriving (Eq, Ord)
+
+-- Number of events left for each node, in node order. This is a performance optimization
+-- (rather than modifying the list of events left), which gives a speedup between 10x and 200x
+-- depending on the history
+newtype EventsLeft = EventsLeft [Int]
+  deriving (Eq, Ord)
+
+newtype Pending node timestamp operation
+  = Pending (Map node (Seq (Event timestamp operation)))
+
+nextEvents ::
+  (Ord node, Ord timestamp) =>
+  Pending node timestamp operation ->
+  [(Event timestamp operation, Pending node timestamp operation)]
+nextEvents (Pending queues) =
+  case NonEmpty.nonEmpty oldestEvents of
+    Nothing -> []
+    Just candidates ->
+      let earliestAck = minimum (timestampAck . oldestEvent <$> candidates)
+       in [ (oldestEvent candidate, Pending (Map.insert (oldestNode candidate) (laterEvents candidate) queues))
+          | candidate <- NonEmpty.toList candidates,
+            timestampReq (oldestEvent candidate) < earliestAck
+          ]
+  where
+    oldestEvents =
+      [ Oldest node event later
+      | (node, queue) <- Map.toList queues,
+        event :< later <- [Seq.viewl queue]
+      ]
+
+data Oldest node timestamp operation
+  = Oldest
+  { oldestNode :: node,
+    oldestEvent :: Event timestamp operation,
+    laterEvents :: Seq (Event timestamp operation)
+  }
