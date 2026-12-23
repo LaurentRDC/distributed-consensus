@@ -22,7 +22,7 @@ jobs:
   jepsen:
     runs-on: ubuntu-latest
     env:
-      TIME_LIMIT: ${{ inputs.time-limit || (github.event_name == 'schedule' && '1800') || '60' }}
+      TIME_LIMIT: ${{ inputs.time-limit || (github.event_name == 'schedule' && '3600') || '60' }}
       FAULTS: ${{ inputs.faults || 'partition,packet,kill,pause,disk' }}
 
     steps:
