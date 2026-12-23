@@ -11,6 +11,7 @@
                     [db :as db]
                     [generator :as gen]
                     [independent :as independent]
+                    [nemesis :as nemesis]
                     [os :as os]
                     [tests :as tests]]
             [jepsen.checker.timeline :as timeline]
@@ -37,6 +38,18 @@
 (def logfile "/var/log/register-node.log")
 (def pidfile "/var/run/register-node.pid")
 (def lazy (lazyfs/lazyfs (str dir "/data")))
+
+(def lazyfs-process "Pattern matching the LazyFS process" "build/lazyfs")
+
+(defn stall-disk!
+  []
+  (c/su (cu/grepkill! :stop lazyfs-process))
+  :stalled)
+
+(defn resume-disk!
+  []
+  (c/su (cu/grepkill! :cont lazyfs-process))
+  :resumed)
 
 (defn db
   "Starts, kills and pauses the register service on a node."
@@ -73,7 +86,9 @@
 
     (kill! [_ test node]
       (c/su (cu/stop-daemon! binary pidfile))
-      ;; Every kill is a power loss. (Not mounted yet when tearing down.)
+      ;; The process can't be killed if the disk is stalled
+      (resume-disk!)
+      ;; Every kill is a power loss (Not mounted yet when tearing down.)
       (when (lazyfs/mounted? lazy)
         (lazyfs/lose-unfsynced-writes! lazy)))
 
@@ -221,8 +236,41 @@
 
 ;; Nemesis --------------------------------------------------------------------
 
+(defn disk-package
+  "Stalls and resumes the disk of some nodes."
+  [db]
+  {:nemesis
+   (reify
+     nemesis/Reflection
+     (fs [_] #{:stall-disk :resume-disk})
+
+     nemesis/Nemesis
+     (setup! [this test] this)
+     (invoke! [this test op]
+       (let [f (case (:f op)
+                 :stall-disk  stall-disk!
+                 :resume-disk resume-disk!)]
+         (assoc op :value (c/on-nodes test
+                                      (nc/db-nodes test db (:value op))
+                                      (fn [_ _] (f))))))
+     (teardown! [this test]))})
+
+(def packet-behaviors
+  [{:delay {}}
+   {:delay {:time :200ms, :jitter :100ms}}
+   {:loss {}}
+   {:delay {}, :reorder {}, :duplicate {}}
+   {:rate {}}])
+
 (def faults
-  {:partition [(fn [] {:type :info, :f :start-partition
+  {:packet    [(fn [] {:type :info, :f :start-packet
+                       :value [(rand-nth [:one :minority :majority :all])
+                               (rand-nth packet-behaviors)]})
+               {:type :info, :f :stop-packet}]
+   :disk      [(fn [] {:type :info, :f :stall-disk
+                       :value (rand-nth [:one :minority :majority :all])})
+               {:type :info, :f :resume-disk, :value :all}]
+   :partition [(fn [] {:type :info, :f :start-partition
                        :value (rand-nth [:one :majority :majorities-ring])})
                {:type :info, :f :stop-partition}]
    :kill      [(fn [] {:type :info, :f :kill
@@ -243,6 +291,8 @@
 
 (def heal-everything
   [{:type :info, :f :stop-partition}
+   {:type :info, :f :stop-packet}
+   {:type :info, :f :resume-disk, :value :all}
    {:type :info, :f :resume, :value :all}
    {:type :info, :f :start, :value :all}])
 
@@ -263,7 +313,9 @@
             :db        db
             :client    (Client. nil)
             :nemesis   (:nemesis (nc/compose-packages [(nc/partition-package nemesis-opts)
-                                                       (nc/db-package nemesis-opts)]))
+                                                       (nc/packet-package nemesis-opts)
+                                                       (nc/db-package nemesis-opts)
+                                                       (disk-package db)]))
             :checker   (checker/compose
                         {:stats      (checker/stats)
                          :exceptions (checker/unhandled-exceptions)
@@ -297,9 +349,9 @@
                         (gen/time-limit 30 (gen/clients (read-back))))})))
 
 (def cli-opts
-  [[nil "--faults FAULTS" "Faults to inject, among partition, kill and pause"
-    :default #{:partition :kill :pause}
-    :default-desc "partition,kill,pause"
+  [[nil "--faults FAULTS" "Faults to inject, among partition, packet, kill, pause and disk"
+    :default #{:partition :packet :kill :pause :disk}
+    :default-desc "partition,packet,kill,pause,disk"
     :parse-fn #(set (map keyword (str/split % #",")))]])
 
 (defn -main [& args]
