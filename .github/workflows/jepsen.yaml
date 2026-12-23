@@ -22,8 +22,8 @@ jobs:
   jepsen:
     runs-on: ubuntu-latest
     env:
-      TIME_LIMIT: ${{ inputs.time-limit || (github.event_name == 'schedule' && '1800') || '60' }}
-      FAULTS: ${{ inputs.faults || 'partition,kill,pause' }}
+      TIME_LIMIT: ${{ inputs.time-limit || (github.event_name == 'schedule' && '3600') || '60' }}
+      FAULTS: ${{ inputs.faults || 'partition,packet,kill,pause,disk' }}
 
     steps:
       - uses: actions/checkout@v4
@@ -58,7 +58,7 @@ jobs:
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
       - name: Run Jepsen
-        run: just jepsen --time-limit "$TIME_LIMIT" --faults "partition,kill,pause"
+        run: just jepsen --time-limit "$TIME_LIMIT" --faults "$FAULTS"
 
       # Jepsen's result directories are named after the time of the test, which contains colons. 
       # Github Actions doesn't like that so much! Hence the tarball.
