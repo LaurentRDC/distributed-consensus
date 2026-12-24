@@ -27,6 +27,7 @@ module Distributed.Consensus.Raft.Session
     withRequest,
     PendingRequest,
     sendRequest,
+    awaitResult,
     SessionError (..),
 
     -- ** Configuration
@@ -67,11 +68,12 @@ import Control.Concurrent.Class.MonadSTM
     readTVar,
     readTVarIO,
     stateTVar,
+    takeTMVar,
     tryPutTMVar,
     writeTVar,
   )
 import Control.Exception (Exception)
-import Control.Monad (forever, unless, void, when, (>=>))
+import Control.Monad (forever, void, when, (>=>))
 import Control.Monad.Class.MonadAsync (MonadAsync, link, withAsync)
 import Control.Monad.Class.MonadFork (MonadFork)
 import Control.Monad.Class.MonadThrow (MonadMask, MonadThrow (throwIO), bracket)
@@ -79,12 +81,12 @@ import Control.Monad.Class.MonadTimer (MonadTimer, registerDelay, threadDelay)
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Control.Retry (RetryPolicyM, RetryStatus (..), applyPolicy, constantDelay, defaultRetryStatus)
 import Data.Foldable (traverse_)
-import Data.Functor (($>), (<&>))
+import Data.Functor ((<&>))
 import Data.List.NonEmpty (NonEmpty)
 import qualified Data.List.NonEmpty as NonEmpty
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe, isNothing)
+import Data.Maybe (fromMaybe)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Distributed.Consensus.Raft.Domain (ClusterConfiguration (Simple), ClusterView (ClusterView), Nonce, SequenceNum, SessionId, allNodes)
@@ -227,17 +229,22 @@ lowestUnacknowledgedSequenceNum session =
     <&> Set.lookupMin
     >>= maybe (readTVar (nextSequenceNum session)) pure
 
+-- | Whether a request counts towards 'lowestUnacknowledgedSequenceNum'
+data Tracking = Tracked | Untracked
+  deriving (Eq)
+
 newRequest ::
   (MonadSTM m) =>
   Session id node request response m ->
+  Tracking ->
   RequestPayload request ->
   m (SequenceNum, Request id node request)
-newRequest session payload = do
+newRequest session tracking payload = do
   (seqNum, oldestOutstanding) <- atomically $ do
     nextSeqNum <- stateTVar (nextSequenceNum session) (\n -> (n, succ n))
-    -- We only track the sequence number of non-control messages,
-    -- for which retries are problematic.
-    unless isControlMessage $ modifyTVar' (outstanding session) (Set.insert nextSeqNum)
+    -- We only track the sequence number of requests for which retries
+    -- are problematic.
+    when (tracking == Tracked) $ modifyTVar' (outstanding session) (Set.insert nextSeqNum)
     (nextSeqNum,) <$> lowestUnacknowledgedSequenceNum session
 
   pure
@@ -249,8 +256,6 @@ newRequest session payload = do
           requestPayload = payload
         }
     )
-  where
-    isControlMessage = isNothing (Messaging.request payload)
 
 data SessionError
   = -- | No response within the time limit.
@@ -314,7 +319,9 @@ withRequest session payload =
   where
     acquire = do
       released <- newTVarIO False
-      (seqNum, req) <- newRequest session payload
+      -- Control messages are safe to retry
+      let tracking = maybe Untracked (const Tracked) (Messaging.request payload)
+      (seqNum, req) <- newRequest session tracking payload
       pure $
         PendingRequest
           { pendingSession = session,
@@ -353,13 +360,67 @@ sendRequest pending timeout mContact = do
     Right _ -> throwIO UnexpectedResponse
     Left err -> pure $ Left err
 
+-- | Send a request which is safe to repeat, and wait for its result for as long
+-- as it takes.
+awaitResult ::
+  (MonadTimer m, MonadMask m, Ord id, Ord node) =>
+  Session id node request response m ->
+  -- | How long to wait for a response before sending the request again
+  Microseconds ->
+  request ->
+  m (Either SessionId response)
+awaitResult session resendAfter payload = do
+  (_, req) <- newRequest session Untracked (RequestPayload payload)
+  let chan = session.channel
+
+  -- The mailbox stays registered for the whole wait, such that a response
+  -- which arrives between two sends isn't lost
+  bracket (register chan req.requestId) (\_ -> deregister chan req.requestId) $ \inbox -> do
+    let attempt status lastProbe contact = do
+          target <- maybe (readTVarIO chan.leader) pure contact
+          chan.implementation.implSendRequest target req
+
+          silence <- registerDelay (fromIntegral resendAfter)
+          received <-
+            atomically $
+              (Just <$> takeTMVar inbox)
+                `orElse` (Nothing <$ (readTVar silence >>= check))
+
+          case received of
+            Nothing -> probe status lastProbe target
+            Just resp ->
+              observe chan resp >> case responsePayload resp of
+                ResponsePayload result -> pure $ Right result
+                SessionExpired -> pure $ Left (sessionId session)
+                NotLeader _ -> do
+                  status' <-
+                    pauseFor chan.implementation status Nothing >>= \case
+                      Proceed next -> pure next
+                      _ -> defaultRetryStatus <$ threadDelay (fromIntegral resendAfter)
+                  case responseClusterLeader resp of
+                    -- 'observe' has updated the leader
+                    Just _ -> attempt status' lastProbe Nothing
+                    Nothing -> probe status' lastProbe target
+                _ -> throwIO UnexpectedResponse
+
+        -- Cycle through nodes independently of who we think the leader is,
+        -- such that every node is eventually asked
+        probe status lastProbe target = do
+          ClusterView _ clusterConfig <- readTVarIO chan.clusterView
+          let nodes = allNodes clusterConfig
+              next = fromMaybe target (Set.lookupGT lastProbe nodes <|> Set.lookupMin nodes)
+          attempt status next (Just next)
+
+    firstLeader <- readTVarIO chan.leader
+    attempt defaultRetryStatus firstLeader Nothing
+
 heartbeat ::
   (MonadTimer m, MonadMask m, Ord id, Ord node) =>
   Session id node request response m ->
   Microseconds ->
   m (Either SessionError ())
 heartbeat session timeout =
-  newRequest session Heartbeat
+  newRequest session Untracked Heartbeat
     >>= exchange session.channel (pure (ExpiredSession (sessionId session))) timeout Nothing . snd
     >>= \case
       -- Cluster view is updated in 'exchange'
@@ -394,16 +455,15 @@ exchange chan expiredError timeout mContact req@(Request reqId _ _ _) = do
   let attempt status contact = do
         target <- maybe (readTVarIO chan.leader) pure contact
         bracket
-          register
-          deregister
+          (register chan reqId)
+          (\_ -> deregister chan reqId)
           ( \resultVar -> do
               chan.implementation.implSendRequest target req
               atomically $
                 (Just <$> readTMVar resultVar)
                   `orElse` (Nothing <$ (readTVar expired >>= check))
           )
-          >>= traverse updateLeader
-          >>= traverse updateClusterView
+          >>= traverse (\resp -> resp <$ observe chan resp)
           >>= \case
             Nothing -> pure $ Left Timeout
             Just (Response _ (Just _) (NotLeader _)) ->
@@ -431,39 +491,45 @@ exchange chan expiredError timeout mContact req@(Request reqId _ _ _) = do
             Just (Response _ mLeader payload) -> pure $ Right (mLeader, payload)
 
   attempt defaultRetryStatus mContact
+
+-- | Learn from a response about who the leader is, and the cluster view.
+observe ::
+  (MonadSTM m) =>
+  Channel id node request response m ->
+  Response id node response ->
+  m ()
+observe chan (Response _ mClusterLeader payload) = do
+  traverse_ (atomically . writeTVar chan.leader) mClusterLeader
+  traverse_ updateClusterView (mClusterView payload)
   where
-    updateLeader resp@(Response _ mClusterLeader _) =
-      resp <$ traverse_ (atomically . writeTVar chan.leader) mClusterLeader
+    -- The internal cluster view reference is only updated if the new cluster view
+    -- is at least as recent as the current cluster view
+    updateClusterView newClusterView@(ClusterView newConfigIx _) =
+      atomically $ do
+        ClusterView configIx _ <- readTVar chan.clusterView
+        -- Compare-and-swap of cluster view
+        when
+          (newConfigIx >= configIx)
+          (writeTVar chan.clusterView newClusterView)
 
-    --  Update the cluster view given a new one. The internal cluster view
-    -- reference is only updated if the new cluster view is at least as recent
-    -- as the current cluster view
-    -- updateClusterView :: (MonadSTM m) => Channel id node request response m -> ClusterView node -> m ()
-    updateClusterView resp = case mClusterView (responsePayload resp) of
-      Nothing -> pure resp
-      Just newClusterView@(ClusterView newConfigIx _) ->
-        atomically
-          ( do
-              ClusterView configIx _ <- readTVar chan.clusterView
-              -- Compare-and-swap of cluster view
-              when
-                (newConfigIx >= configIx)
-                (writeTVar chan.clusterView newClusterView)
-          )
-          $> resp
-      where
-        mClusterView (SessionRegistered _ cv) = Just cv
-        mClusterView (HeartbeatEcho cv) = Just cv
-        mClusterView (NotLeader cv) = Just cv
-        mClusterView SessionExpired = Nothing
-        mClusterView (ResponsePayload {}) = Nothing
+    mClusterView (SessionRegistered _ cv) = Just cv
+    mClusterView (HeartbeatEcho cv) = Just cv
+    mClusterView (NotLeader cv) = Just cv
+    mClusterView SessionExpired = Nothing
+    mClusterView (ResponsePayload {}) = Nothing
 
-    register = atomically $ do
-      resultVar <- newEmptyTMVar
-      modifyTVar' chan.mailbox (Map.insert reqId resultVar)
-      pure resultVar
+register ::
+  (MonadSTM m, Ord id) =>
+  Channel id node request response m ->
+  id ->
+  m (TMVar m (Response id node response))
+register chan reqId = atomically $ do
+  resultVar <- newEmptyTMVar
+  modifyTVar' chan.mailbox (Map.insert reqId resultVar)
+  pure resultVar
 
-    deregister _ = atomically $ modifyTVar' chan.mailbox (Map.delete reqId)
+deregister :: (MonadSTM m, Ord id) => Channel id node request response m -> id -> m ()
+deregister chan reqId = atomically $ modifyTVar' chan.mailbox (Map.delete reqId)
 
 -- Differentiating between an exhausted retry policy and a timeout.
 data Pause

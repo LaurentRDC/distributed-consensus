@@ -38,6 +38,7 @@ import Data.Maybe (fromJust)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import qualified Data.Text.Lazy as Text
+import Data.Void (Void, absurd)
 import Data.Word (Word64)
 import qualified Debug.Trace as Debug
 import Distributed.Consensus.Raft
@@ -407,7 +408,7 @@ runScenario debug faultInjection raceOrNot scenarioInputs =
 
         runClient ::
           Node ->
-          ClientSession Command Node Result (IOSim s) ->
+          ClientSession Command Void Node Result (IOSim s) ->
           -- \| Single request timeout
           Microseconds ->
           [Command] ->
@@ -577,7 +578,7 @@ instance Exception TestFault
 data Server s
   = Server
   { sConfig :: Config Node,
-    sSpec :: Implementation Command Node Result State (IOSim s),
+    sSpec :: Implementation Command Void Node Result State (IOSim s),
     sFaultInjector :: TVar (IOSim s) (Maybe (ThreadId (IOSim s))) -> IOSim s ()
   }
 
@@ -696,7 +697,7 @@ data NetworkFabric s
   = NetworkFabric
   { rpcMailbox :: Mailbox s (RPC Command Node Result State),
     rpcResultsMailbox :: Mailbox s (RPCResult Node Result),
-    requestsMailbox :: Mailbox s (ClientRequest Command Node),
+    requestsMailbox :: Mailbox s (ClientRequest Command Void Node),
     responsesMailbox :: Mailbox s (ClientResponse Node Result),
     adminMailbox :: Mailbox s (AdminRequest Node),
     adminResponsesMailbox :: Mailbox s (AdminResponse Node),
@@ -773,6 +774,7 @@ mkServer debug resources hbto etolb etoub faultProb seed node =
                   writeCommitIndex = writeTest resources.commitIndexPersistence
                 },
             stateMachine = step,
+            stateMonitor = absurd, -- feature turned off
             networking =
               Networking
                 { sendRPC = send resources.networkFabric.rpcMailbox resources.networkFabric.topologyConstraints node,
@@ -822,7 +824,7 @@ data Harness s
   = Harness
   { clusterServers :: IntMap (Server s),
     loneServers :: IntMap (Server s, MVar (IOSim s) (), Microseconds, Microseconds),
-    hClients :: IntMap (ClientImplementation Command Node Result (IOSim s)),
+    hClients :: IntMap (ClientImplementation Command Void Node Result (IOSim s)),
     hAdminNode :: Node,
     hAdminSpec :: AdminImplementation Node (IOSim s)
   }

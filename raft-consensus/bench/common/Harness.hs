@@ -37,6 +37,7 @@ import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Set (Set)
 import qualified Data.Set as Set
+import Data.Void (Void, absurd)
 import Data.Word (Word64)
 import Distributed.Consensus.Raft
   ( Config (..),
@@ -144,7 +145,7 @@ data ScenarioInputs
 data Server
   = Server
   { sConfig :: Config Node,
-    sSpec :: Implementation Command Node Result State IO,
+    sSpec :: Implementation Command Void Node Result State IO,
     sNetwork :: IO ()
   }
 
@@ -175,6 +176,7 @@ mkServer storage network fabric outgoing hbto etolb etoub seed node =
         Implementation
           { persistence = storagePersistence storage,
             stateMachine = step,
+            stateMonitor = absurd, -- feature turned off
             networking = networkingImplementation node fabric outgoing,
             tracer = \_ -> pure ()
           },
@@ -318,7 +320,7 @@ deliverInBatches network outgoing =
   where
     latency = case network of Instant -> 0; SimulatedLatency lats -> fromIntegral lats
 
-networkingImplementation :: Node -> NetworkFabric -> TQueue (IO ()) -> Networking Command Node Result State IO
+networkingImplementation :: Node -> NetworkFabric -> TQueue (IO ()) -> Networking Command Void Node Result State IO
 networkingImplementation node fabric outgoing =
   Networking
     { sendRPC = enqueue fabric.rpcMailbox,
@@ -337,7 +339,7 @@ data NetworkFabric
   = NetworkFabric
   { rpcMailbox :: Mailbox (RPC Command Node Result State),
     rpcResultsMailbox :: Mailbox (RPCResult Node Result),
-    requestsMailbox :: Mailbox (ClientRequest Command Node),
+    requestsMailbox :: Mailbox (ClientRequest Command Void Node),
     responsesMailbox :: Mailbox (ClientResponse Node Result),
     adminMailbox :: Mailbox (AdminRequest Node),
     adminResponsesMailbox :: Mailbox (AdminResponse Node)

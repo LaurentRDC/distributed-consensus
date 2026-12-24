@@ -1,3 +1,4 @@
+{-# LANGUAGE NumericUnderscores #-}
 {-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE RankNTypes #-}
 
@@ -23,6 +24,9 @@
 --
 -- Clients create requests using 'withRequest', and send those requests
 -- to a cluster via 'sendRequest'.
+--
+-- To be notified when the state of the cluster reaches a condition of interest,
+-- use 'awaitMonitor'.
 --
 -- === Example
 --
@@ -86,6 +90,10 @@ module Distributed.Consensus.Raft.Client
     sendRequest,
     SessionError (..),
 
+    -- ** Monitors
+    awaitMonitor,
+    SessionLost (..),
+
     -- ** Configuration
     ClientImplementation (..),
     randomNonce,
@@ -96,6 +104,7 @@ module Distributed.Consensus.Raft.Client
 
     -- ** Messaging
     ClientRequest,
+    ClientOperation (..),
     Request (..),
     RequestPayload (..),
     ClientResponse,
@@ -119,10 +128,12 @@ import Control.Monad.Class.MonadAsync (MonadAsync)
 import Control.Monad.Class.MonadFork (MonadFork)
 import Control.Monad.Class.MonadThrow (MonadMask)
 import Control.Monad.Class.MonadTimer (MonadTimer)
+import Data.Bifunctor (first)
 import Data.List.NonEmpty (NonEmpty)
 import Distributed.Consensus.Raft.Domain (Nonce (..))
 import Distributed.Consensus.Raft.Domain.Client
-  ( ClientRequest,
+  ( ClientOperation (..),
+    ClientRequest,
     ClientRequestId (..),
     ClientResponse,
     SequenceNum,
@@ -150,9 +161,10 @@ import Distributed.Consensus.Raft.Timer (Microseconds)
 -- >>> import Control.Concurrent.Chan (Chan, newChan, readChan, writeChan)
 -- >>> import Data.IORef (atomicModifyIORef', newIORef)
 -- >>> import qualified Data.Set as Set
+-- >>> import Data.Void (Void, absurd)
 -- >>> import Distributed.Consensus.Raft (ClusterConfiguration (..), ClusterView (..))
 -- >>> import qualified Distributed.Consensus.Raft.Client as Client
--- >>> import Distributed.Consensus.Raft.Client (Request (..), RequestPayload (..), Response (..), ResponsePayload (..), SessionId (..))
+-- >>> import Distributed.Consensus.Raft.Client (ClientOperation (..), Request (..), RequestPayload (..), Response (..), ResponsePayload (..), SessionId (..))
 --
 -- >>> inbox <- newChan :: IO (Chan (Client.ClientResponse String Int))
 -- >>> total <- newIORef (0 :: Int)
@@ -161,7 +173,9 @@ import Distributed.Consensus.Raft.Timer (Microseconds)
 -- let reply req = case requestPayload req of
 --       RegisterSession _ -> pure (SessionRegistered (SessionId 0 1) view)
 --       Heartbeat -> pure (HeartbeatEcho view)
---       RequestPayload n -> ResponsePayload <$> atomicModifyIORef' total (\t -> (t + n, t + n))
+--       RequestPayload (Apply n) -> ResponsePayload <$> atomicModifyIORef' total (\t -> (t + n, t + n))
+--       -- This example doesn't use monitors
+--       RequestPayload (Watch v) -> absurd v
 --     send node req = reply req >>= writeChan inbox . Response (requestId req) (Just node)
 --     recv = readChan inbox
 -- :}
@@ -173,9 +187,9 @@ import Distributed.Consensus.Raft.Timer (Microseconds)
 --
 -- See the @raft-consensus-distributed-process@ package for an example
 -- implementation for the Cloud Haskell ecosystem.
-data ClientImplementation entry node result m = ClientImplementation
+data ClientImplementation entry monitor node result m = ClientImplementation
   { -- | Send a request to a node.
-    sendClientRequest :: node -> ClientRequest entry node -> m (),
+    sendClientRequest :: node -> ClientRequest entry monitor node -> m (),
     -- | Receive the next response, from any node. This should block until
     -- a response is available.
     receiveClientResponse :: m (ClientResponse node result),
@@ -194,11 +208,11 @@ data ClientImplementation entry node result m = ClientImplementation
   }
 
 clientToSessionImplementation ::
-  ClientImplementation entry node result m ->
+  ClientImplementation entry monitor node result m ->
   SessionImplementation
     ClientRequestId
     node
-    entry
+    (ClientOperation entry monitor)
     result
     m
 clientToSessionImplementation clientImpl =
@@ -245,23 +259,23 @@ withSession ::
   -- from the responses of the cluster.
   NonEmpty node ->
   -- | Client implementation details
-  ClientImplementation entry node result m ->
-  (ClientSession entry node result m -> m a) ->
+  ClientImplementation entry monitor node result m ->
+  (ClientSession entry monitor node result m -> m a) ->
   m a
 withSession self seeds impl f =
   Session.withSession self seeds (clientToSessionImplementation impl) (f . ClientSession)
 
 -- | Handle to an open client session. See 'withSession'.
-newtype ClientSession entry node result m
-  = ClientSession (Session ClientRequestId node entry result m)
+newtype ClientSession entry monitor node result m
+  = ClientSession (Session ClientRequestId node (ClientOperation entry monitor) result m)
 
 -- | Read the current session ID. This helper can be useful if you need
 -- to pin information to the current client
-sessionId :: ClientSession entry node result m -> SessionId
+sessionId :: ClientSession entry monitor node result m -> SessionId
 sessionId (ClientSession session) = Session.sessionId session
 
 -- | Returns the smallest unacknowledged 'SequenceNum' for outstanding requests.
-lowestUnacknowledgedSequenceNum :: (MonadSTM m) => ClientSession entry node result m -> STM m SequenceNum
+lowestUnacknowledgedSequenceNum :: (MonadSTM m) => ClientSession entry monitor node result m -> STM m SequenceNum
 lowestUnacknowledgedSequenceNum (ClientSession session) = Session.lowestUnacknowledgedSequenceNum session
 
 -- | Force-set a leader to this session.
@@ -270,12 +284,20 @@ lowestUnacknowledgedSequenceNum (ClientSession session) = Session.lowestUnacknow
 -- already follows redirects and searches the cluster when no leader is known,
 -- so this is rarely needed: it is useful if you know something the cluster
 -- does not, for example from outside the cluster.
-setLeader :: (MonadSTM m) => ClientSession entry node result m -> node -> m ()
+setLeader :: (MonadSTM m) => ClientSession entry monitor node result m -> node -> m ()
 setLeader (ClientSession session) = Session.setLeader session
 
 -- | A client request prior to a response.
-newtype ClientPendingRequest s entry node result m
-  = ClientPendingRequest (Session.PendingRequest s ClientRequestId node entry result m)
+newtype ClientPendingRequest s entry monitor node result m
+  = ClientPendingRequest
+      ( Session.PendingRequest
+          s
+          ClientRequestId
+          node
+          (ClientOperation entry monitor)
+          result
+          m
+      )
 
 -- | Create a request to apply an entry to the replicated state machine, and run
 -- an action which may send it, possibly several times. The only useful thing you
@@ -285,12 +307,12 @@ newtype ClientPendingRequest s entry node result m
 -- @since 0.3.0.0
 withRequest ::
   (MonadSTM m, MonadMask m) =>
-  ClientSession entry node result m ->
+  ClientSession entry monitor node result m ->
   entry ->
-  (forall s. ClientPendingRequest s entry node result m -> m a) ->
+  (forall s. ClientPendingRequest s entry monitor node result m -> m a) ->
   m a
 withRequest (ClientSession session) entry f =
-  Session.withRequest session (RequestPayload entry) (f . ClientPendingRequest)
+  Session.withRequest session (RequestPayload (Apply entry)) (f . ClientPendingRequest)
 
 -- | Send a client request to a Raft cluster once, and wait for its result.
 --
@@ -307,7 +329,7 @@ withRequest (ClientSession session) entry f =
 -- 'Microseconds' is a 32-bit integer, timeouts are limited to about 35 minutes.
 sendRequest ::
   (MonadTimer m, MonadMask m, Ord node) =>
-  ClientPendingRequest s entry node result m ->
+  ClientPendingRequest s entry monitor node result m ->
   -- | Maximum time to wait for a response.
   Microseconds ->
   m
@@ -320,3 +342,19 @@ sendRequest (ClientPendingRequest pending) timeout =
     pending
     timeout
     Nothing -- clients always send requests to the leader
+
+-- | The cluster has expired this session. The session should be closed,
+-- and a new one should be opened.
+newtype SessionLost = SessionLost SessionId
+  deriving (Eq, Show, Ord)
+
+-- | Wait until the state of the cluster satisfies a monitor, and return
+-- the monitor's result.
+awaitMonitor ::
+  (MonadTimer m, MonadMask m, Ord node) =>
+  ClientSession entry monitor node result m ->
+  monitor ->
+  m (Either SessionLost result)
+awaitMonitor (ClientSession session) monitor =
+  first SessionLost
+    <$> Session.awaitResult session 1_000_000 (Watch monitor)

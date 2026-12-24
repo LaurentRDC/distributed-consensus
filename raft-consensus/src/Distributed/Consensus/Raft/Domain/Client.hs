@@ -8,6 +8,7 @@ module Distributed.Consensus.Raft.Domain.Client
     clientRequestSequenceNum,
     clientRequestSessionId,
     ClientRequest,
+    ClientOperation (..),
     ClientResponse,
   )
 where
@@ -37,10 +38,19 @@ clientRequestSessionId :: ClientRequestId -> Maybe SessionId
 clientRequestSessionId (ClientRequestId sessId _) = Just sessId
 clientRequestSessionId (ClientRegistrationId _) = Nothing
 
-type ClientRequest entry node =
+data ClientOperation entry monitor
+  = -- | A command to be applied to the Raft log
+    Apply entry
+  | -- | Registering a monitor to watch for state changes
+    Watch monitor
+  deriving stock (Eq, Show, Ord, Generic)
+
+instance (Binary entry, Binary monitor) => Binary (ClientOperation entry monitor)
+
+type ClientRequest entry monitor node =
   Request
     ClientRequestId
     node
-    entry
+    (ClientOperation entry monitor)
 
 type ClientResponse node result = Response ClientRequestId node result

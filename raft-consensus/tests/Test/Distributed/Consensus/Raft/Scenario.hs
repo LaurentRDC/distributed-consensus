@@ -51,6 +51,7 @@ import Control.Monitor
 import Data.Dynamic (Typeable, fromDynamic)
 import Data.Set (Set)
 import qualified Data.Text as Text
+import Data.Void (Void)
 import Distributed.Consensus.Raft
   ( ClientRequestId,
     ClusterConfiguration (..),
@@ -73,7 +74,7 @@ import Test.Distributed.Consensus.Raft.Client (RaftClientTrace)
 import Test.Tasty.QuickCheck (Property, counterexample, (.&&.))
 
 type Scenario entry node result state =
-  Monitor (RaftTrace entry node result state) ()
+  Monitor (RaftTrace entry Void node result state) ()
 
 -- | Check a scenario over a 'Trace'.
 --
@@ -120,97 +121,97 @@ checkScenario scenario foldClientRequests initial checkClientRequests =
 
     keepRecent evs = let kept = take 3 evs in length kept `seq` kept
 
-stateRestored :: Predicate (RaftTrace entry node result state) (EventContext node, Maybe node, Log (LogEntry entry node) node)
+stateRestored :: Predicate (RaftTrace entry monitor node result state) (EventContext node, Maybe node, Log (LogEntry entry node) node)
 stateRestored = predicate $ \case
   StateRestored ctx mVote logEntries -> Just (ctx, mVote, logEntries)
   _ -> Nothing
 
-leaderElected :: Predicate (RaftTrace entry node result state) (EventContext node)
+leaderElected :: Predicate (RaftTrace entry monitor node result state) (EventContext node)
 leaderElected = predicate $ \case
   (LeaderElected ctx) -> Just ctx
   _ -> Nothing
 
-votedFor :: Predicate (RaftTrace entry node result state) (EventContext node, Term, node)
+votedFor :: Predicate (RaftTrace entry monitor node result state) (EventContext node, Term, node)
 votedFor = predicate $ \case
   VotedFor ctx candidateTerm candidateNode -> Just (ctx, candidateTerm, candidateNode)
   _ -> Nothing
 
-commandReceived :: Predicate (RaftTrace entry node result state) (EventContext node, ClientRequestId, entry)
+commandReceived :: Predicate (RaftTrace entry monitor node result state) (EventContext node, ClientRequestId, entry)
 commandReceived = predicate $ \case
   (CommandReceived ctx reqId _oldestOutstanding entry) -> Just (ctx, reqId, entry)
   _ -> Nothing
 
-commandResponded :: Predicate (RaftTrace entry node result state) (EventContext node, CommandResponse node result)
+commandResponded :: Predicate (RaftTrace entry monitor node result state) (EventContext node, CommandResponse result)
 commandResponded = predicate $ \case
   (CommandResultResponded ctx response) -> Just (ctx, response)
   _ -> Nothing
 
-sessionRegistrationReceived :: Predicate (RaftTrace entry node result state) (EventContext node, ClientRequestId, SessionId)
+sessionRegistrationReceived :: Predicate (RaftTrace entry monitor node result state) (EventContext node, ClientRequestId, SessionId)
 sessionRegistrationReceived = predicate $ \case
   (SessionRegistrationReceived ctx reqId sessionId _clientNode) -> Just (ctx, reqId, sessionId)
   _ -> Nothing
 
-sessionRegistrationResponded :: Predicate (RaftTrace entry node result state) (EventContext node, SessionRegistrationResponse)
+sessionRegistrationResponded :: Predicate (RaftTrace entry monitor node result state) (EventContext node, SessionRegistrationResponse)
 sessionRegistrationResponded = predicate $ \case
   (SessionRegistrationResponded ctx response) -> Just (ctx, response)
   _ -> Nothing
 
-joinClusterCommandReceived :: Predicate (RaftTrace entry node result state) (EventContext node)
+joinClusterCommandReceived :: Predicate (RaftTrace entry monitor node result state) (EventContext node)
 joinClusterCommandReceived = predicate $ \case
   (AdminRequestReceived ctx (Request _ _ _ (RequestPayload (JoinCluster _)))) -> Just ctx
   _ -> Nothing
 
-leaveClusterCommandReceived :: Predicate (RaftTrace entry node result state) (EventContext node)
+leaveClusterCommandReceived :: Predicate (RaftTrace entry monitor node result state) (EventContext node)
 leaveClusterCommandReceived = predicate $ \case
   (AdminRequestReceived ctx (Request _ _ _ (RequestPayload LeaveCluster))) -> Just ctx
   _ -> Nothing
 
-joinedCluster :: Predicate (RaftTrace entry node result state) (EventContext node)
+joinedCluster :: Predicate (RaftTrace entry monitor node result state) (EventContext node)
 joinedCluster = predicate $ \case
   JoinedCluster ctx -> Just ctx
   _ -> Nothing
 
-clusterMembershipChangeInitiated :: Predicate (RaftTrace entry node result state) (EventContext node)
+clusterMembershipChangeInitiated :: Predicate (RaftTrace entry monitor node result state) (EventContext node)
 clusterMembershipChangeInitiated = predicate $ \case
   MembershipChangeInitiated ctx -> pure ctx
   _ -> Nothing
 
-clusterMembershipChangeCompleted :: Predicate (RaftTrace entry node result state) (EventContext node)
+clusterMembershipChangeCompleted :: Predicate (RaftTrace entry monitor node result state) (EventContext node)
 clusterMembershipChangeCompleted = predicate $ \case
   MembershipChangeCompleted ctx -> pure ctx
   _ -> Nothing
 
-clusterMembershipChangeApplied :: Predicate (RaftTrace entry node result state) (EventContext node, ClusterConfiguration node)
+clusterMembershipChangeApplied :: Predicate (RaftTrace entry monitor node result state) (EventContext node, ClusterConfiguration node)
 clusterMembershipChangeApplied = predicate $ \case
   MembershipChangeApplied ctx clusterConf -> pure (ctx, clusterConf)
   _ -> Nothing
 
-rpcReceived :: Predicate (RaftTrace entry node result state) (EventContext node, RPC entry node result state)
+rpcReceived :: Predicate (RaftTrace entry monitor node result state) (EventContext node, RPC entry node result state)
 rpcReceived = predicate $ \case
   (EventReceived ctx (EventRPC rpc)) -> Just (ctx, rpc)
   _ -> Nothing
 
-rpcResultReceived :: Predicate (RaftTrace entry node result state) (EventContext node, RPCResult node result)
+rpcResultReceived :: Predicate (RaftTrace entry monitor node result state) (EventContext node, RPCResult node result)
 rpcResultReceived = predicate $ \case
   (EventReceived ctx (EventRPCResult resp)) -> Just (ctx, resp)
   _ -> Nothing
 
-commitIndexIncreased :: Predicate (RaftTrace entry node result state) (EventContext node, LogIndex)
+commitIndexIncreased :: Predicate (RaftTrace entry monitor node result state) (EventContext node, LogIndex)
 commitIndexIncreased = predicate $ \case
   (CommitIndexIncreasedTo ctx logIndex) -> Just (ctx, logIndex)
   _ -> Nothing
 
-logEntryApplied :: Predicate (RaftTrace entry node result state) (EventContext node, (Term, LogIndex, entry))
+logEntryApplied :: Predicate (RaftTrace entry monitor node result state) (EventContext node, (Term, LogIndex, entry))
 logEntryApplied = predicate $ \case
   (LogEntryApplied ctx entryTerm entryLog entry) -> Just (ctx, (entryTerm, entryLog, entry))
   _ -> Nothing
 
-crashed :: Predicate (RaftTrace entry node result state) node
+crashed :: Predicate (RaftTrace entry monitor node result state) node
 crashed = predicate $ \case
   Crashed node -> Just node
   _ -> Nothing
 
-membershipSettled :: (Eq node) => (Set node -> Bool) -> node -> Predicate (RaftTrace entry node result state) ()
+membershipSettled :: (Eq node) => (Set node -> Bool) -> node -> Predicate (RaftTrace entry monitor node result state) ()
 membershipSettled wanted node = predicate $ \case
   MembershipChangeApplied _ (Joint _ _) -> Just ()
   MembershipChangeApplied _ (Simple cluster) | wanted cluster -> Just ()

@@ -33,8 +33,13 @@ module Distributed.Consensus.Raft.Domain
     SnapshotMetadata (..),
 
     -- * State machine
+
+    -- ** Advancing the state
     StateMachineStep (..),
     runStateMachineStep,
+
+    -- ** Monitoring the state
+    StateMachineMonitor (..),
   )
 where
 
@@ -228,5 +233,11 @@ data StateMachineStep result state
 runStateMachineStep :: StateMachineStep result state -> state -> (state, result)
 runStateMachineStep (Read runRead) st = (st, runRead st)
 runStateMachineStep (Transition runTrans) st = runTrans st
+
+-- | A 'StateMachineMonitor' is a way to monitor the @state@. This is used
+-- for clients to register monitors that then notify clients when the @state@
+-- has changed to an interesting value.
+newtype StateMachineMonitor result state
+  = StateMachineMonitor {runStateMachineMonitor :: state -> Maybe result}
 
 makeLenses ''ClientSessionState

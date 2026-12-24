@@ -15,9 +15,10 @@ module Distributed.Consensus.Raft.Implementation
     -- * Types
     LogEntry (..),
     Command (..),
-    CommandResponse (..),
     AppendEntries (..),
     ApplyResponse (..),
+    CommandResponse (..),
+    MonitorResponse (..),
     SessionRegistrationResponse (..),
     AppendEntriesResult (..),
     InstallSnapshot (..),
@@ -47,6 +48,7 @@ import Distributed.Consensus.Raft.Domain
     SessionId,
     Snapshot,
     SnapshotMetadata,
+    StateMachineMonitor,
     StateMachineStep,
     Term,
   )
@@ -63,18 +65,24 @@ import GHC.Generics (Generic)
 -- * State machine: given an @entry@, how does the @state@ evolve?
 -- * Networking: how are nodes communicating?
 -- * Tracing: how is debugging information traced?
-data Implementation entry node result state m = Implementation
+data Implementation entry monitor node result state m = Implementation
   { persistence :: Persistence entry node result state m,
     stateMachine :: entry -> StateMachineStep result state,
-    networking :: Networking entry node result state m,
+    -- | How to register a monitor.
+    --
+    -- If you do not with to use this feature, set @monitor :: 'Data.Void.Void'@
+    -- and @stateMonitor = 'Data.Void.absurd'@. This makes it so it's impossible
+    -- to even contruct an input value to 'stateMonitor'
+    stateMonitor :: monitor -> StateMachineMonitor result state,
+    networking :: Networking entry monitor node result state m,
     -- | Event tracer. This is mostly useful for testing and debugging.
     --
     -- You can turn tracing off using 'nullTracer'
-    tracer :: RaftTrace entry node result state -> m ()
+    tracer :: RaftTrace entry monitor node result state -> m ()
   }
 
 -- | Ignore 'RaftTrace' events
-nullTracer :: (Applicative m) => RaftTrace entry node result state -> m ()
+nullTracer :: (Applicative m) => RaftTrace entry monitor node result state -> m ()
 nullTracer _ = pure ()
 
 -- | Networking implementation.
@@ -84,7 +92,7 @@ nullTracer _ = pure ()
 --
 -- If you want to implement your own 'Networking', you might want to use serialization
 -- instances provided in other helper packages, such as @raft-consensus-serialise-instances@.
-data Networking entry node result state m = Networking
+data Networking entry monitor node result state m = Networking
   { -- | Send a remote procedure call to another Raft node.
     --
     -- The 'Networking' layer is responsible for some networking-specific logic.
@@ -122,7 +130,7 @@ data Networking entry node result state m = Networking
     -- This call should block until at least one request is available. If
     -- your software stack allows for it, queueing requests allows
     -- for pipelined processing which is much more efficient.
-    receiveClientRequests :: m (NonEmpty (ClientRequest entry node)),
+    receiveClientRequests :: m (NonEmpty (ClientRequest entry monitor node)),
     -- | Receive a request from an administrator.
     --
     -- As the type implies, this call should /block/ until a message is ready.
@@ -242,14 +250,22 @@ data LogEntry entry node
 instance (Binary node, Binary entry) => Binary (LogEntry entry node)
 
 data ApplyResponse node result
-  = CR (CommandResponse node result)
+  = CR (CommandResponse result)
+  | MR (MonitorResponse node result)
   | SRR SessionRegistrationResponse
 
-data CommandResponse node result
+data CommandResponse result
   = CommandResponse
       !result
       !ClientRequestId
   deriving (Eq, Show, Ord)
+
+data MonitorResponse node result
+  = MonitorResponse
+      -- | The client to notify
+      !node
+      !result
+      !ClientRequestId
 
 data SessionRegistrationResponse
   = SessionRegistrationResponse
@@ -363,10 +379,10 @@ data RPCResult node result
 
 instance (Binary node, Binary result) => Binary (RPCResult node result)
 
-data Event entry node result state
+data Event entry monitor node result state
   = EventElectionTimeout
   | EventHeartBeatTimeout
-  | EventIncomingClientRequest (NonEmpty (ClientRequest entry node))
+  | EventIncomingClientRequest (NonEmpty (ClientRequest entry monitor node))
   | EventRPC (RPC entry node result state)
   | EventRPCResult (RPCResult node result)
   | EventAdminRequest (AdminRequest node)
@@ -382,7 +398,7 @@ data EventContext node
 instance (Show node) => Show (EventContext node) where
   show (EventContext term node) = "[Term=" <> show term <> " | node=" <> show node <> "]"
 
-data RaftTrace entry node result state
+data RaftTrace entry monitor node result state
   = StateRestored (EventContext node) (Maybe node) (Log (LogEntry entry node) node)
   | LeaderElected (EventContext node)
   | VotedFor (EventContext node) !Term node
@@ -392,7 +408,7 @@ data RaftTrace entry node result state
   | BecameCandidate (EventContext node)
   | BecameFollower (EventContext node)
   | BecameNonMember (EventContext node)
-  | EventReceived (EventContext node) (Event entry node result state)
+  | EventReceived (EventContext node) (Event entry monitor node result state)
   | SplitElection (EventContext node)
   | ElectionTriggered (EventContext node)
   | ClientSessionRegistered (EventContext node) !SessionId
@@ -401,7 +417,7 @@ data RaftTrace entry node result state
     --    to another node, this event is not emitted
     -- All Commands should have the same request ID
     CommandReceived (EventContext node) !ClientRequestId !SequenceNum entry
-  | CommandResultResponded (EventContext node) (CommandResponse node result)
+  | CommandResultResponded (EventContext node) (CommandResponse result)
   | SessionRegistrationReceived (EventContext node) !ClientRequestId !SessionId !node
   | SessionRegistrationResponded (EventContext node) !SessionRegistrationResponse
   | -- TODO: better traching of new joining/leaving cluster

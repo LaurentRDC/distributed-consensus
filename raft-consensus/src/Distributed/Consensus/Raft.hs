@@ -106,6 +106,7 @@ module Distributed.Consensus.Raft
     -- ** State machine modeling
     StateMachineStep (..),
     runStateMachineStep,
+    StateMachineMonitor (..),
 
     -- ** Remote procedure calls
     RPC (..),
@@ -146,6 +147,7 @@ module Distributed.Consensus.Raft
     ResponsePayload (..),
     SessionError (..),
     ClientRequest,
+    ClientOperation (..),
     ClientResponse,
 
     -- ** Administration
@@ -181,6 +183,7 @@ import Distributed.Consensus.Raft.Domain
     SessionId (..),
     Snapshot (..),
     SnapshotMetadata (..),
+    StateMachineMonitor (..),
     StateMachineStep (..),
     Term,
     runStateMachineStep,
@@ -192,7 +195,7 @@ import Distributed.Consensus.Raft.Domain.Admin
     AdminRequestId (..),
     AdminResponse,
   )
-import Distributed.Consensus.Raft.Domain.Client (ClientRequest, ClientRequestId (..), ClientResponse)
+import Distributed.Consensus.Raft.Domain.Client (ClientOperation (..), ClientRequest, ClientRequestId (..), ClientResponse)
 import Distributed.Consensus.Raft.Implementation
   ( AppendEntries (..),
     AppendEntriesResult (..),
@@ -244,7 +247,7 @@ runRaftServer ::
   Config node ->
   ClusterState node ->
   state ->
-  Implementation entry node result state m ->
+  Implementation entry monitor node result state m ->
   m ()
 runRaftServer config startingState initState impl =
   runRaftT config startingState initState impl server
@@ -263,7 +266,7 @@ withRaftServer ::
   Config node ->
   ClusterState node ->
   state ->
-  Implementation entry node result state m ->
+  Implementation entry monitor node result state m ->
   m a ->
   m a
 withRaftServer config startingState initState impl f =

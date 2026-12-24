@@ -43,6 +43,7 @@ module Distributed.Consensus.Raft.Transformer.Definition
     pendingReadRequests,
     readOnlySequenceNum,
     readOnlySeqBroadcast,
+    pendingMonitors,
     snapshotInProgress,
     clientSessions,
     randomGen,
@@ -62,6 +63,11 @@ module Distributed.Consensus.Raft.Transformer.Definition
     pendingReadLeaderAcknowledgedBy,
     pendingReadSequenceNum,
     pendingReadProjection,
+
+    -- ** Client monitors
+    PendingMonitor (..),
+    pendingMonitorClient,
+    pendingMonitorMonitor,
 
     -- * Generic helpers
     ask,
@@ -123,14 +129,14 @@ import Lens.Micro.Platform (makeLenses)
 import System.Random (StdGen, mkStdGen64)
 import System.Random.Stateful (randomIO)
 
-type RaftT entry node result state m =
+type RaftT entry monitor node result state m =
   -- Note: using RWST prevents to use the `MonadAsync`, `MonadSTM`, ...
   -- classes.
   -- The alternative would be to keep the 'RaftState' in a mutable variable
   -- (e.g. 'MVar'), but it's not clear how much of a performance or usability
   -- downgrade this would be.
   RWST
-    (RaftEnv entry node result state m)
+    (RaftEnv entry monitor node result state m)
     ()
     (RaftState entry node result state)
     m
@@ -189,6 +195,7 @@ data RaftState entry node result state = RaftState
     -- | Value of '_readOnlySequenceNum' when an @AppendEntries@ RPC or heartbeat was last
     -- broadcast.
     _readOnlySeqBroadcast :: !ReadOnlySequenceNum,
+    _pendingMonitors :: !(Map ClientRequestId (PendingMonitor node result state)),
     -- | 'True' if a snapshot is currently being written to storage, which is done asynchronously.
     _snapshotInProgress :: !Bool,
     _clientSessions :: !(Map SessionId (ClientSessionState node result)),
@@ -206,7 +213,12 @@ data PendingRead node result state = PendingRead
     -- we store nodes that have acknowledged us as the leader
     -- here. Once `hasQuorum` is reached, we can reply
     _pendingReadLeaderAcknowledgedBy :: !(Set node),
-    _pendingReadProjection :: state -> result
+    _pendingReadProjection :: state -> Maybe result
+  }
+
+data PendingMonitor node result state = PendingMonitor
+  { _pendingMonitorClient :: !node,
+    _pendingMonitorMonitor :: state -> Maybe result
   }
 
 initialTerm :: Term
@@ -242,6 +254,7 @@ initialRaftState initRole seed clusterConf initialState =
       _pendingReadRequests = mempty,
       _readOnlySequenceNum = 0,
       _readOnlySeqBroadcast = 0,
+      _pendingMonitors = mempty,
       -- We use mkStdGen64 for reproducibility across 32-bit and 64-bit architectures
       _snapshotInProgress = False,
       _clientSessions = mempty,
@@ -269,8 +282,8 @@ runRaftT ::
   Config node ->
   ClusterState node ->
   state ->
-  Implementation entry node result state m ->
-  RaftT entry node result state m a ->
+  Implementation entry monitor node result state m ->
+  RaftT entry monitor node result state m a ->
   m a
 runRaftT config startingState internalState impl f = do
   queue <- newTQueueIO
@@ -300,11 +313,11 @@ runRaftT config startingState internalState impl f = do
       )
       (initialRaftState initRole (randomSeed config) members internalState)
 
-data RaftEnv entry node result state m
+data RaftEnv entry monitor node result state m
   = RaftEnv
   { _configuration :: !(Config node),
-    _implementation :: !(Implementation entry node result state m),
-    _eventQueue :: TQueue m (Event entry node result state),
+    _implementation :: !(Implementation entry monitor node result state m),
+    _eventQueue :: TQueue m (Event entry monitor node result state),
     _persistenceQueue :: TQueue m (PersistenceBatch entry node),
     _sessionTimers :: TVar m (Map SessionId (Timer m)),
     _outboxes :: !(TVar m (Map node (Outbox entry node result state m))),
@@ -363,3 +376,4 @@ makeLenses ''RaftEnv
 makeLenses ''RaftState
 makeLenses ''FollowerState
 makeLenses ''PendingRead
+makeLenses ''PendingMonitor
