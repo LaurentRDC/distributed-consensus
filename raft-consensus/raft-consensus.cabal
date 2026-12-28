@@ -97,7 +97,7 @@ library bench-harness
   import:           warnings
   visibility:       private
   default-language: Haskell2010
-  hs-source-dirs:   bench
+  hs-source-dirs:   bench/common
   exposed-modules:  Harness
   build-depends:    async
                   , base
@@ -117,11 +117,7 @@ benchmark raft-cluster
   build-depends:    async
                   , base
                   , bytestring
-                  , containers
-                  , deepseq
-                  , raft-consensus
                   , raft-consensus:bench-harness
-                  , stm
                   , tasty
                   , tasty-bench
 
@@ -135,10 +131,6 @@ benchmark raft-etcd-comparison
   build-depends:    async
                   , base
                   , bytestring
-                  , containers
-                  , deepseq
-                  , raft-consensus
                   , raft-consensus:bench-harness
-                  , stm
                   , tasty
                   , tasty-bench
