@@ -15,6 +15,7 @@ import Data.Sequence qualified as Seq
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text qualified as Text
+import Data.Void (Void)
 import Distributed.Consensus.Raft
 import KV
 import Lens.Micro ((&), (.~), (^.))
@@ -29,7 +30,7 @@ instance Protobuf (RPCResult Node Revision) where
   encodeProtobuf = encodeMessage . rpcResultToProto
   decodeProtobuf = decodeMessage >=> rpcResultFromProto
 
-instance Protobuf (ClientRequest Operation Node) where
+instance Protobuf (ClientRequest Operation Void Node) where
   encodeProtobuf = encodeMessage . clientRequestToProto
   decodeProtobuf = decodeMessage >=> clientRequestFromProto
 
@@ -390,11 +391,12 @@ rpcResultFromProto m = case m ^. #maybe'kind of
   Just (P.RPCResult'RequestVote result) -> RVR <$> requestVoteResultFromProto result
   Nothing -> unset "RPCResult"
 
-clientRequestToProto :: ClientRequest Operation Node -> P.ClientRequest
+clientRequestToProto :: ClientRequest Operation Void Node -> P.ClientRequest
 clientRequestToProto (Request rid originator oldestOutstanding payload) = case payload of
   RegisterSession nonce -> header & #registerSession .~ nonceToProto nonce
   Heartbeat -> header & #heartbeat .~ defMessage
-  RequestPayload operation -> header & #request .~ operationToProto operation
+  RequestPayload (Apply operation) -> header & #request .~ operationToProto operation
+  -- Note that GHC will infer that reaching 'Notify' is impossible since `monitor ~ Void`
   where
     header =
       defMessage
@@ -402,7 +404,7 @@ clientRequestToProto (Request rid originator oldestOutstanding payload) = case p
         & #originator .~ nodeToProto originator
         & #oldestOutstanding .~ fromIntegral oldestOutstanding
 
-clientRequestFromProto :: P.ClientRequest -> Either String (ClientRequest Operation Node)
+clientRequestFromProto :: P.ClientRequest -> Either String (ClientRequest Operation Void Node)
 clientRequestFromProto m =
   Request
     <$> field "request_id" clientRequestIdFromProto (m ^. #maybe'requestId)
@@ -411,7 +413,7 @@ clientRequestFromProto m =
     <*> case m ^. #maybe'payload of
       Just (P.ClientRequest'RegisterSession nonce) -> RegisterSession <$> nonceFromProto nonce
       Just (P.ClientRequest'Heartbeat _) -> Right Heartbeat
-      Just (P.ClientRequest'Request operation) -> RequestPayload <$> operationFromProto operation
+      Just (P.ClientRequest'Request operation) -> RequestPayload . Apply <$> operationFromProto operation
       Nothing -> unset "ClientRequest"
 
 adminCommandToProto :: AdminCommand Node -> P.AdminCommand

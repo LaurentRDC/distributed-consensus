@@ -10,18 +10,21 @@
 module Interface.Server
   ( implementation,
     CounterOp (..),
+    MonitorCounter (..),
     Node,
     Result,
   )
 where
 
 import Codec.Serialise (Serialise, deserialise, serialise)
+import Data.Bool (bool)
 import qualified Data.ByteString.Lazy as BSL
 import Data.Functor ((<&>))
 import Distributed.Consensus.Raft
   ( Implementation (..),
     Networking (..),
     Persistence (..),
+    StateMachineMonitor (..),
     StateMachineStep (..),
     nullTracer,
   )
@@ -39,7 +42,12 @@ data CounterOp = ReadCounter | Increment | Decrement
 
 instance Serialise CounterOp
 
-implementation :: Implementation CounterOp Node Result State IO
+data MonitorCounter = NotifyAboveThreshold Int | NotifyBelowThreshold Int
+  deriving (Generic)
+
+instance Serialise MonitorCounter
+
+implementation :: Implementation CounterOp MonitorCounter Node Result State IO
 implementation =
   Implementation
     { persistence =
@@ -60,6 +68,9 @@ implementation =
         ReadCounter -> Read id
         Increment -> Transition $ \st -> (succ st, succ st)
         Decrement -> Transition $ \st -> (pred st, pred st),
+      stateMonitor = \case
+        NotifyAboveThreshold t -> let f st = bool Nothing (Just st) (st > t) in StateMachineMonitor f (const f)
+        NotifyBelowThreshold t -> let f st = bool Nothing (Just st) (st < t) in StateMachineMonitor f (const f),
       networking =
         Networking
           { sendRPC = \_ -> BSL.putStr . serialise,

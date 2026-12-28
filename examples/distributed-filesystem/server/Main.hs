@@ -9,6 +9,7 @@ import qualified Control.Distributed.Process.Raft as Process (networking)
 import Control.Exception (throwIO)
 import Control.Monad.IO.Class (liftIO)
 import qualified Data.Set as Set
+import Data.Void (absurd)
 import Distributed.Consensus.Raft (ClusterState (..), Config (..), Implementation (..), runRaftServer)
 import Distributed.Consensus.Raft.WAL (binaryWALCodec, withPersistence)
 import FileSystem (FileSystem (..))
@@ -97,6 +98,7 @@ main = do
           ( Implementation
               { persistence = persist,
                 stateMachine = runFileSystemCommand,
+                stateMonitor = absurd,
                 networking = network,
                 tracer = liftIO . print
               }

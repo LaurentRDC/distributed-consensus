@@ -14,6 +14,7 @@ import Data.ByteString qualified as BS
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import Data.List (sort)
 import Data.List.NonEmpty (NonEmpty (..))
+import Data.Void (Void)
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
 import KV (Operation (..), Revision)
@@ -23,7 +24,7 @@ import Network.GRPC.Raft.Client qualified as Client
 import Options.Applicative
 import Text.Printf (printf)
 
-type Session = Client.ClientSession Operation Node Revision IO
+type Session = Client.ClientSession Operation Void Node Revision IO
 
 data Options = Options
   { server :: Node,

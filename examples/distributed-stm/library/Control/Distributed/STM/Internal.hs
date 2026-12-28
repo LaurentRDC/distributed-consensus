@@ -7,6 +7,7 @@ module Control.Distributed.STM.Internal
     txEngine,
 
     -- ** Types
+    Cell (..),
     DVarId (..),
     Store,
     emptyStore,
@@ -16,6 +17,10 @@ module Control.Distributed.STM.Internal
     Write (..),
     WriteError (..),
     writePayload,
+
+    -- *** Notifications
+    DVarUpdates (..),
+    txMonitor,
   )
 where
 
@@ -23,8 +28,13 @@ import Data.Binary (Binary)
 import Data.ByteString (StrictByteString)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
 import Data.Word (Word64)
-import Distributed.Consensus.Raft (SessionId, StateMachineStep (Read, Transition))
+import Distributed.Consensus.Raft
+  ( SessionId,
+    StateMachineMonitor (..),
+    StateMachineStep (Read, Transition),
+  )
 import GHC.Generics (Generic)
 
 newtype Version = Version Clock
@@ -82,31 +92,52 @@ data TxCommand
 instance Binary TxCommand
 
 data TxResult
-  = Value Version StrictByteString -- TODO: allow returning multiple values at once
+  = Values (Map DVarId Cell)
   | Rejected [(DVarId, WriteError)]
   | Committed
-  | Conflict [(DVarId, Maybe Cell)]
+  | Conflict (Map DVarId (Maybe Cell))
   deriving (Show, Generic)
 
 instance Binary TxResult
 
+newtype DVarUpdates
+  = -- | Notify if any of the DVars have changed since the given versions
+    AnyOf (Map DVarId Version)
+  deriving (Generic)
+
+instance Binary DVarUpdates
+
 txEngine :: TxCommand -> StateMachineStep TxResult Store
 txEngine (Fetch readSet v) = Read $ \st ->
-  case stale st readSet of
-    [] -> maybe (Rejected [(v, NoSuchDVar)]) (\c -> Value (cVersion c) (cValue c)) (Map.lookup v (sVars st))
-    cs -> Conflict cs
+  let cs = stale st readSet
+   in if Map.null cs
+        then
+          if all (`Map.member` sVars st) (Set.singleton v)
+            then Values $ Map.restrictKeys (sVars st) (Set.singleton v)
+            else Rejected [(v, NoSuchDVar)]
+        else Conflict cs
 txEngine (Commit readSet writeSet) = Transition $ \st ->
-  case stale st readSet of
-    [] -> applyWrites (succ (sClock st)) writeSet st
-    cs -> (st, Conflict cs)
+  let cs = stale st readSet
+   in if Map.null cs
+        then applyWrites (succ (sClock st)) writeSet st
+        else (st, Conflict cs)
 
-stale :: Store -> Map DVarId Version -> [(DVarId, Maybe Cell)]
+txMonitor :: DVarUpdates -> StateMachineMonitor TxCommand TxResult Store
+txMonitor (AnyOf seen) = StateMachineMonitor changedSince (const changedSince)
+  where
+    -- Also checked at registration, since the change may have happened before then
+    changedSince st
+      | or (Map.mapWithKey (changed st) seen) = Just $ Values $ Map.restrictKeys (sVars st) (Map.keysSet seen)
+      | otherwise = Nothing
+    changed st did version = maybe False ((> version) . cVersion) (Map.lookup did (sVars st))
+
+stale :: Store -> Map DVarId Version -> Map DVarId (Maybe Cell)
 stale st = Map.foldrWithKey check mempty
   where
     check tid seen acc =
       case Map.lookup tid (sVars st) of
         Just cell | cVersion cell == seen -> acc
-        current -> (tid, current) : acc
+        current -> Map.insert tid current acc
 
 applyWrites :: Clock -> Map DVarId Write -> Store -> (Store, TxResult)
 applyWrites now writeSet st

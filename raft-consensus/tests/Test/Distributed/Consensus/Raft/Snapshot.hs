@@ -9,6 +9,7 @@ import Control.Monad.IOSim (runSimOrThrow)
 import qualified Data.Map.Strict as Map
 import qualified Data.Sequence as Seq
 import qualified Data.Set as Set
+import Data.Void (absurd)
 import Distributed.Consensus.Raft
   ( AppendEntries (..),
     ClusterConfiguration (Simple),
@@ -110,6 +111,7 @@ runFollower script = runSimOrThrow $ do
                     atomically $ modifyTVar' snapshotsVar (<> [smLastIncludedIndex (sMetadata snapshot)])
                 },
             stateMachine = \() -> Transition (,()),
+            stateMonitor = absurd, -- feature turned off
             networking =
               Networking
                 { sendRPC = \_ _ -> pure (),

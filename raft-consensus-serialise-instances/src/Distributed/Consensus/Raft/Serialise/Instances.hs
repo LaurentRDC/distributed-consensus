@@ -23,6 +23,7 @@ import Distributed.Consensus.Raft
     AdminRequestId (..),
     AppendEntries (..),
     AppendEntriesResult (..),
+    ClientOperation (..),
     ClientRequestId (..),
     ClientSessionState (..),
     ClusterConfiguration (..),
@@ -82,6 +83,14 @@ instance Serialise ClientRequestId where
   decode = decodeVariant $ \case
     0 -> ClientRequestId <$> decode <*> decode
     1 -> ClientRegistrationId <$> (Nonce <$> decode <*> decode)
+    t -> unknownTag t
+
+instance (Serialise entry, Serialise monitor) => Serialise (ClientOperation entry monitor) where
+  encode (Apply entry) = variant 0 [encode entry]
+  encode (Notify monitor) = variant 1 [encode monitor]
+  decode = decodeVariant $ \case
+    0 -> Apply <$> decode
+    1 -> Notify <$> decode
     t -> unknownTag t
 
 instance Serialise AdminRequestId where

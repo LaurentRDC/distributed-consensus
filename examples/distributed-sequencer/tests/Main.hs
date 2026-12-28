@@ -7,6 +7,7 @@ import Data.Map.Strict qualified as Map
 import Data.Maybe (maybeToList)
 import Data.Sequence qualified as Seq
 import Data.Set qualified as Set
+import Data.Void (Void)
 import Distributed.Consensus.Raft
 import Network.GRPC.Raft (Node (..), Protobuf (..))
 import Sequencer
@@ -94,11 +95,11 @@ rpcResults =
     RVR RequestVoteResult {rvrVoterNode = node2, rvrVoterTerm = 4, rvrVoteGranted = True, rvrPreVote = False}
   ]
 
-clientRequests :: [ClientRequest Operation Node]
+clientRequests :: [ClientRequest Operation Void Node]
 clientRequests =
   [ Request (ClientRegistrationId (Nonce 5 6)) node1 0 (RegisterSession (Nonce 5 6)),
     Request clientRequestId node1 2 Heartbeat,
-    Request clientRequestId node1 2 (RequestPayload (Next (SequenceName "orders")))
+    Request clientRequestId node1 2 (RequestPayload (Apply (Next (SequenceName "orders"))))
   ]
 
 clientResponses :: [ClientResponse Node SequenceCounter]

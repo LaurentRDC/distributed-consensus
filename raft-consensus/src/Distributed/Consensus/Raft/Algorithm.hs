@@ -155,7 +155,7 @@ server ::
     MonadAsync m,
     MonadTimer m
   ) =>
-  RaftT entry node result state m ()
+  RaftT entry monitor node result state m ()
 server = do
   impl <- view implementation
   queue <- view eventQueue
@@ -270,7 +270,7 @@ handleEvent ::
     MonadMVar m,
     MonadTimer m
   ) =>
-  Event entry node result state -> RaftT entry node result state m ()
+  Event entry monitor node result state -> RaftT entry monitor node result state m ()
 handleEvent EventElectionTimeout = do
   r <- use role
   member <- isClusterMember
@@ -326,7 +326,7 @@ handleClientRequest ::
     MonadAsync m,
     MonadTimer m
   ) =>
-  NonEmpty (ClientRequest entry node) -> RaftT entry node result state m ()
+  NonEmpty (ClientRequest entry monitor node) -> RaftT entry monitor node result state m ()
 handleClientRequest requests = do
   mLeaderId <- use currentLeader
   let respondNotLeader = do
@@ -399,7 +399,7 @@ handleAppendEntries ::
     MonadTimer m
   ) =>
   AppendEntries entry node ->
-  RaftT entry node result state m ()
+  RaftT entry monitor node result state m ()
 handleAppendEntries (AppendEntries leaderTerm leaderNode prevLogIndex previousLogTerm newEntries leaderCommitIndex leaderReadOnlySeqNum) = do
   termComparison <- handleTermNumber leaderTerm
   when (termComparison /= LT) (becomeFollower (Just leaderNode))
@@ -515,7 +515,7 @@ handleAppendEntriesResult ::
     MonadTimer m
   ) =>
   AppendEntriesResult node result ->
-  RaftT entry node result state m ()
+  RaftT entry monitor node result state m ()
 handleAppendEntriesResult (AppendEntriesResult responderTerm responderNode responderSuccess responderLogIndex responderPrevIndex responderReadOnlySeqNum) = do
   termComp <- handleTermNumber responderTerm
   ourRole <- use role
@@ -577,7 +577,7 @@ handleTermNumber ::
     MonadTimer m,
     Ord node
   ) =>
-  Term -> RaftT entry node result state m Ordering
+  Term -> RaftT entry monitor node result state m Ordering
 handleTermNumber newTerm = do
   (currTerm, _newTerm) <- updateTerm (const newTerm)
 
@@ -598,7 +598,7 @@ handleRequestVote ::
     MonadTimer m
   ) =>
   RequestVote node ->
-  RaftT entry node result state m ()
+  RaftT entry monitor node result state m ()
 handleRequestVote (RequestVote candidateTerm candidateNode candidateLastLogIndex candidateLastLogIndexTerm True) = do
   -- A pre-vote must not change our state (term, vote, or timers)
   ourTerm <- use term
@@ -710,7 +710,7 @@ handleRequestVoteResult ::
     MonadMVar m,
     MonadTimer m
   ) =>
-  RequestVoteResult node -> RaftT entry node result state m ()
+  RequestVoteResult node -> RaftT entry monitor node result state m ()
 handleRequestVoteResult (RequestVoteResult voter voterTerm votedForUs True) = do
   _ <- handleTermNumber voterTerm
   ourRole <- use role
@@ -733,7 +733,7 @@ handleRequestVoteResult (RequestVoteResult voter voterTerm votedForUs False) = d
 
 handleInstallSnapshot ::
   (MonadMVar m, MonadAsync m, MonadTimer m, Ord node) =>
-  InstallSnapshot node result state -> RaftT entry node result state m ()
+  InstallSnapshot node result state -> RaftT entry monitor node result state m ()
 handleInstallSnapshot (InstallSnapshot leaderTerm leaderNode snapshot) =
   handleTermNumber leaderTerm >>= \case
     LT ->
@@ -760,7 +760,7 @@ handleInstallSnapshotResult ::
     MonadAsync m,
     MonadTimer m
   ) =>
-  InstallSnapshotResult node -> RaftT entry node result state m ()
+  InstallSnapshotResult node -> RaftT entry monitor node result state m ()
 handleInstallSnapshotResult (InstallSnapshotResult responderTerm responderNode (SnapshotMetadata lastIncludedIndex _)) = do
   termComp <- handleTermNumber responderTerm
   ourRole <- use role
@@ -777,7 +777,7 @@ handleClusterMembershipRequest ::
     MonadMVar m,
     MonadAsync m
   ) =>
-  ClusterMembershipRequest node -> RaftT entry node result state m ()
+  ClusterMembershipRequest node -> RaftT entry monitor node result state m ()
 handleClusterMembershipRequest request = do
   let (requester, resultCtor) = case request of
         ClusterMembershipJoinRequest r -> (r, ClusterMembershipJoinResult)
@@ -839,7 +839,7 @@ handleClusterMembershipResult ::
     MonadTimer m,
     Ord node
   ) =>
-  ClusterMembershipResult node -> RaftT entry node result state m ()
+  ClusterMembershipResult node -> RaftT entry monitor node result state m ()
 handleClusterMembershipResult = \case
   ClusterMembershipJoinResult (Right leaderId) -> do
     becomeFollower (Just leaderId)
@@ -848,7 +848,7 @@ handleClusterMembershipResult = \case
   ClusterMembershipLeaveResult (Right _) -> pure () -- Nothing to do until log entry is applied
   ClusterMembershipLeaveResult (Left _) -> pure ()
 
-handleAdminRequest :: (Ord node, MonadMVar m, MonadAsync m) => AdminRequest node -> RaftT entry node result state m ()
+handleAdminRequest :: (Ord node, MonadMVar m, MonadAsync m) => AdminRequest node -> RaftT entry monitor node result state m ()
 handleAdminRequest (Request reqId adminId _lowestOutstandingSeqNum (RegisterSession (Nonce hi lo))) = do
   -- TODO: register session and generate a session ID
   --       Currently, admins do not have non-idempotent request types,

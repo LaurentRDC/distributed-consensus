@@ -7,6 +7,7 @@ import Data.Bifunctor (first)
 import Data.Binary (Binary)
 import Data.ByteString.Lazy qualified as BL
 import Data.Set qualified as Set
+import Data.Void (absurd)
 import Distributed.Consensus.Raft (ClusterState (..), Implementation (..), nullTracer, runRaftServer, simpleConfig)
 import Distributed.Consensus.Raft.Serialise.Instances ()
 import Distributed.Consensus.Raft.WAL (RaftRecord, WALCodec (..), withPersistence)
@@ -48,6 +49,7 @@ main = do
         Implementation
           { persistence = persist,
             stateMachine = runKV,
+            stateMonitor = absurd,
             networking = network,
             tracer = nullTracer
           }

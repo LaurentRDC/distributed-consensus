@@ -16,38 +16,56 @@ module Control.Distributed.Process.Raft.Client
     sendRequest,
     SessionError (..),
 
+    -- ** Monitors
+    awaitMonitor,
+
     -- * Other exports
     Microseconds,
   )
 where
 
 import Control.Concurrent.Class.MonadSTM (STM)
-import Control.Concurrent.STM (atomically, newTQueueIO, readTQueue, writeTQueue)
+import Control.Concurrent.STM (TQueue, atomically, newTQueueIO, readTQueue, writeTQueue)
 import Control.Distributed.Process
   ( NodeId,
+    NodeMonitorNotification (..),
     Process,
     exit,
     getSelfNode,
     link,
     match,
     matchUnknown,
+    monitorNode,
     nsendRemote,
     receiveWait,
     register,
+    send,
     spawnLocal,
   )
 import Control.Distributed.Process.Raft.Instances ()
 import Control.Distributed.Process.Serializable (Serializable)
-import Control.Monad (forever)
+import Control.Monad (unless, void)
 import Control.Monad.IO.Class (liftIO)
 import Data.Foldable (traverse_)
+import Data.Foldable qualified (foldl') -- compat with GHC 9.8 and earlier
 import Data.List.NonEmpty (NonEmpty)
 import Data.List.NonEmpty qualified as NonEmpty
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
+import Data.Set (Set)
+import Data.Set qualified as Set
+import Distributed.Consensus.Raft (ClusterConfiguration (..), ClusterView (..))
 import Distributed.Consensus.Raft.Client
   ( ClientImplementation (..),
     ClientPendingRequest,
+    ClientRequest,
+    ClientRequestId,
+    ClientResponse,
     ClientSession,
     Microseconds,
+    Request (..),
+    Response (..),
+    ResponsePayload (..),
     SequenceNum,
     SessionError (..),
     SessionId,
@@ -61,28 +79,28 @@ import Distributed.Consensus.Raft.Client qualified as Raft.Client
 -- separate threads. However, you should call 'withSession' only once.
 --
 -- See 'withRequest' to build a request, and 'sendRequest' to send it.
+--
+-- The nodes which requests are sent to are monitored. If one of them crashes or
+-- disconnects, the session looks for the leader elsewhere.
 withSession ::
-  (Serializable entry, Serializable result) =>
+  forall entry monitor result b.
+  (Serializable entry, Serializable monitor, Serializable result) =>
   -- | Nodes of the cluster to contact
   NonEmpty NodeId ->
-  (ClientSession entry NodeId result Process -> Process b) ->
+  (ClientSession entry monitor NodeId result Process -> Process b) ->
   Process b
 withSession clusterMembers f = do
   recvQueue <- liftIO newTQueueIO
 
-  mailPid <-
-    spawnLocal
-      $ forever
-      $ receiveWait
-        [ -- Responses arrive in batches
-          match $ \responses ->
-            liftIO
-              $ atomically
-              $ traverse_
-                (writeTQueue recvQueue)
-                (NonEmpty.toList responses),
-          matchUnknown $ pure ()
-        ]
+  let initialState :: MailboxState entry monitor
+      initialState =
+        MailboxState
+          { msUnanswered = mempty,
+            msMonitored = mempty,
+            msClusterView = ClusterView 0 (Simple (Set.fromList (NonEmpty.toList clusterMembers)))
+          }
+
+  mailPid <- spawnLocal $ mailbox recvQueue initialState
 
   link mailPid
 
@@ -90,15 +108,88 @@ withSession clusterMembers f = do
 
   thisNodeId <- getSelfNode
 
-  Raft.Client.withSession thisNodeId clusterMembers (impl recvQueue) f <* exit mailPid "Completed"
+  Raft.Client.withSession thisNodeId clusterMembers (impl mailPid recvQueue) f <* exit mailPid "Completed"
   where
-    impl recvQueue =
+    impl mailPid recvQueue =
       ClientImplementation
-        { sendClientRequest = (`nsendRemote` serverMailboxProcessName),
+        { sendClientRequest = \node request -> do
+            -- The mailbox is told first, so that it knows about the request before
+            -- any response. The request itself is sent from here, such that it isn't
+            -- lost if the session closes right after.
+            send mailPid (node, request)
+            nsendRemote node serverMailboxProcessName request,
           receiveClientResponse = liftIO $ atomically $ readTQueue recvQueue,
           generateClientNonce = Raft.Client.randomNonce,
           clientRetryPolicy = Raft.Client.defaultRetryPolicy
         }
+
+data MailboxState entry monitor = MailboxState
+  { -- | Requests which have been sent, but not answered
+    msUnanswered :: !(Map ClientRequestId (NodeId, ClientRequest entry monitor NodeId)),
+    msMonitored :: !(Set NodeId),
+    -- | The most recent cluster view we have received
+    msClusterView :: !(ClusterView NodeId)
+  }
+
+-- | Forward responses from the cluster to the session, and tell the session about
+-- nodes which can't be reached.
+mailbox ::
+  (Serializable entry, Serializable monitor, Serializable result) =>
+  TQueue (ClientResponse NodeId result) ->
+  MailboxState entry monitor ->
+  Process ()
+mailbox recvQueue = loop
+  where
+    loop state =
+      receiveWait
+        [ match $ \(node, request) -> do
+            unless (Set.member node (msMonitored state))
+              $ void
+              $ monitorNode node
+            pure
+              state
+                { msUnanswered = Map.insert (requestId request) (node, request) (msUnanswered state),
+                  msMonitored = Set.insert node (msMonitored state)
+                },
+          -- Responses arrive in batches
+          match $ \responses -> do
+            deliver (NonEmpty.toList responses)
+            pure
+              state
+                { msUnanswered = foldr (Map.delete . responseRequestId) (msUnanswered state) responses,
+                  msClusterView = Data.Foldable.foldl' latestView (msClusterView state) (fmap responsePayload responses)
+                },
+          match $ \(NodeMonitorNotification _ node _) -> do
+            let (lost, unanswered) = Map.partition ((== node) . fst) (msUnanswered state)
+            deliver
+              [ Response
+                  { responseRequestId = requestId request,
+                    responseClusterLeader = Nothing,
+                    responsePayload = NotLeader (msClusterView state)
+                  }
+              | (_, request) <- Map.elems lost
+              ]
+            pure
+              state
+                { msUnanswered = unanswered,
+                  msMonitored = Set.delete node (msMonitored state)
+                },
+          matchUnknown $ pure state
+        ]
+        >>= loop
+
+    deliver = liftIO . atomically . traverse_ (writeTQueue recvQueue)
+
+    latestView current@(ClusterView currentIx _) payload =
+      case payload of
+        SessionRegistered _ view -> newer view
+        HeartbeatEcho view -> newer view
+        NotLeader view -> newer view
+        _ -> current
+      where
+        newer view@(ClusterView ix _)
+          | ix >= currentIx = view
+          | otherwise = current
 
 clientMailboxProcessName :: String
 clientMailboxProcessName = "raft-consensus-client-inbox"
@@ -108,11 +199,11 @@ serverMailboxProcessName = "raft-consensus-server-inbox"
 
 -- | Read the current session ID. This helper can be useful if you need
 -- to pin information to the current client
-sessionId :: ClientSession entry NodeId result Process -> SessionId
+sessionId :: ClientSession entry monitor NodeId result Process -> SessionId
 sessionId = Raft.Client.sessionId
 
 -- | Returns the smallest unacknowledged 'SequenceNum' for outstanding requests.
-lowestUnacknowledgedSequenceNum :: ClientSession entry NodeId result Process -> STM Process SequenceNum
+lowestUnacknowledgedSequenceNum :: ClientSession entry monitor NodeId result Process -> STM Process SequenceNum
 lowestUnacknowledgedSequenceNum = Raft.Client.lowestUnacknowledgedSequenceNum
 
 -- | Force-set a leader to this session.
@@ -121,7 +212,7 @@ lowestUnacknowledgedSequenceNum = Raft.Client.lowestUnacknowledgedSequenceNum
 -- already follows redirects and searches the cluster when no leader is known,
 -- so this is rarely needed: it is useful if you know something the cluster
 -- does not, for example from outside the cluster.
-setLeader :: ClientSession entry NodeId result Process -> NodeId -> Process ()
+setLeader :: ClientSession entry monitor NodeId result Process -> NodeId -> Process ()
 setLeader = Raft.Client.setLeader
 
 -- | Send a client request to a Raft cluster, and wait for its result.
@@ -136,8 +227,16 @@ setLeader = Raft.Client.setLeader
 -- It is perfectly safe, and encouraged, to send separate requests in
 -- separate threads.
 sendRequest ::
-  ClientPendingRequest s entry NodeId result Process ->
+  ClientPendingRequest s entry monitor NodeId result Process ->
   Microseconds ->
   Process
     (Either SessionError result)
 sendRequest = Raft.Client.sendRequest
+
+-- | Wait until the state of the cluster satisfies a monitor, and return
+-- the monitor's result.
+awaitMonitor ::
+  ClientSession entry monitor NodeId result Process ->
+  monitor ->
+  Process (Either SessionError result)
+awaitMonitor = Raft.Client.awaitMonitor

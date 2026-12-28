@@ -10,6 +10,7 @@ import Control.Exception (throwIO)
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
+import Data.Void (absurd)
 import Distributed.Consensus.Raft (ClusterState (..), Config (..), Implementation (..), runRaftServer)
 import Distributed.Consensus.Raft.WAL (binaryWALCodec, withPersistence)
 import Gateway (runGateway)
@@ -98,6 +99,7 @@ main = do
         ( Implementation
             { persistence = persist,
               stateMachine = Register.runCommand,
+              stateMonitor = absurd,
               networking = network,
               tracer = const (pure ())
             }

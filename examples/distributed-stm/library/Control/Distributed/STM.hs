@@ -3,6 +3,7 @@
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE NumericUnderscores #-}
+{-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE RankNTypes #-}
 
 module Control.Distributed.STM
@@ -31,7 +32,9 @@ import Control.Distributed.Process (NodeId, Process, getSelfNode, link, spawnLoc
 import qualified Control.Distributed.Process.Raft as Process
 import qualified Control.Distributed.Process.Raft.Client as Client
 import Control.Distributed.STM.Internal
-  ( DVarId (..),
+  ( Cell (..),
+    DVarId (..),
+    DVarUpdates (..),
     Store,
     TxCommand (..),
     TxResult (..),
@@ -40,6 +43,7 @@ import Control.Distributed.STM.Internal
     WriteError (..),
     emptyStore,
     txEngine,
+    txMonitor,
     writePayload,
   )
 import Control.Exception (Exception, SomeException (SomeException), throwIO)
@@ -49,7 +53,6 @@ import Control.Monad.Reader (MonadIO (liftIO), MonadReader (ask), MonadTrans (li
 import Control.Monad.State.Strict (MonadState, StateT, get, gets, modify', runStateT)
 import Data.Binary (Binary, Word64)
 import qualified Data.Binary as Binary
-import Data.ByteString (StrictByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BSL
 import Data.Functor ((<&>))
@@ -74,6 +77,7 @@ import GHC.Generics (Generic)
 
 data Cluster = Cluster
   { clusterCall :: TxCommand -> Process TxResult,
+    clusterAwait :: DVarUpdates -> Process TxResult,
     clusterSession :: SessionId,
     clusterNextLocalId :: STM.TVar Word64
   }
@@ -135,6 +139,7 @@ serverProcess persist localConfig peers = do
     ( Implementation
         { persistence = persist,
           stateMachine = txEngine,
+          stateMonitor = txMonitor,
           networking = network,
           tracer = nullTracer
         }
@@ -169,20 +174,33 @@ cluster leader = do
                       -- TODO: proper retrying
                       liftIO (threadDelay 100_000)
                       send
-                    Left (ExpiredSession _) -> liftIO $ throwIO $ userError "Unexpected response"
+                    Left (ExpiredSession _) -> liftIO $ throwIO $ userError "Unexpected expired session response"
                     Right x -> pure x
            in send
 
-  Cluster callClient sess <$> liftIO (STM.newTVarIO 0)
+  let await monitor = do
+        Client.awaitMonitor session monitor >>= \case
+          Left NoKnownLeader -> do
+            -- TODO: proper retrying
+            liftIO (threadDelay 100_000)
+            await monitor
+          Left Timeout -> liftIO $ throwIO $ userError "Unexpected Timeout response"
+          Left (ExpiredSession _) -> liftIO $ throwIO $ userError "Unexpected Expired session response"
+          Right x -> pure x
+
+  Cluster callClient await sess <$> liftIO (STM.newTVarIO 0)
 
 data TxLog = TxLog
-  { txReads :: Map DVarId (Version, StrictByteString),
+  { txReads :: Map DVarId Cell,
     txWrites :: Map DVarId Write
   }
 
 data Signal
-  = Retry
+  = -- | Read set
+    Retry (Map DVarId Version)
   | Failure SomeException
+  | -- | A read is out-of-date
+    Stale
   deriving (Show)
 
 instance Exception Signal
@@ -197,10 +215,10 @@ newtype InternalError = InternalError String
 
 instance Exception InternalError
 
-fetch :: Cluster -> Map DVarId Version -> DVarId -> Process (Maybe (Version, StrictByteString))
+fetch :: Cluster -> Map DVarId Version -> DVarId -> Process (Maybe Cell)
 fetch cs readSet did =
   clusterCall cs (Fetch readSet did) >>= \case
-    Value v bs -> pure (Just (v, bs))
+    Values cells -> pure $ Map.lookup did cells
     Conflict {} -> pure Nothing
     Rejected errs -> rejected errs
     Committed -> liftIO $ throwIO $ Failure (SomeException $ InternalError "Unexpected 'Committed' response")
@@ -211,7 +229,7 @@ commit cs readSet writeSet =
     Committed -> pure True
     Conflict {} -> pure False
     Rejected errs -> rejected errs
-    Value {} -> liftIO $ throwIO $ Failure (SomeException $ InternalError "Unexpected 'Value' response")
+    Values {} -> liftIO $ throwIO $ Failure (SomeException $ InternalError "Unexpected 'Values' response")
 
 rejected :: [(DVarId, WriteError)] -> Process a
 rejected errs = liftIO $ throwIO $ Failure $ SomeException $ case errs of
@@ -233,23 +251,30 @@ liftProcess :: Process a -> DSTM a
 liftProcess = DSTM . lift . lift . lift
 
 runAtomically :: Cluster -> DSTM a -> Process a
-runAtomically cs (DSTM body) = attempt
+runAtomically cs (DSTM body) = attempt mempty
   where
-    attempt = do
-      (r, tx) <- runReaderT (runStateT (runExceptT body) (TxLog mempty mempty)) cs
+    attempt rs = do
+      (r, tx) <-
+        runReaderT
+          ( runStateT
+              (runExceptT body)
+              (TxLog {txReads = rs, txWrites = mempty})
+          )
+          cs
       case r of
-        -- TODO: performance optimization by awaiting a change in one of the DVars
-        --       involved in 'tx'.
-        --       I think this would require polling the server
         Left (Failure exc) -> liftIO $ throwIO exc
-        Left Retry -> attempt
+        Left Stale -> attempt mempty
+        Left (Retry readSet) -> do
+          cs.clusterAwait (AnyOf readSet) >>= \case
+            Values newReads -> attempt newReads
+            _ -> liftIO $ throwIO $ userError "Unexpected non-Values response"
         Right a
           | Map.null (txWrites tx) -> pure a
           | otherwise -> do
-              committed <- commit cs (Map.map fst (txReads tx)) (txWrites tx)
+              committed <- commit cs (Map.map cVersion (txReads tx)) (txWrites tx)
               if committed
                 then pure a
-                else attempt
+                else attempt mempty -- TODO: we could be more specific about retrying
 
 newtype DVar a = DVar DVarId
   deriving (Show, Generic)
@@ -260,10 +285,9 @@ newDVar :: (Binary a) => a -> DSTM (DVar a)
 newDVar x = do
   c <- ask
   localIdVar <- asks clusterNextLocalId
-  counter <- DSTM $ liftIO $ STM.readTVarIO localIdVar
+  counter <- DSTM $ liftIO $ STM.atomically $ STM.stateTVar localIdVar (\n -> (n, succ n))
   let tid = DVarId (clusterSession c) counter
   modify' $ \tx -> tx {txWrites = Map.insert tid (Create (BS.toStrict $ Binary.encode x)) (txWrites tx)}
-  DSTM $ liftIO $ STM.atomically $ STM.modifyTVar' localIdVar succ
   pure $ DVar tid
 
 writeDVar :: (Binary a) => DVar a -> a -> DSTM ()
@@ -280,12 +304,12 @@ readDVar (DVar tid) = do
   tx <- get
   bytes <- case (Map.lookup tid (txWrites tx), Map.lookup tid (txReads tx)) of
     (Just w, _) -> pure (writePayload w)
-    (_, Just (_, bs)) -> pure bs
+    (_, Just cell) -> pure cell.cValue
     _ -> do
       cs <- ask
-      liftProcess (fetch cs (Map.map fst (txReads tx)) tid) >>= \case
-        Just (v, bs) -> bs <$ modify' (\t -> t {txReads = Map.insert tid (v, bs) (txReads t)})
-        Nothing -> throwError Retry
+      liftProcess (fetch cs (Map.map cVersion (txReads tx)) tid) >>= \case
+        Just cell -> cell.cValue <$ modify' (\t -> t {txReads = Map.insert tid cell (txReads t)})
+        Nothing -> throwError Stale
 
   either
     (\(_, _, errmsg) -> throwError (Failure (SomeException (BadDecode errmsg))))
@@ -301,11 +325,12 @@ modifyDVar :: (Binary a) => DVar a -> (a -> a) -> DSTM ()
 modifyDVar v f = readDVar v <&> f >>= writeDVar v
 
 retry :: DSTM a
-retry = throwError Retry
+retry = do
+  gets (Map.map cVersion . txReads) >>= throwError . Retry
 
 orElse :: DSTM a -> DSTM a -> DSTM a
 orElse left right = do
   saved <- gets txWrites
   left `catchError` \case
-    Retry -> modify' (\tx -> tx {txWrites = saved}) >> right
+    Retry _ -> modify' (\tx -> tx {txWrites = saved}) >> right
     e -> throwError e

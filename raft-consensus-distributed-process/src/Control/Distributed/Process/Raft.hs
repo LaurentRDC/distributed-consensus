@@ -82,8 +82,8 @@ import System.Timeout (timeout)
 -- There is one caveat: only one Raft server can be created per node.
 -- Failure to uphold this will result in an exception on startup.
 networking ::
-  (Serializable entry, Serializable state, Serializable result) =>
-  Process (Networking entry NodeId result state Process)
+  (Serializable entry, Serializable monitor, Serializable state, Serializable result) =>
+  Process (Networking entry monitor NodeId result state Process)
 networking = do
   (rpcQueue, rpcResultQueue, clientRequestQueue, adminRequestQueue) <-
     liftIO $

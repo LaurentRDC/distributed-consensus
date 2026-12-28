@@ -54,6 +54,8 @@
 -- 3. You need to implement persistence by creating a record of functions of type 'Persistence'.
 --    A separate package @raft-consensus-wal@ is provided in case you wish to use
 --    a write-ahead log from the @wal@ package.
+-- 4. You can *optionally* define a mechanism by which clients can register for notifications
+--    via 'StateMachineMonitor'.
 --
 -- These pieces are bundled in an 'Implementation'. Once this is done, you are ready to start individual
 -- nodes of your cluster using 'runRaftServer' or 'withRaftServer'.
@@ -106,6 +108,7 @@ module Distributed.Consensus.Raft
     -- ** State machine modeling
     StateMachineStep (..),
     runStateMachineStep,
+    StateMachineMonitor (..),
 
     -- ** Remote procedure calls
     RPC (..),
@@ -146,6 +149,7 @@ module Distributed.Consensus.Raft
     ResponsePayload (..),
     SessionError (..),
     ClientRequest,
+    ClientOperation (..),
     ClientResponse,
 
     -- ** Administration
@@ -181,6 +185,7 @@ import Distributed.Consensus.Raft.Domain
     SessionId (..),
     Snapshot (..),
     SnapshotMetadata (..),
+    StateMachineMonitor (..),
     StateMachineStep (..),
     Term,
     runStateMachineStep,
@@ -192,7 +197,7 @@ import Distributed.Consensus.Raft.Domain.Admin
     AdminRequestId (..),
     AdminResponse,
   )
-import Distributed.Consensus.Raft.Domain.Client (ClientRequest, ClientRequestId (..), ClientResponse)
+import Distributed.Consensus.Raft.Domain.Client (ClientOperation (..), ClientRequest, ClientRequestId (..), ClientResponse)
 import Distributed.Consensus.Raft.Implementation
   ( AppendEntries (..),
     AppendEntriesResult (..),
@@ -244,7 +249,7 @@ runRaftServer ::
   Config node ->
   ClusterState node ->
   state ->
-  Implementation entry node result state m ->
+  Implementation entry monitor node result state m ->
   m ()
 runRaftServer config startingState initState impl =
   runRaftT config startingState initState impl server
@@ -263,7 +268,7 @@ withRaftServer ::
   Config node ->
   ClusterState node ->
   state ->
-  Implementation entry node result state m ->
+  Implementation entry monitor node result state m ->
   m a ->
   m a
 withRaftServer config startingState initState impl f =

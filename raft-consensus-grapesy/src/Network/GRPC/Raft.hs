@@ -107,7 +107,7 @@ data Lanes = Lanes
 withNetworking ::
   ( Protobuf (RPC entry Node result state),
     Protobuf (RPCResult Node result),
-    Protobuf (ClientRequest entry Node),
+    Protobuf (ClientRequest entry monitor Node),
     Protobuf (NonEmpty (ClientResponse Node result)),
     Protobuf (AdminRequest Node),
     Protobuf (AdminResponse Node)
@@ -116,7 +116,7 @@ withNetworking ::
   -- | Self identification. The local gRPC server will be
   -- bound to this host and port.
   Node ->
-  (Networking entry Node result state IO -> IO a) ->
+  (Networking entry monitor Node result state IO -> IO a) ->
   IO a
 withNetworking tls self k = do
   rpcs <- newTQueueIO

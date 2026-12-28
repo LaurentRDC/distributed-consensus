@@ -11,6 +11,7 @@ import Data.ByteString.Lazy qualified as Lazy
 import Data.Foldable (toList)
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Set qualified as Set
+import Data.Void (Void, absurd)
 import Distributed.Consensus.Raft
   ( AdminCommand (..),
     AdminCommandResult (..),
@@ -125,8 +126,8 @@ clusterMessages =
               }
     timeout
       2_000_000
-      ( withNetworking @() @() @BS.ByteString tls a $ \na ->
-          withNetworking @() @() @BS.ByteString tls b $ \nb -> do
+      ( withNetworking @() @() @BS.ByteString @Void tls a $ \na ->
+          withNetworking @() @() @BS.ByteString @Void tls b $ \nb -> do
             sendRPC na b snapshot
             sendRPC na b vote
             received <- replicateM 2 (receiveRPC nb)
@@ -142,7 +143,7 @@ clusterMessages =
 clientResponses :: TestTree
 clientResponses =
   testCase "a client gets responses from a cluster" $ do
-    withCluster $ \nodes -> Client.withSession @Int @Int (tcTrusted tls) nodes $ \session -> do
+    withCluster $ \nodes -> Client.withSession @Int @Void @Int (tcTrusted tls) nodes $ \session -> do
       results <- mapM (\n -> Client.withRequest session n (`Client.sendRequest` 30_000_000)) [1, 2]
       results @?= [Right 1, Right 3]
 
@@ -168,6 +169,7 @@ withCluster k = do
           Implementation
             { persistence = ephemeralPersistence,
               stateMachine = \n -> Transition (\s -> (s + n, s + n)),
+              stateMonitor = absurd,
               networking = network,
               tracer = nullTracer
             }
