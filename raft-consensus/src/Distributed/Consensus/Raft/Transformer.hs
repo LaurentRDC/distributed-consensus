@@ -112,6 +112,7 @@ import Distributed.Consensus.Raft.Domain
     StateMachineStep (..),
     Term,
     allNodes,
+    cssLowestOutstanding,
     cssNode,
     cssResponseCache,
     hasQuorum,
@@ -347,20 +348,26 @@ applyEntry
     ) = do
     sm <- view implementation <&> stateMachine
     currState <- use internalState
-    cache <- use (clientSessions . at sessId) <&> maybe mempty (view cssResponseCache)
-    (result, newCache, newState) <-
+    session <- use (clientSessions . at sessId)
+    let cache = maybe mempty (view cssResponseCache) session
+        lowCutoff = maybe 0 (view cssLowestOutstanding) session
+        newLowCutoff = max lowCutoff oldestOutstanding
+    (mResult, newCache, newState) <-
       case sm entry of
-        Read runRead -> pure (runRead currState, cache, currState)
+        Read runRead -> pure (Just $ runRead currState, cache, currState)
         Transition runWrite ->
           case Map.lookup seqNum cache of
             -- This is where idempotency kicks in. In case this session / sequence number is already in our
             -- cache, then we should NOT apply this state transformation again
-            Just cachedResult -> pure (cachedResult, cache, currState)
+            Just cachedResult -> pure (Just cachedResult, cache, currState)
+            -- The check below exists so that an old duplicated request, whose cache has already been purged,
+            -- doesn't get re-applied
+            Nothing | seqNum < lowCutoff -> pure (Nothing, cache, currState)
             Nothing -> do
               let (newState, result) = runWrite currState
 
               trace (\ctx -> LogEntryApplied ctx entryTerm entryIndex entry)
-              pure (result, Map.insert seqNum result cache, newState)
+              pure (Just result, Map.insert seqNum result cache, newState)
 
     -- We update the internal state in one step since this is in the hot loop.
     -- This increases maximum throughput in benchmarks by ~7-10%
@@ -368,9 +375,16 @@ applyEntry
       put $!
         st
           & internalState .~ newState
-          & clientSessions . at sessId . _Just . cssResponseCache .~ Map.dropWhileAntitone (< oldestOutstanding) newCache
+          & clientSessions
+            . at sessId
+            . _Just
+            %~ ( (cssLowestOutstanding .~ newLowCutoff)
+                   . ( cssResponseCache
+                         .~ Map.dropWhileAntitone (< oldestOutstanding) newCache
+                     )
+               )
 
-    pure $ Just $ CR (CommandResponse result reqId)
+    pure $ CR . (`CommandResponse` reqId) <$> mResult
 applyEntry _entryTerm _entryIndex (LogEntryCommand (Command (ClientRegistrationId {}) _ _)) =
   -- This should be impossible!
   pure Nothing

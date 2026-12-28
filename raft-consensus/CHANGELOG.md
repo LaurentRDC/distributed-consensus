@@ -6,6 +6,10 @@
 
 * Added support for a pre-vote stage, in which a node cluster that *thinks* an election round should start first asks other cluster nodes if that's the case. This prevents a slow follower from triggering a real election round, even if the leader is healthy. This is a breaking change because the `RequestVote` RPC and `RequestVoteResult` RPC result now have an additional field (#38).
 
+## Bug fixes
+
+* Fixed an issue where a very late, duplicate of an already-answered request could be applied a second time.
+
 ## 0.3.1.1
 
 * Fixed a packaging issue that resulted in the wrong source distributed being distributed.
