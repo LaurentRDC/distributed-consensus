@@ -5,6 +5,8 @@
 ### Breaking changes
 
 * Added support for a pre-vote stage, in which a node cluster that *thinks* an election round should start first asks other cluster nodes if that's the case. This prevents a slow follower from triggering a real election round, even if the leader is healthy. This is a breaking change because the `RequestVote` RPC and `RequestVoteResult` RPC result now have an additional field (#38).
+* Added support for client monitors. A client can register a monitor with the Raft cluster, such that the client is notified when a certain condition happens (#42). This is done via a new field in `Implementation` (`stateMonitor`), which is optional, but requires a type parameter (`monitor`) to be passed everywhere.
+  This functionality can be disabled by setting `monitor :: Data.Void.Void` and `stateMonitor = Data.Void.absurd`.
 
 ## Bug fixes
 

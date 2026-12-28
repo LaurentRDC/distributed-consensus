@@ -243,6 +243,8 @@ runStateMachineStep (Transition runTrans) st = runTrans st
 -- the new absolute state (based on @state@) or on the state change (based on @entry@).
 --
 -- The monitor is also run immediately when it is registered with 'onRegistration'.
+--
+-- @since 0.4.0.0
 data StateMachineMonitor entry result state
   = StateMachineMonitor
   { onRegistration :: state -> Maybe result,

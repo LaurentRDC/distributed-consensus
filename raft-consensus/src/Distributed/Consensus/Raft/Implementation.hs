@@ -73,6 +73,8 @@ data Implementation entry monitor node result state m = Implementation
     -- If you do not with to use this feature, set the type paramater
     -- @monitor :: 'Data.Void.Void'@ and @stateMonitor = 'Data.Void.absurd'@.
     -- This makes it so it's impossible to even contruct an input value to 'stateMonitor'
+    --
+    -- @since 0.4.0.0
     stateMonitor :: monitor -> StateMachineMonitor entry result state,
     networking :: Networking entry monitor node result state m,
     -- | Event tracer. This is mostly useful for testing and debugging.
