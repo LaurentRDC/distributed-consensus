@@ -25,6 +25,7 @@ main =
         roundTrip @ReadOnlySequenceNum "ReadOnlySequenceNum",
         roundTrip @SessionId "SessionId",
         roundTrip @ClientRequestId "ClientRequestId",
+        roundTrip @(ClientOperation Int Int) "ClientOperation",
         roundTrip @AdminRequestId "AdminRequestId",
         roundTrip @(RequestPayload Int) "RequestPayload",
         roundTrip @(ResponsePayload N Int) "ResponsePayload",

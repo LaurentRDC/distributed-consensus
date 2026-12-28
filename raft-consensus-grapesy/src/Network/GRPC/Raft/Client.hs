@@ -60,14 +60,14 @@ import Network.GRPC.Raft.Common (Node (..), Protobuf, anonymousNode, deliverTo, 
 
 -- | Open a session with a cluster.
 withSession ::
-  ( Protobuf (ClientRequest entry Node),
+  ( Protobuf (ClientRequest entry monitor Node),
     Protobuf (NonEmpty (ClientResponse Node result))
   ) =>
   -- | Certificates which the certificates of the cluster must chain to.
   FilePath ->
   -- | Initial server seed list
   NonEmpty Node ->
-  (ClientSession entry Node result IO -> IO a) ->
+  (ClientSession entry monitor Node result IO -> IO a) ->
   IO a
 withSession trusted peers f = do
   responses <- newTQueueIO

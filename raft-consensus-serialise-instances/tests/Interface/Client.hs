@@ -7,9 +7,9 @@ import Codec.Serialise (deserialise, serialise)
 import qualified Data.ByteString.Lazy as BSL
 import Data.Functor ((<&>))
 import Distributed.Consensus.Raft.Client (ClientImplementation (..), defaultRetryPolicy, randomNonce)
-import Interface.Server (CounterOp, Node, Result)
+import Interface.Server (CounterOp, MonitorCounter, Node, Result)
 
-implementation :: ClientImplementation CounterOp Node Result IO
+implementation :: ClientImplementation CounterOp MonitorCounter Node Result IO
 implementation =
   ClientImplementation
     { sendClientRequest = \_ -> BSL.putStr . serialise,

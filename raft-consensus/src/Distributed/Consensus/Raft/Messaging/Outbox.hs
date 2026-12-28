@@ -49,7 +49,7 @@ newOutbox ::
     MonadFork m,
     MonadMask m
   ) =>
-  Implementation entry node result state m ->
+  Implementation entry monitor node result state m ->
   node ->
   m (Outbox entry node result state m)
 newOutbox impl node = do

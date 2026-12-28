@@ -1,4 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE UndecidableInstances #-}
 {-# OPTIONS_GHC -Wno-orphans #-}
 
@@ -6,6 +7,7 @@ import Control.Applicative ((<**>))
 import Control.Monad.IO.Class (liftIO)
 import Data.Binary (Binary)
 import qualified Data.Set as Set
+import Data.Void (absurd)
 import Data.Word (Word16)
 import Distributed.Consensus.Raft
   ( ClusterState (..),
@@ -97,6 +99,7 @@ main = do
           ( Implementation
               { persistence = persist,
                 stateMachine = runSequencer,
+                stateMonitor = absurd,
                 networking = network,
                 tracer = liftIO . print
               }

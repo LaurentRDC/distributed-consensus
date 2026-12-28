@@ -1,6 +1,7 @@
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TypeApplications #-}
 
 import Control.Distributed.Process (NodeId (NodeId))
 import Control.Distributed.Process.Node (initRemoteTable, newLocalNode, runProcess)
@@ -9,6 +10,7 @@ import Control.Monad.IO.Class (liftIO)
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import qualified Data.Text as Text
 import qualified Data.Text.IO as Text.IO
+import Data.Void (Void)
 import FileSystem (FileSystemCommand (..), FileSystemResult (..))
 import Network.Socket (HostName)
 import Network.Transport.TCP (createTransport, defaultTCPAddr, defaultTCPParameters)
@@ -57,7 +59,7 @@ main = do
   let serverNodeId = NodeId (encodeEndPointAddress "127.0.0.1" (rcServer opts) 0)
 
   runProcess node $
-    Client.withSession (serverNodeId :| []) $ \session -> do
+    Client.withSession @_ @Void (serverNodeId :| []) $ \session -> do
       Client.withRequest session (rcCommand opts) $ \req ->
         Client.sendRequest req maxBound
           >>= \case

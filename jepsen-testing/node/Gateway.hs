@@ -32,6 +32,7 @@ import Control.Monad (forever, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.IORef (IORef, atomicWriteIORef, newIORef, readIORef)
 import Data.List.NonEmpty (NonEmpty)
+import Data.Void (Void)
 import Network.Socket
   ( AddrInfo (..),
     AddrInfoFlag (AI_PASSIVE),
@@ -65,7 +66,7 @@ data Live
       Session
       (MVar ()) -- expired
 
-type Session = Client.ClientSession Command NodeId Result Process
+type Session = Client.ClientSession Command Void NodeId Result Process
 
 runGateway :: LocalNode -> NonEmpty NodeId -> String -> Process ()
 runGateway node cluster port = liftIO $ do

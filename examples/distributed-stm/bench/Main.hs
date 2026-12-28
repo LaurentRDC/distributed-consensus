@@ -1,15 +1,18 @@
 {-# LANGUAGE RankNTypes #-}
 
+{- HLINT ignore "Use head" -}
+
 module Main where
 
+import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (async, cancel, forConcurrently_, link, replicateConcurrently_)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, readMVar, takeMVar)
 import Control.Concurrent.STM (atomically, modifyTVar, newTVarIO)
 import Control.Distributed.Process (NodeId (..), Process)
 import Control.Distributed.Process.Node (closeLocalNode, initRemoteTable, newLocalNode, runProcess)
-import Control.Distributed.STM (Atomically, DVar, modifyDVar, newDVar, withDSTMOpts)
+import Control.Distributed.STM (Atomically, DVar, modifyDVar, newDVar, readDVar, retry, withDSTMOpts, writeDVar)
 import Control.Exception (throwIO)
-import Control.Monad (forM, forever, replicateM)
+import Control.Monad (forM, forM_, forever, replicateM, unless)
 import Control.Monad.IO.Class (liftIO)
 import Data.IntMap.Strict (IntMap)
 import qualified Data.IntMap.Strict as IntMap
@@ -54,14 +57,68 @@ main = do
                     (show nl <> " transactions")
                     $ nfIO
                     $ getNodes >>= \(_, ns) ->
-                      forConcurrently_ ns $ \n -> putMVar (go n) nl >> takeMVar (done n)
+                      forConcurrently_ ns $ \n -> start n (transfers nl) >> takeMVar (done n)
                 | nl <- [10, 100]
+                ],
+            withResource (startCluster 5) stopCluster $ \getNodes ->
+              bgroup
+                "dstm retry (5 nodes)"
+                [ bgroup
+                    "100 transfers while other nodes are blocked"
+                    [ withResource (getNodes >>= blockNodes nb . snd) id $ \_ ->
+                        bench (show nb <> " blocked") $
+                          nfIO $
+                            getNodes >>= \(_, ns) -> start (ns !! 0) (transfers 100) >> takeMVar (done (ns !! 0))
+                    | nb <- [0, 1, 4]
+                    ],
+                  bgroup
+                    "token ring"
+                    [bench "100 hand-offs" $ nfIO $ getNodes >>= tokenRing . snd]
                 ]
           ]
     ]
 
 data Node = Node
-  {go :: MVar Int, done :: MVar (), stop :: IO ()}
+  {go :: MVar Job, done :: MVar (), stop :: IO ()}
+
+newtype Job = Job (Atomically -> IntMap (DVar Int) -> Process ())
+
+start :: Node -> Job -> IO ()
+start = putMVar . go
+
+transfers :: Int -> Job
+transfers nl = Job $ \datomically accounts -> workloadDSTM datomically accounts nl
+
+newSharedDVar :: Node -> Int -> IO (DVar Int)
+newSharedDVar n x = do
+  var <- newEmptyMVar
+  start n $ Job $ \datomically _ -> datomically (newDVar x) >>= liftIO . putMVar var
+  takeMVar (done n)
+  takeMVar var
+
+blockNodes :: Int -> [Node] -> IO (IO ())
+blockNodes nb ns = do
+  let first = ns !! 0
+  flag <- newSharedDVar first 0
+  let blocked = take nb (drop 1 ns)
+  forM_ blocked $ \n ->
+    start n $ Job $ \datomically _ -> datomically $ readDVar flag >>= \x -> unless (x == 1) retry
+  -- Give the nodes time to block
+  threadDelay 200000
+  pure $ do
+    start first $ Job $ \datomically _ -> datomically $ writeDVar flag 1
+    mapM_ (takeMVar . done) (first : blocked)
+
+-- | Each node in turn increments a token, waiting in 'retry' for its turn.
+tokenRing :: [Node] -> IO ()
+tokenRing ns = do
+  token <- newSharedDVar (ns !! 0) 0
+  forM_ (zip [0 ..] ns) $ \(i, n) ->
+    start n $ Job $ \datomically _ -> forM_ [0 .. 19] $ \lap -> datomically $ do
+      x <- readDVar token
+      unless (x == lap * length ns + i) retry
+      writeDVar token (x + 1)
+  mapM_ (takeMVar . done) ns
 
 startCluster :: Int -> IO (Transport, [Node])
 startCluster numNodes = do
@@ -90,7 +147,8 @@ startCluster numNodes = do
 
         liftIO (putMVar doneVar ())
         forever $ do
-          liftIO (takeMVar goVar) >>= workloadDSTM datomically accounts
+          Job job <- liftIO (takeMVar goVar)
+          job datomically accounts
           liftIO (putMVar doneVar ())
 
     link tid

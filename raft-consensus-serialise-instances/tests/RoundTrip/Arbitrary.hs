@@ -17,6 +17,7 @@ import Distributed.Consensus.Raft
     AdminRequestId (..),
     AppendEntries (..),
     AppendEntriesResult (..),
+    ClientOperation,
     ClientRequestId (..),
     ClientSessionState (..),
     ClusterConfiguration (..),
@@ -100,6 +101,8 @@ deriving via GenericArbitrary SessionId instance Arbitrary SessionId
 deriving via GenericArbitrary Nonce instance Arbitrary Nonce
 
 deriving via GenericArbitrary ClientRequestId instance Arbitrary ClientRequestId
+
+deriving via GenericArbitrary (ClientOperation e m) instance (Arbitrary e, Arbitrary m) => Arbitrary (ClientOperation e m)
 
 deriving via GenericArbitrary AdminRequestId instance Arbitrary AdminRequestId
 

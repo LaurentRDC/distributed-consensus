@@ -21,6 +21,7 @@ import qualified Data.ByteString as BS
 import Data.Either (isRight)
 import Data.Foldable (for_)
 import Data.List.NonEmpty (NonEmpty ((:|)))
+import Data.Void (Void)
 import Distributed.Consensus.Raft
   ( ClusterConfiguration (Simple),
     ClusterView (ClusterView),
@@ -67,7 +68,7 @@ testAdminCommands getTransport = testCase "Tests that admin commands are communi
   ready <- newEmptyMVar
   let serverNodeId = localNodeId node
   withAsync (sendAdminCommands ready t serverNodeId) $ \_ -> runProcess node $ do
-    serverNetwork <- networking @() @() @()
+    serverNetwork <- networking @() @Void @() @()
     liftIO $ putMVar ready ()
     let expectations =
           [ (RequestPayload $ JoinCluster arbitraryOtherNodeId, ResponsePayload JoinInitiated),
@@ -124,7 +125,7 @@ testClientCommands getTransport = testCase "Tests that client commands are commu
   timeout
     1_000_000
     ( withAsync (sendClientCommands ready t serverNodeId) $ \_ -> runProcess node $ do
-        serverNetwork <- networking @() @() @()
+        serverNetwork <- networking @() @Void @() @()
         liftIO $ putMVar ready ()
 
         -- First message in the mailbox will always be session registration
@@ -162,7 +163,7 @@ testClientCommands getTransport = testCase "Tests that client commands are commu
     sendClientCommands ready transport serverNodeId = do
       _ <- liftIO $ takeMVar ready
       node <- newLocalNode transport initRemoteTable
-      runProcess node $ Client.withSession (serverNodeId :| []) $ \(session :: ClientSession () NodeId () Process) -> do
+      runProcess node $ Client.withSession (serverNodeId :| []) $ \(session :: ClientSession () Void NodeId () Process) -> do
         -- To demonstrate that pipelining works, we send multiple requests from separate clients
         replicateM_ nRequests $
           spawnLocal
@@ -187,7 +188,7 @@ testClientResponsesInBursts getTransport = testCase "Tests that every response i
     5_000_000
     ( withAsync (sendClientCommands ready results t serverNodeId) $ \_ -> do
         runProcess node $ do
-          serverNetwork <- networking @() @() @()
+          serverNetwork <- networking @() @Void @() @()
           liftIO $ putMVar ready ()
 
           Request reqId originator _ (RegisterSession _) :| _ <- receiveClientRequests serverNetwork
@@ -217,7 +218,7 @@ testClientResponsesInBursts getTransport = testCase "Tests that every response i
     sendClientCommands ready results transport serverNodeId = do
       _ <- liftIO $ takeMVar ready
       node <- newLocalNode transport initRemoteTable
-      runProcess node $ Client.withSession (serverNodeId :| []) $ \(session :: ClientSession () NodeId () Process) -> do
+      runProcess node $ Client.withSession (serverNodeId :| []) $ \(session :: ClientSession () Void NodeId () Process) -> do
         answers <- replicateM nRequests $ do
           answer <- liftIO newEmptyMVar
           void $ spawnLocal (Client.withRequest session () (`Client.sendRequest` maxBound) >>= liftIO . putMVar answer)
@@ -266,7 +267,7 @@ testSnapshotNotResentWhileInFlight getTransport = testCase "Test snapshot chunki
     10_000_000
     ( withAsync
         ( runProcess receiver $ do
-            network <- networking @() @BS.ByteString @()
+            network <- networking @() @Void @BS.ByteString @()
             liftIO $ putMVar ready ()
             replicateM 2 (receiveRPC network) >>= liftIO . putMVar firstTwo
             sendRPCResult
@@ -289,7 +290,7 @@ testSnapshotNotResentWhileInFlight getTransport = testCase "Test snapshot chunki
         $ \_ -> do
           takeMVar ready
           runProcess sender $ do
-            network <- networking @() @BS.ByteString @()
+            network <- networking @() @Void @BS.ByteString @()
             sendRPC network receiverId (snapshotAt 10)
             sendRPC network receiverId (snapshotAt 11)
             sendRPC network receiverId heartbeat

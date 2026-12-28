@@ -1,11 +1,13 @@
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TypeApplications #-}
 
 import Control.Monad.IO.Class (liftIO)
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import qualified Data.Text as Text
 import qualified Data.Text.IO as Text.IO
+import Data.Void (Void)
 import Data.Word (Word16)
 import Network.GRPC.Raft (Node (..))
 import qualified Network.GRPC.Raft.Client as Client
@@ -62,7 +64,7 @@ main = do
   cwd <- getCurrentDirectory
   let trusted = cwd </> "examples/distributed-sequencer/certificates/test-certificate-unsafe.pem"
       serverNodeId = Node "127.0.0.1" (rcServer opts)
-  Client.withSession
+  Client.withSession @Operation @Void
     trusted
     (serverNodeId :| [])
     $ \session -> do
