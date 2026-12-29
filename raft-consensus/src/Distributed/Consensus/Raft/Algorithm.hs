@@ -23,7 +23,7 @@ import Control.Concurrent.Class.MonadSTM
     tryPutTMVar,
     writeTQueue,
   )
-import Control.Monad (forever, unless, void, when)
+import Control.Monad (forever, join, unless, void, when)
 import Control.Monad.Class.MonadAsync (MonadAsync, link, withAsync)
 import Control.Monad.Class.MonadFork (MonadFork, labelThisThread)
 import Control.Monad.Class.MonadThrow (MonadMask, finally)
@@ -92,6 +92,7 @@ import Distributed.Consensus.Raft.Transformer
     becomeCandidate,
     becomeFollower,
     broadcastForPendingReads,
+    candidateVotes,
     checkElection,
     checkPreVotes,
     clusterConfiguration,
@@ -100,6 +101,7 @@ import Distributed.Consensus.Raft.Transformer
     configuration,
     currentClusterView,
     currentLeader,
+    currentRole,
     currentSnapshot,
     dequeueEvent,
     durableIndex,
@@ -107,15 +109,16 @@ import Distributed.Consensus.Raft.Transformer
     enqueueEvent,
     eventQueue,
     exitLock,
+    followerPreVotes,
     followerProgress,
     implementation,
     isClusterMember,
+    leaderState,
     leaderStepDown,
     matchIndex,
-    newFollowerState,
+    newFollowerProgress,
     nextIndex,
     outboxes,
-    peers,
     pendingClusterMembershipChanges,
     pendingReadLeaderAcknowledgedBy,
     pendingReadRequests,
@@ -128,7 +131,7 @@ import Distributed.Consensus.Raft.Transformer
     resetElectionTimer,
     resetHeartBeatTimer,
     restoreState,
-    role,
+    roleState,
     self,
     sendAppendEntriesTo,
     serveReadOnlyQueries,
@@ -142,10 +145,10 @@ import Distributed.Consensus.Raft.Transformer
     voteFor,
     votedFor,
     whenRole,
-    yesVotes,
   )
 import qualified Distributed.Consensus.Raft.Transformer as Transformer
-import Lens.Micro.Platform (at, filtered, traversed, use, view, (%=), (.=), (.~), (^.))
+import Distributed.Consensus.Raft.Transformer.Definition (RoleState (..))
+import Lens.Micro.Platform (at, filtered, preuse, traversed, use, view, (%=), (%~), (.=), (.~), (^.))
 
 server ::
   ( Ord node,
@@ -181,12 +184,6 @@ server = do
       `finally` cancelOutboxes boxes
   where
     serverMain = do
-      -- There are some initialization steps which require the configuration.
-      -- Instead of coupling 'initialRaftState' with the configuration,
-      -- we perform some initialization here.
-      ps <- peers
-      followerProgress .= Map.fromSet (const (newFollowerState 0)) ps
-
       restoreState
 
       use clusterConfiguration <&> allNodes >>= traverse_ registerOutbox
@@ -194,7 +191,7 @@ server = do
       -- NonMembers don't participate in elections, but also don't hold elections
       -- for themselves. This prevents a NonMember from electing itself as the leader
       -- of its own trivial cluster
-      r <- use role
+      r <- currentRole
       unless (r == NonMember) $ do
         resetHeartBeatTimer
         resetElectionTimer
@@ -272,7 +269,7 @@ handleEvent ::
   ) =>
   Event entry monitor node result state -> RaftT entry monitor node result state m ()
 handleEvent EventElectionTimeout = do
-  r <- use role
+  r <- currentRole
   member <- isClusterMember
   when (member && r /= Leader) $ do
     when (r == Candidate) $ do
@@ -314,7 +311,7 @@ handleEvent (EventSnapshotPersisted snapshot) = applySnapshot snapshot
 handleEvent (EventLogPersisted t ix) = whenRole Leader $ do
   ourTerm <- use term
   when (t == ourTerm) $ do
-    durableIndex %= max ix
+    leaderState . durableIndex %= max ix
     applyLogEntries
 handleEvent (EventSessionExpired sessId) = whenRole Leader $ do
   ourTerm <- use term
@@ -328,13 +325,13 @@ handleClientRequest ::
   ) =>
   NonEmpty (ClientRequest entry monitor node) -> RaftT entry monitor node result state m ()
 handleClientRequest requests = do
-  mLeaderId <- use currentLeader
+  mLeaderId <- currentLeader
   let respondNotLeader = do
         cv <- currentClusterView
         for_ requests $ \(Request reqId clientId _ _) ->
           Transformer.sendClientResponse clientId (Response reqId mLeaderId (NotLeader cv))
 
-  use role >>= \case
+  currentRole >>= \case
     NonMember -> respondNotLeader
     Candidate -> respondNotLeader
     Follower -> respondNotLeader
@@ -404,7 +401,7 @@ handleAppendEntries (AppendEntries leaderTerm leaderNode prevLogIndex previousLo
   termComparison <- handleTermNumber leaderTerm
   when (termComparison /= LT) (becomeFollower (Just leaderNode))
 
-  ourRole <- use role
+  ourRole <- currentRole
   -- It's quite important for non-followers to append entries
   -- since any node can be thrust into the leader role
   -- due to a leader crash
@@ -518,13 +515,14 @@ handleAppendEntriesResult ::
   RaftT entry monitor node result state m ()
 handleAppendEntriesResult (AppendEntriesResult responderTerm responderNode responderSuccess responderLogIndex responderPrevIndex responderReadOnlySeqNum) = do
   termComp <- handleTermNumber responderTerm
-  ourRole <- use role
+  ourRole <- currentRole
   when (ourRole == Leader && termComp == EQ) $
     if responderSuccess
       then do
         updateMatchIndex responderNode responderLogIndex
 
-        pendingReadRequests
+        leaderState
+          . pendingReadRequests
           . traversed
           -- Only if the responder is responding to a recent-enough 'ReadOnlySequenceNum'
           -- should the responder count in the quorum for a read-only request.
@@ -544,7 +542,9 @@ handleAppendEntriesResult (AppendEntriesResult responderTerm responderNode respo
         -- Note that it's possible for a responder to not be known (we don't have its key
         -- in `followerProgress`) due to in-flight cluster configuration changes. This is why
         -- we have a fallback value (`fromMaybe`)
-        follower <- use (followerProgress . at responderNode) <&> fromMaybe (newFollowerState (succ lastIx))
+        follower <-
+          preuse (leaderState . followerProgress . at responderNode)
+            <&> fromMaybe (newFollowerProgress (succ lastIx)) . join
 
         -- The 'AppendEntries' RPC that led to this response may have been stale.
         -- If this is the case, we should ignore the result
@@ -560,7 +560,7 @@ handleAppendEntriesResult (AppendEntriesResult responderTerm responderNode respo
                       responderPrevIndex
                       (succ responderLogIndex)
                   )
-          followerProgress . at responderNode .= Just (follower & nextIndex .~ backedOff & replicating .~ False)
+          leaderState . followerProgress . at responderNode .= Just (follower & nextIndex .~ backedOff & replicating .~ False)
           when (backedOff < follower ^. nextIndex) $
             sendAppendEntriesTo responderNode
 
@@ -583,7 +583,7 @@ handleTermNumber newTerm = do
 
   when (newTerm > currTerm) $ do
     voteFor Nothing
-    use role >>= \case
+    currentRole >>= \case
       Leader -> becomeFollower Nothing
       Candidate -> becomeFollower Nothing
       Follower -> pure ()
@@ -603,8 +603,8 @@ handleRequestVote (RequestVote candidateTerm candidateNode candidateLastLogIndex
   -- A pre-vote must not change our state (term, vote, or timers)
   ourTerm <- use term
   s <- self
-  r <- use role
-  leader <- use currentLeader
+  r <- currentRole
+  leader <- currentLeader
   heardFromLeaderRecently <- view electionTimer >>= lift . atomically . isRunning
   entries <- use commandLog
   let granted =
@@ -701,7 +701,7 @@ handleRequestVote (RequestVote candidateTerm candidateNode candidateLastLogIndex
                 rvrPreVote = False
               }
         )
-      r <- use role
+      r <- currentRole
       when (r == Follower) resetElectionTimer
 
 handleRequestVoteResult ::
@@ -713,23 +713,25 @@ handleRequestVoteResult ::
   RequestVoteResult node -> RaftT entry monitor node result state m ()
 handleRequestVoteResult (RequestVoteResult voter voterTerm votedForUs True) = do
   _ <- handleTermNumber voterTerm
-  ourRole <- use role
-  when (ourRole == Follower && votedForUs) $ do
-    yesVotes %= Set.insert voter
-    checkPreVotes
+  use roleState >>= \case
+    FR follower | votedForUs -> do
+      let follower' = follower & followerPreVotes %~ Set.insert voter
+      roleState .= FR follower'
+      checkPreVotes (follower' ^. followerPreVotes)
+    _ -> pure ()
 handleRequestVoteResult (RequestVoteResult voter voterTerm votedForUs False) = do
   handleTermNumber voterTerm >>= \case
     LT -> pure () -- Vote request for an old term
     _ -> do
-      ourRole <- use role
-      when (ourRole == Candidate) $
-        if votedForUs
-          then do
-            trace (`VoteGrantedFrom` voter)
-            yesVotes %= Set.insert voter
-            checkElection
-          else
-            trace (`VoteDeniedFrom` voter)
+      use roleState >>= \case
+        CR candidate
+          | votedForUs -> do
+              trace (`VoteGrantedFrom` voter)
+              roleState .= CR (candidate & candidateVotes %~ Set.insert voter)
+              checkElection
+          | otherwise ->
+              trace (`VoteDeniedFrom` voter)
+        _ -> pure ()
 
 handleInstallSnapshot ::
   (MonadMVar m, MonadAsync m, MonadTimer m, Ord node) =>
@@ -763,7 +765,7 @@ handleInstallSnapshotResult ::
   InstallSnapshotResult node -> RaftT entry monitor node result state m ()
 handleInstallSnapshotResult (InstallSnapshotResult responderTerm responderNode (SnapshotMetadata lastIncludedIndex _)) = do
   termComp <- handleTermNumber responderTerm
-  ourRole <- use role
+  ourRole <- currentRole
   when (ourRole == Leader && termComp == EQ) $ do
     updateMatchIndex responderNode lastIncludedIndex
     -- The only reason to send an 'InstallSnapshot' RPC
@@ -782,11 +784,11 @@ handleClusterMembershipRequest request = do
   let (requester, resultCtor) = case request of
         ClusterMembershipJoinRequest r -> (r, ClusterMembershipJoinResult)
         ClusterMembershipLeaveRequest r -> (r, ClusterMembershipLeaveResult)
-  use role >>= \case
+  currentRole >>= \case
     NonMember -> self >>= \s -> Transformer.sendRPCResult requester (CMR (resultCtor (Left (ClusterMembershipNoKnownLeader s))))
     Candidate -> self >>= \s -> Transformer.sendRPCResult requester (CMR (resultCtor (Left (ClusterMembershipNoKnownLeader s))))
     Follower ->
-      use currentLeader >>= \case
+      currentLeader >>= \case
         Nothing -> do
           s <- self
           Transformer.sendRPCResult requester (CMR (resultCtor (Left (ClusterMembershipNoKnownLeader s))))
@@ -854,22 +856,22 @@ handleAdminRequest (Request reqId adminId _lowestOutstandingSeqNum (RegisterSess
   --       Currently, admins do not have non-idempotent request types,
   --       so it doesn't have the same mechanism that clients do
   cv <- currentClusterView
-  mLeader <- use currentLeader
+  mLeader <- currentLeader
   Transformer.sendAdminResponse adminId (Response reqId mLeader (SessionRegistered (SessionId hi lo) cv))
 handleAdminRequest (Request reqId adminId _lowestOutstandingSeqNum Heartbeat) = do
-  mLeader <- use currentLeader
+  mLeader <- currentLeader
   clusterView <- currentClusterView
   Transformer.sendAdminResponse adminId (Response reqId mLeader (HeartbeatEcho clusterView))
 handleAdminRequest req@(Request reqId adminId _lowestOutstandingSeqNum (RequestPayload command)) = do
   trace (`AdminRequestReceived` req)
-  mLeaderId <- use currentLeader
+  mLeaderId <- currentLeader
   cv <- currentClusterView
   case command of
     ShutDown -> do
       view exitLock >>= lift . atomically . void . (`tryPutTMVar` ())
       Transformer.sendAdminResponse adminId (Response reqId mLeaderId (ResponsePayload Admin.ShutdownInitiated))
     GetClusterConfiguration ->
-      use role >>= \case
+      currentRole >>= \case
         Leader ->
           use clusterConfiguration >>= \conf ->
             Transformer.sendAdminResponse
