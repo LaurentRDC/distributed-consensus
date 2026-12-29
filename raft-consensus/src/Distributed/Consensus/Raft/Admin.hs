@@ -58,14 +58,15 @@
 -- Right (ClusterConfigurationIs (Simple (fromList ["n1"])))
 --
 -- In practice, a session should be kept open as long as possible. Here's an example of
--- sending two commands in the same session; 'JoinInitiated' only means that
--- the change was started, so we ask for the cluster configuration afterwards to
--- see the result:
+-- adding a node, @"n2"@, to the cluster, using two commands in the same session.
+-- 'JoinCluster' is sent to the node which is joining, and its argument is a node
+-- of the cluster to be joined. 'JoinInitiated' only means that the change was
+-- started, so we ask for the cluster configuration afterwards to see the result:
 --
 -- >>> :{
 -- Admin.withSession "n1" ("n1" :| []) impl $ \session -> do
---   let run command = Admin.withRequest session command $ \req -> Admin.sendRequest req 1000000 Nothing
---   (,) <$> run (JoinCluster "n2") <*> run GetClusterConfiguration
+--   let run target command = Admin.withRequest session command $ \req -> Admin.sendRequest req 1000000 target
+--   (,) <$> run (Just "n2") (JoinCluster "n1") <*> run Nothing GetClusterConfiguration
 -- :}
 -- (Right JoinInitiated,Right (ClusterConfigurationIs (Simple (fromList ["n1","n2"]))))
 module Distributed.Consensus.Raft.Admin
@@ -163,11 +164,11 @@ import Distributed.Consensus.Raft.Timer (Microseconds)
 --       RegisterSession _ -> pure (SessionRegistered (SessionId 0 1) view)
 --       Heartbeat -> pure (HeartbeatEcho view)
 --       RequestPayload command -> ResponsePayload <$> case command of
---         JoinCluster new -> JoinInitiated <$ modifyIORef' members (Set.insert new)
+--         JoinCluster _ -> JoinInitiated <$ modifyIORef' members (Set.insert node)
 --         LeaveCluster -> LeaveInitiated <$ modifyIORef' members (Set.delete node)
 --         GetClusterConfiguration -> ClusterConfigurationIs . Simple <$> readIORef members
 --         ShutDown -> pure ShutdownInitiated
---     send node req = reply node req >>= writeChan inbox . Response (requestId req) (Just node)
+--     send node req = reply node req >>= writeChan inbox . Response (requestId req) (Just "n1")
 --     recv = readChan inbox
 -- :}
 
