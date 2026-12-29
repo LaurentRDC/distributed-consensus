@@ -17,6 +17,7 @@ module Control.Distributed.STM
     newDVar,
     writeDVar,
     readDVar,
+    readDVars,
     modifyDVar,
 
     -- * Control
@@ -42,6 +43,7 @@ import Control.Distributed.STM.Internal
     Write (..),
     WriteError (..),
     emptyStore,
+    newest,
     txEngine,
     txMonitor,
     writePayload,
@@ -60,6 +62,7 @@ import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, listToMaybe)
+import Data.Set (Set)
 import qualified Data.Set as Set
 import Distributed.Consensus.Raft
   ( ClusterState (..),
@@ -79,7 +82,8 @@ data Cluster = Cluster
   { clusterCall :: TxCommand -> Process TxResult,
     clusterAwait :: DVarUpdates -> Process TxResult,
     clusterSession :: SessionId,
-    clusterNextLocalId :: STM.TVar Word64
+    clusterNextLocalId :: STM.TVar Word64,
+    clusterCache :: STM.TVar (Map DVarId Cell)
   }
 
 -- | Type synonym for a function which can run a 'DSTM' action.
@@ -188,19 +192,20 @@ cluster leader = do
           Left (ExpiredSession _) -> liftIO $ throwIO $ userError "Unexpected Expired session response"
           Right x -> pure x
 
-  Cluster callClient await sess <$> liftIO (STM.newTVarIO 0)
+  Cluster callClient await sess <$> liftIO (STM.newTVarIO 0) <*> liftIO (STM.newTVarIO mempty)
 
 data TxLog = TxLog
   { txReads :: Map DVarId Cell,
-    txWrites :: Map DVarId Write
+    txWrites :: Map DVarId Write,
+    txCached :: Bool -- if True, then the transaction needs to be validated despite only having reads
   }
 
 data Signal
   = -- | Read set
     Retry (Map DVarId Version)
   | Failure SomeException
-  | -- | A read is out-of-date
-    Stale
+  | -- | A read is out-of-date; these are the current values
+    Stale (Map DVarId Cell)
   deriving (Show)
 
 instance Exception Signal
@@ -215,25 +220,31 @@ newtype InternalError = InternalError String
 
 instance Exception InternalError
 
-fetch :: Cluster -> Map DVarId Version -> DVarId -> Process (Maybe Cell)
-fetch cs readSet did =
-  clusterCall cs (Fetch readSet did) >>= \case
-    Values cells -> pure $ Map.lookup did cells
-    Conflict {} -> pure Nothing
-    Rejected errs -> rejected errs
-    Committed -> liftIO $ throwIO $ Failure (SomeException $ InternalError "Unexpected 'Committed' response")
+remember :: Cluster -> Map DVarId Cell -> Process ()
+remember cs = liftIO . STM.atomically . STM.modifyTVar' (clusterCache cs) . newest
 
-commit :: Cluster -> Map DVarId Version -> Map DVarId Write -> Process Bool
+refresh :: Cluster -> Map DVarId (Maybe Cell) -> Process (Map DVarId Cell)
+refresh cs conflicts = let cells = Map.mapMaybe id conflicts in cells <$ remember cs cells
+
+fetch :: Cluster -> Map DVarId Version -> Set DVarId -> Process (Either (Map DVarId Cell) (Map DVarId Cell))
+fetch cs readSet dids =
+  clusterCall cs (Fetch readSet dids) >>= \case
+    Values cells -> Right cells <$ remember cs cells
+    Conflict conflicts -> Left <$> refresh cs conflicts
+    Rejected errs -> rejected errs
+    Committed {} -> liftIO $ throwIO $ Failure (SomeException $ InternalError "Unexpected 'Committed' response")
+
+commit :: Cluster -> Map DVarId Version -> Map DVarId Write -> Process (Maybe (Map DVarId Cell))
 commit cs readSet writeSet =
   clusterCall cs (Commit readSet writeSet) >>= \case
-    Committed -> pure True
-    Conflict {} -> pure False
+    Committed version -> Nothing <$ remember cs (Map.map (Cell version . writePayload) writeSet)
+    Conflict conflicts -> Just <$> refresh cs conflicts
     Rejected errs -> rejected errs
     Values {} -> liftIO $ throwIO $ Failure (SomeException $ InternalError "Unexpected 'Values' response")
 
-rejected :: [(DVarId, WriteError)] -> Process a
-rejected errs = liftIO $ throwIO $ Failure $ SomeException $ case errs of
-  (_did, NoSuchDVar) : _ -> InternalError "No such DVar"
+rejected :: Map DVarId WriteError -> Process a
+rejected errs = liftIO $ throwIO $ Failure $ SomeException $ case Map.elems errs of
+  NoSuchDVar : _ -> InternalError "No such DVar"
   _ -> InternalError "Rejected"
 
 newtype DSTM a
@@ -258,23 +269,28 @@ runAtomically cs (DSTM body) = attempt mempty
         runReaderT
           ( runStateT
               (runExceptT body)
-              (TxLog {txReads = rs, txWrites = mempty})
+              (TxLog {txReads = rs, txWrites = mempty, txCached = False})
           )
           cs
       case r of
         Left (Failure exc) -> liftIO $ throwIO exc
-        Left Stale -> attempt mempty
+        Left (Stale fresh) -> attempt (Map.union fresh (txReads tx))
         Left (Retry readSet) -> do
           cs.clusterAwait (AnyOf readSet) >>= \case
-            Values newReads -> attempt newReads
+            Values newReads -> remember cs newReads >> attempt newReads
             _ -> liftIO $ throwIO $ userError "Unexpected non-Values response"
         Right a
-          | Map.null (txWrites tx) -> pure a
-          | otherwise -> do
-              committed <- commit cs (Map.map cVersion (txReads tx)) (txWrites tx)
-              if committed
-                then pure a
-                else attempt mempty -- TODO: we could be more specific about retrying
+          | Map.null (txWrites tx) ->
+              if txCached tx
+                then
+                  fetch cs (Map.map cVersion (txReads tx)) mempty >>= \case
+                    Left fresh -> attempt (Map.union fresh (txReads tx))
+                    Right _ -> pure a
+                else pure a
+          | otherwise ->
+              commit cs (Map.map cVersion (txReads tx)) (txWrites tx) >>= \case
+                Nothing -> pure a
+                Just fresh -> attempt (Map.union fresh (txReads tx))
 
 newtype DVar a = DVar DVarId
   deriving (Show, Generic)
@@ -299,17 +315,39 @@ writeDVar (DVar tid) x = modify' $ \tx -> tx {txWrites = Map.alter put tid (txWr
     put (Just (Create {})) = Just (Create bytes)
     put _ = Just (Update bytes)
 
+load :: Set DVarId -> DSTM ()
+load tids = do
+  cs <- ask
+  tx <- get
+  cache <- liftProcess $ liftIO $ STM.readTVarIO (clusterCache cs)
+  let missing = tids Set.\\ (Map.keysSet (txReads tx) <> Map.keysSet (txWrites tx))
+      hits = Map.restrictKeys cache missing
+      absent = missing Set.\\ Map.keysSet hits
+      reads' = Map.union (txReads tx) hits
+  unless (Map.null hits) $ modify' $ \t -> t {txReads = reads', txCached = True}
+  unless (Set.null absent) $
+    liftProcess (fetch cs (Map.map cVersion reads') absent)
+      >>= \case
+        Left fresh -> throwError (Stale fresh)
+        -- A successful fetch also validates all previous reads
+        Right cells -> modify' $ \t -> t {txReads = Map.union cells (txReads t), txCached = False}
+
+-- | Read multiple DVars. Prefer this to multiple 'readDVar' when the DVars are
+-- known in advance, as this requires fewer round trips to the cluster.
+readDVars :: (Binary a) => [DVar a] -> DSTM [a]
+readDVars vs = load (Set.fromList [tid | DVar tid <- vs]) >> traverse readDVar vs
+
+-- | Read the value of a 'DVar'.
+--
+-- If you're going to read multiple 'DVar's, prefer 'readDVars', which is far more efficient.
 readDVar :: (Binary a) => DVar a -> DSTM a
 readDVar (DVar tid) = do
+  load (Set.singleton tid)
   tx <- get
   bytes <- case (Map.lookup tid (txWrites tx), Map.lookup tid (txReads tx)) of
     (Just w, _) -> pure (writePayload w)
     (_, Just cell) -> pure cell.cValue
-    _ -> do
-      cs <- ask
-      liftProcess (fetch cs (Map.map cVersion (txReads tx)) tid) >>= \case
-        Just cell -> cell.cValue <$ modify' (\t -> t {txReads = Map.insert tid cell (txReads t)})
-        Nothing -> throwError Stale
+    _ -> throwError (Failure (SomeException (InternalError "DVar was not loaded")))
 
   either
     (\(_, _, errmsg) -> throwError (Failure (SomeException (BadDecode errmsg))))

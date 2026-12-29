@@ -1,3 +1,4 @@
+{-# LANGUAGE NumericUnderscores #-}
 {-# LANGUAGE RankNTypes #-}
 
 {- HLINT ignore "Use head" -}
@@ -104,7 +105,7 @@ blockNodes nb ns = do
   forM_ blocked $ \n ->
     start n $ Job $ \datomically _ -> datomically $ readDVar flag >>= \x -> unless (x == 1) retry
   -- Give the nodes time to block
-  threadDelay 200000
+  threadDelay 200_000
   pure $ do
     start first $ Job $ \datomically _ -> datomically $ writeDVar flag 1
     mapM_ (takeMVar . done) (first : blocked)
@@ -135,7 +136,7 @@ startCluster numNodes = do
       $ runProcess localNode
       $ withDSTMOpts
         ephemeralPersistence
-        (\conf -> conf {heartBeatTimeout = 100, maxLogLength = Nothing})
+        (\conf -> conf {heartBeatTimeout = 100_000, maxLogLength = Nothing})
         [nodeId j | j <- [0 .. numNodes - 1], j /= ix]
       $ \datomically -> do
         accounts <-

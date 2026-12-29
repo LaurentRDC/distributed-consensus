@@ -61,7 +61,7 @@ benchmark dstm-bench
   type:             exitcode-stdio-1.0
   hs-source-dirs:   bench
   main-is:          Main.hs
-  ghc-options:      -rtsopts -threaded -with-rtsopts=-N
+  ghc-options:      -rtsopts -threaded -with-rtsopts=-N4
   build-depends:    async
                   , base
                   , containers
