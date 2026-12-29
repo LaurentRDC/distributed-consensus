@@ -16,6 +16,11 @@ EOF
 }
 
 n=5
+# The script isn't at the root of the repo, but
+# directories such as .dstm are at the root of the repo,
+# so we need to detect it
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+repo_root="$(git -C "$script_dir" rev-parse --show-toplevel)"
 
 while (($# > 0)); do
     case "$1" in
@@ -48,6 +53,7 @@ pids=()
 cleanup() {
     echo "Stopping servers..."
     kill "${pids[@]}" 2> /dev/null || true
+    rm -rf "$repo_root/.dstm"
     wait
 }
 trap cleanup INT TERM EXIT

@@ -12,6 +12,9 @@ module Control.Distributed.STM
     withDSTM,
     withDSTMOpts,
 
+    -- ** Configuration
+    DSTMOpts (..),
+
     -- * DVars
     DVar,
     newDVar,
@@ -57,6 +60,7 @@ import Data.Binary (Binary, Word64)
 import qualified Data.Binary as Binary
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BSL
+import Data.Char (isAsciiLower, isDigit, ord)
 import Data.Functor ((<&>))
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict (Map)
@@ -71,12 +75,16 @@ import Distributed.Consensus.Raft
     Persistence,
     SessionError (..),
     SessionId,
-    ephemeralPersistence,
     nullTracer,
     runRaftServer,
     simpleConfig,
   )
+import qualified Distributed.Consensus.Raft.WAL as WAL
 import GHC.Generics (Generic)
+import System.Directory.OsPath (XdgDirectory (XdgData), getXdgDirectory)
+import System.OsPath (OsPath, (</>))
+import qualified System.OsPath as OsPath
+import Text.Printf (printf)
 
 data Cluster = Cluster
   { clusterCall :: TxCommand -> Process TxResult,
@@ -89,6 +97,17 @@ data Cluster = Cluster
 -- | Type synonym for a function which can run a 'DSTM' action.
 type Atomically = forall a. DSTM a -> Process a
 
+data DSTMOpts = DSTMOpts
+  { walDirectory :: !OsPath,
+    localConfig :: Config NodeId -> Config NodeId
+  }
+
+defaultDSTMOpts :: Process DSTMOpts
+defaultDSTMOpts = do
+  DSTMOpts
+    <$> liftIO (getXdgDirectory XdgData (OsPath.unsafeEncodeUtf "dstm"))
+    <*> pure id
+
 -- | Spawn all of the services needed to form a distributed STM cluster.
 --
 -- @
@@ -97,47 +116,54 @@ type Atomically = forall a. DSTM a -> Process a
 --     atomically $ 'modifyDVar' counter succ
 -- @
 --
--- 'withDSTM' will use sensible defaults for the underlying Raft cluster,
--- while disabling fault-tolerance. If you need to enable fault-tolerance,
--- or tune performance characteristics, see 'withDSTMOpts'
+-- 'withDSTM' will use sensible defaults for the underlying Raft cluster
+-- If you need to tune performance characteristics, or decide where the persisted
+-- data should be stored, see 'withDSTMOpts'
 withDSTM ::
   [NodeId] ->
   (Atomically -> Process r) ->
   Process r
-withDSTM =
-  withDSTMOpts
-    -- TODO: ephemeralPersistence only makes sense if
-    -- the 'NodeId' changed on restart, which it does not.
-    --
-    -- Before this is turned into a package, ephemeralPersistence
-    -- must be swapped for something else.
-    ephemeralPersistence
-    id
+withDSTM peers body = do
+  opts <- defaultDSTMOpts
+  withDSTMOpts opts peers body
 
 withDSTMOpts ::
-  Persistence TxCommand NodeId TxResult Store Process ->
-  (Config NodeId -> Config NodeId) ->
+  DSTMOpts ->
   [NodeId] ->
   (Atomically -> Process r) ->
   Process r
-withDSTMOpts persist localConfig peers body = do
-  spawnLocal (serverProcess persist localConfig peers) >>= link
+withDSTMOpts opts peers body = do
   nid <- getSelfNode
-  cs <- cluster (fromMaybe nid $ listToMaybe peers)
-  body (runAtomically cs)
+  WAL.withPersistence
+    (walDirectory opts </> encodeNodeId nid)
+    WAL.binaryWALCodec
+    WAL.binaryWALCodec
+    $ \persist -> do
+      spawnLocal (serverProcess persist opts peers) >>= link
+      cs <- cluster (fromMaybe nid $ listToMaybe peers)
+      body (runAtomically cs)
+  where
+    encodeNodeId :: NodeId -> OsPath
+    encodeNodeId = OsPath.unsafeEncodeUtf . concatMap escape . show
+      where
+        escape c
+          -- Note that uppercase characters are escaped because some filesystems (e.g. MacOS's)
+          -- are case-insensitive
+          | isAsciiLower c || isDigit c || c `elem` ".-" = [c]
+          | otherwise = printf "%%%02x" (ord c)
 
 serverProcess ::
   Persistence TxCommand NodeId TxResult Store Process ->
-  (Config NodeId -> Config NodeId) ->
+  DSTMOpts ->
   [NodeId] ->
   Process ()
-serverProcess persist localConfig peers = do
+serverProcess persist opts peers = do
   let clusterState = InCluster (Set.fromList peers)
   network <- Process.networking
   nid <- getSelfNode
   conf <- simpleConfig nid
   runRaftServer
-    (localConfig conf)
+    (localConfig opts conf)
     clusterState
     emptyStore
     ( Implementation

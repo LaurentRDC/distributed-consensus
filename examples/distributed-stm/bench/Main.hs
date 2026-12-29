@@ -11,16 +11,20 @@ import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, readMVar, takeMVar)
 import Control.Concurrent.STM (atomically, modifyTVar, newTVarIO)
 import Control.Distributed.Process (NodeId (..), Process)
 import Control.Distributed.Process.Node (closeLocalNode, initRemoteTable, newLocalNode, runProcess)
-import Control.Distributed.STM (Atomically, DVar, modifyDVar, newDVar, readDVar, retry, withDSTMOpts, writeDVar)
+import Control.Distributed.STM (Atomically, DSTMOpts (..), DVar, modifyDVar, newDVar, readDVar, retry, withDSTMOpts, writeDVar)
 import Control.Exception (throwIO)
 import Control.Monad (forM, forM_, forever, replicateM, unless)
 import Control.Monad.IO.Class (liftIO)
 import Data.IntMap.Strict (IntMap)
 import qualified Data.IntMap.Strict as IntMap
-import Distributed.Consensus.Raft (Config (heartBeatTimeout, maxLogLength), ephemeralPersistence)
+import Distributed.Consensus.Raft (Config (heartBeatTimeout, maxLogLength))
+import GHC.Clock (getMonotonicTimeNSec)
 import Network.Transport (Transport, closeTransport)
 import Network.Transport.TCP (createTransport, defaultTCPAddr, defaultTCPParameters)
 import Network.Transport.TCP.Internal (encodeEndPointAddress)
+import System.Directory.OsPath (getTemporaryDirectory)
+import System.OsPath ((</>))
+import qualified System.OsPath as OsPath
 import System.Random.Stateful (randomRIO)
 import Test.Tasty (localOption, withResource)
 import Test.Tasty.Bench (RelStDev (..), TimeMode (WallTime), bench, bgroup, defaultMain, nfIO)
@@ -123,6 +127,9 @@ tokenRing ns = do
 
 startCluster :: Int -> IO (Transport, [Node])
 startCluster numNodes = do
+  now <- getMonotonicTimeNSec
+  tmpdir <- getTemporaryDirectory
+  let waldir = tmpdir </> OsPath.unsafeEncodeUtf (show now) -- time injects randomness
   transport <- either throwIO pure =<< createTransport (defaultTCPAddr "127.0.0.1" "4100") defaultTCPParameters
 
   accountsVar <- newEmptyMVar
@@ -135,8 +142,10 @@ startCluster numNodes = do
     tid <- async
       $ runProcess localNode
       $ withDSTMOpts
-        ephemeralPersistence
-        (\conf -> conf {heartBeatTimeout = 100_000, maxLogLength = Nothing})
+        ( DSTMOpts
+            waldir
+            (\conf -> conf {heartBeatTimeout = 100_000, maxLogLength = Nothing})
+        )
         [nodeId j | j <- [0 .. numNodes - 1], j /= ix]
       $ \datomically -> do
         accounts <-

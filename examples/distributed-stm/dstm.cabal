@@ -32,11 +32,14 @@ library
                     , binary
                     , bytestring
                     , containers
+                    , directory >=1.3.8.0 && <1.4
                     , distributed-process ^>=0.7
+                    , filepath
                     , mtl
                     , stm
                     , raft-consensus
                     , raft-consensus-distributed-process
+                    , raft-consensus-wal
     hs-source-dirs:   library
     default-language: Haskell2010
 
@@ -46,8 +49,10 @@ executable dstm-bank
     main-is:          Main.hs
     build-depends:    base >= 4.18 && <4.23
                     , containers
+                    , directory
                     , distributed-process ^>=0.7
                     , dstm
+                    , filepath
                     , network
                     , network-transport-tcp
                     , optparse-applicative ^>=0.19
@@ -65,8 +70,10 @@ benchmark dstm-bench
   build-depends:    async
                   , base
                   , containers
+                  , directory
                   , distributed-process ^>=0.7
                   , dstm
+                  , filepath
                   , network-transport
                   , network-transport-tcp
                   , raft-consensus
