@@ -1,5 +1,3 @@
-{-# LANGUAGE NumericUnderscores #-}
-
 module Main (main) where
 
 import Control.Applicative ((<**>))
@@ -11,7 +9,7 @@ import Data.List.NonEmpty (NonEmpty ((:|)))
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Void (absurd)
-import Distributed.Consensus.Raft (ClusterState (..), Config (..), Implementation (..), runRaftServer)
+import Distributed.Consensus.Raft (ClusterState (..), Config (..), Implementation (..), runRaftServer, simpleConfig)
 import Distributed.Consensus.Raft.WAL (binaryWALCodec, withPersistence)
 import Gateway (runGateway)
 import Network.Socket (HostName)
@@ -38,7 +36,6 @@ import Options.Applicative
 import qualified Register
 import System.IO (BufferMode (LineBuffering), hSetBuffering, stderr, stdout)
 import System.OsPath (unsafeEncodeUtf)
-import System.Random.Stateful (randomIO)
 
 data RuntimeOpts = RuntimeOpts
   { host :: HostName,
@@ -75,7 +72,6 @@ main = do
   opts <- execParser parseRuntimeOpts
   t <- either throwIO pure =<< createTransport (defaultTCPAddr (host opts) (port opts)) defaultTCPParameters
   node <- newLocalNode t initRemoteTable
-  seed <- randomIO
 
   let peerIds = [NodeId (encodeEndPointAddress h p 0) | (h, p) <- peers opts]
 
@@ -83,14 +79,11 @@ main = do
     network <- Process.networking
     nid <- getSelfNode
     _ <- spawnLocal $ runGateway node (nid :| peerIds) (gatewayPort opts)
+    config <- simpleConfig nid
     withPersistence (unsafeEncodeUtf (dataDir opts)) binaryWALCodec binaryWALCodec $ \persist ->
       runRaftServer
-        ( Config
-            { nodeId = nid,
-              electionTimeoutRange = (150_000, 300_000),
-              heartBeatTimeout = 50_000,
-              randomSeed = seed,
-              -- TODO: configurable I guess
+        ( config
+            { -- TODO: configurable I guess
               maxLogLength = Just 10
             }
         )

@@ -18,14 +18,15 @@ import Control.Concurrent.Class.MonadMVar (MVar, newEmptyMVar, putMVar, readMVar
 import Control.Concurrent.Class.MonadSTM (MonadSTM, TQueue, TVar, atomically, flushTQueue, modifyTVar', newTQueueIO, newTVarIO, readTQueue, readTVar, readTVarIO, retry, writeTQueue, writeTVar)
 import qualified Control.Concurrent.Linearizable as Linearizable
 import Control.Exception (Exception)
-import Control.Monad (replicateM, unless, void)
-import Control.Monad.Class.MonadAsync (async, asyncThreadId, concurrently_, forConcurrently_, race_, wait, waitCatch, withAsync)
+import Control.Monad (replicateM, replicateM_, unless, void)
+import Control.Monad.Class.MonadAsync (async, asyncThreadId, concurrently_, forConcurrently_, link, race_, wait, waitCatch, withAsync)
 import Control.Monad.Class.MonadFork (ThreadId, throwTo)
 import Control.Monad.Class.MonadTest (exploreRaces)
 import Control.Monad.Class.MonadTime (getMonotonicTimeNSec)
 import Control.Monad.Class.MonadTimer (threadDelay, timeout)
 import Control.Monad.IOSim (ExplorationOptions, IOSim, ScheduleControl (ControlDefault), controlSimTrace, exploreSimTrace, runSimTrace, traceM)
 import Control.Retry (constantDelay)
+import Data.Foldable (for_)
 import Data.Functor ((<&>))
 import Data.IntMap (IntMap)
 import qualified Data.IntMap.Strict as IntMap
@@ -38,12 +39,12 @@ import Data.Maybe (fromJust)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import qualified Data.Text.Lazy as Text
-import Data.Void (Void, absurd)
 import Data.Word (Word64)
 import qualified Debug.Trace as Debug
 import Distributed.Consensus.Raft
   ( ClusterConfiguration (..),
     ClusterState,
+    ClusterView (..),
     Config (..),
     Implementation (..),
     LogEntry,
@@ -70,13 +71,7 @@ import Distributed.Consensus.Raft.Admin
     Microseconds,
   )
 import qualified Distributed.Consensus.Raft.Admin as Admin
-import Distributed.Consensus.Raft.Client
-  ( ClientImplementation (..),
-    ClientRequest,
-    ClientResponse,
-    ClientSession,
-    sendClientRequest,
-  )
+import Distributed.Consensus.Raft.Client (ClientImplementation (..), ClientOperation (..), ClientRequest, ClientRequestId, ClientResponse, ClientSession, Request (..), RequestPayload (..), Response (..), ResponsePayload (..), sendClientRequest)
 import qualified Distributed.Consensus.Raft.Client as Client
 import System.Random (RandomGen, mkStdGen64, randomR, uniformR)
 import System.Random.Stateful (runStateGen, uniformDoublePositive01M)
@@ -86,7 +81,7 @@ import Test.Distributed.Consensus.Raft.Properties (FaultInjection (..), allPrope
 import Test.Distributed.Consensus.Raft.Scenario (checkScenario)
 import qualified Test.Distributed.Consensus.Raft.Session as Session
 import qualified Test.Distributed.Consensus.Raft.Snapshot as Snapshot
-import Test.StateMachine (Command, Node (Node), Result, State, randomCommands, step)
+import Test.StateMachine (Command, Key (..), Node (Node), Result, State, Watch (..), randomCommands, step, watch, watchFires)
 import Test.Tasty (TestTree, localOption, testGroup)
 import Test.Tasty.QuickCheck
   ( Arbitrary (arbitrary),
@@ -166,7 +161,7 @@ propClusterWith printTrace scheduling faultInjection =
 
             check =
               checkScenario
-                (allProperties @Command @Node @Result @State faultInjection)
+                (allProperties @Command @Node @Result @State watchFires faultInjection)
                 -- we accumulate client events in reverse order for performance reasons
                 (flip (:))
                 []
@@ -215,7 +210,7 @@ propEndurance printTrace seconds = ioProperty $ do
     forAllBlind (genEnduranceInputs config (1_000_000_000 * fromIntegral seconds)) $ \scenarioInputs ->
       counterexample (Text.unpack $ pShow scenarioInputs) $
         checkScenario
-          (allProperties @Command @Node @Result @State FaultInjection)
+          (allProperties @Command @Node @Result @State watchFires FaultInjection)
           summarizeRequest
           (EnduranceRunSummary 0 0 0)
           (\summary -> label (show summary) True)
@@ -391,24 +386,43 @@ runScenario debug faultInjection raceOrNot scenarioInputs =
     runClients ::
       Harness s ->
       IOSim s ()
-    runClients harness =
+    runClients harness = do
+      clientsFinished <- newTVarIO 0
       forConcurrently_ (IntMap.toList harness.hClients) $ \(clientNode, clientImplementation) ->
-        Client.withSession (fromIntegral clientNode) (contactNodes harness) clientImplementation $ \runClientAction ->
-          runClient
-            (fromIntegral clientNode)
-            runClientAction
-            -- In principle, there is no upper bound on how long a
-            -- client can wait to receive a message. I'm putting a generous
-            -- bound here because I have seen situations where the client never
-            -- receives a reply (due to a bug)
-            (clientRequestTimeout scenarioInputs)
-            (clientCommands (clientNode - minClientNode))
+        Client.withSession (fromIntegral clientNode) (contactNodes harness) clientImplementation $ \runClientAction -> do
+          let runCommands =
+                runClient
+                  (fromIntegral clientNode)
+                  runClientAction
+                  -- In principle, there is no upper bound on how long a
+                  -- client can wait to receive a message. I'm putting a generous
+                  -- bound here because I have seen situations where the client never
+                  -- receives a reply (due to a bug)
+                  (clientRequestTimeout scenarioInputs)
+                  (clientCommands (clientNode - minClientNode))
+          withAsync (runMonitors runClientAction) $ \monitors -> do
+            link monitors
+            runCommands
+            -- Monitors must outlive the commands of all clients
+            atomically $ modifyTVar' clientsFinished (+ 1)
+            atomically $ readTVar clientsFinished >>= \n -> unless (n == IntMap.size harness.hClients) retry
+            threadDelay (fromIntegral scenarioInputs.electionTimeoutUpperBound)
       where
+        runMonitors session =
+          forConcurrently_ [w | key <- [A, B, C], w <- [NextWriteTo key, KeyEquals key 1]] $ \w ->
+            replicateM_ 3 $ do
+              threadDelay (fromIntegral clientRetryTick)
+              Client.awaitMonitor session w >>= \case
+                Right _ -> pure ()
+                -- With faults, the history may not reach back far enough
+                Left MonitorFailed | FaultInjection <- faultInjection -> pure ()
+                Left err -> fail (show err)
+
         minClientNode = IntSet.findMin $ IntMap.keysSet harness.hClients
 
         runClient ::
           Node ->
-          ClientSession Command Void Node Result (IOSim s) ->
+          ClientSession Command Watch Node Result (IOSim s) ->
           -- \| Single request timeout
           Microseconds ->
           [Command] ->
@@ -448,6 +462,7 @@ runScenario debug faultInjection raceOrNot scenarioInputs =
                         (Left NoKnownLeader) | n > 1 -> attemptsLeft (n - 1)
                         (Left NoKnownLeader) -> giveUp "No cluster leader known"
                         Left (ExpiredSession _) -> fail "Expired session"
+                        Left MonitorFailed -> fail "Only returned for monitors"
                         (Right result) -> pure (Just result)
 
                     giveUp why =
@@ -481,6 +496,9 @@ data ScenarioInputs
     numInitialClusterNodes :: Int,
     numInitialLoneNodes :: Int,
     numClientNodes :: Int,
+    clientHeartbeat :: Microseconds,
+    historyLength :: Int,
+    snapshotLength :: Int,
     loneNodesWait :: [(Microseconds, Microseconds)],
     -- | Zero-indexed commands per client node.
     commands :: ClientWorkload
@@ -523,6 +541,11 @@ genScenarioInputs faultInjection = do
           <*> chooseBoundedIntegral (etoub, 3 * etoub)
       )
 
+  clientHb <- chooseBoundedIntegral (hb, 20 * hb)
+  (history, snapshot) <- case faultInjection of
+    FaultInjection -> (,) <$> elements [20, 1000] <*> elements [5, 1000]
+    NoFaultInjection -> pure (1000, 5)
+
   cmds <- replicateM numClients $ flip vectorOf (arbitrary @Command) =<< chooseBoundedIntegral (1, 50)
   pure $
     ScenarioInputs
@@ -536,6 +559,9 @@ genScenarioInputs faultInjection = do
         numInitialClusterNodes = clusterSize,
         numInitialLoneNodes = numLoneNodes,
         numClientNodes = numClients,
+        clientHeartbeat = clientHb,
+        historyLength = history,
+        snapshotLength = snapshot,
         loneNodesWait = loneWaits,
         commands =
           FixedCommands
@@ -567,6 +593,9 @@ genEnduranceInputs config end = do
         numInitialClusterNodes = clusterSize,
         numInitialLoneNodes = 0,
         numClientNodes = numClients,
+        clientHeartbeat = 10 * config.heartBeatTimeout,
+        historyLength = 1000,
+        snapshotLength = 5,
         loneNodesWait = [],
         commands = CommandsUntil commandSeed end
       }
@@ -578,8 +607,9 @@ instance Exception TestFault
 data Server s
   = Server
   { sConfig :: Config Node,
-    sSpec :: Implementation Command Void Node Result State (IOSim s),
-    sFaultInjector :: TVar (IOSim s) (Maybe (ThreadId (IOSim s))) -> IOSim s ()
+    sSpec :: Implementation Command Watch Node Result State (IOSim s),
+    sFaultInjector :: TVar (IOSim s) (Maybe (ThreadId (IOSim s))) -> IOSim s (),
+    sOnCrash :: IOSim s ()
   }
 
 runServerWithFaults :: Server s -> ClusterState Node -> IOSim s ()
@@ -605,6 +635,7 @@ runServerWithFaults server clusterState = do
       case r of
         Left _ -> do
           server.sSpec.tracer (Crashed server.sConfig.nodeId)
+          server.sOnCrash
           threadDelay $ fromIntegral clientRetryTick -- simulate a restart
           supervisor tidVar workload
         Right () -> pure ()
@@ -697,7 +728,7 @@ data NetworkFabric s
   = NetworkFabric
   { rpcMailbox :: Mailbox s (RPC Command Node Result State),
     rpcResultsMailbox :: Mailbox s (RPCResult Node Result),
-    requestsMailbox :: Mailbox s (ClientRequest Command Void Node),
+    requestsMailbox :: Mailbox s (ClientRequest Command Watch Node),
     responsesMailbox :: Mailbox s (ClientResponse Node Result),
     adminMailbox :: Mailbox s (AdminRequest Node),
     adminResponsesMailbox :: Mailbox s (AdminResponse Node),
@@ -708,7 +739,9 @@ data NetworkFabric s
     -- Map.fromList [A, Set.fromList [B]] means A can't send messages
     -- to B, but B  can send messages to A. Not clear if this is representative
     -- of something that is possible, but it comes for free.
-    topologyConstraints :: TopologyConstraints s
+    topologyConstraints :: TopologyConstraints s,
+    -- | The client and server of each monitor request
+    monitorRequests :: TVar (IOSim s) (Map ClientRequestId (Node, Node))
   }
 
 data Environment s
@@ -732,6 +765,7 @@ newEnvironment nodes =
             <*> newMailbox
             <*> newMailbox
             <*> newTVarIO mempty -- no contraints at first
+            <*> newTVarIO mempty
         )
     <*> newPersistence mempty
     <*> newPersistence mempty
@@ -746,8 +780,8 @@ newEnvironment nodes =
       IntMap.fromList
         <$> traverse (\n -> (fromIntegral n,) <$> newTVarIO def) (Set.toList nodes)
 
-mkServer :: (forall a. (Show a) => a -> a) -> Environment s -> Microseconds -> Microseconds -> Microseconds -> Double -> Word64 -> Node -> Server s
-mkServer debug resources hbto etolb etoub faultProb seed node =
+mkServer :: (forall a. (Show a) => a -> a) -> Environment s -> Set Node -> Int -> Int -> Microseconds -> Microseconds -> Microseconds -> Double -> Word64 -> Node -> Server s
+mkServer debug resources initialCluster history snapshot hbto etolb etoub faultProb seed node =
   Server
     { sConfig =
         Config
@@ -755,7 +789,8 @@ mkServer debug resources hbto etolb etoub faultProb seed node =
             electionTimeoutRange = (etolb, etoub),
             heartBeatTimeout = hbto,
             randomSeed = seed,
-            maxLogLength = Just 5 -- TODO: make configurable
+            maxLogLength = Just snapshot,
+            maxHistoryLength = Just history
           },
       sSpec =
         Implementation
@@ -774,7 +809,7 @@ mkServer debug resources hbto etolb etoub faultProb seed node =
                   writeCommitIndex = writeTest resources.commitIndexPersistence
                 },
             stateMachine = step,
-            stateMonitor = absurd, -- feature turned off
+            stateMonitor = watch,
             networking =
               Networking
                 { sendRPC = send resources.networkFabric.rpcMailbox resources.networkFabric.topologyConstraints node,
@@ -790,7 +825,17 @@ mkServer debug resources hbto etolb etoub faultProb seed node =
             -- because `checkScenario` can fail and produce no trace.
             tracer = traceM . debug
           },
-      sFaultInjector = faultInjector faultProb seed
+      sFaultInjector = faultInjector faultProb seed,
+      -- Like a real transport, tell clients that their monitors on a crashed
+      -- node will never be answered
+      sOnCrash = atomically $ do
+        let network = resources.networkFabric
+        (lost, kept) <- Map.partition ((== node) . snd) <$> readTVar network.monitorRequests
+        writeTVar network.monitorRequests kept
+        for_ (Map.toList lost) $ \(reqId, (client, _)) ->
+          writeTQueue
+            (network.responsesMailbox IntMap.! fromIntegral client)
+            (Response reqId Nothing (NotLeader (ClusterView 0 (Simple initialCluster))))
     }
 
 faultInjector ::
@@ -824,7 +869,7 @@ data Harness s
   = Harness
   { clusterServers :: IntMap (Server s),
     loneServers :: IntMap (Server s, MVar (IOSim s) (), Microseconds, Microseconds),
-    hClients :: IntMap (ClientImplementation Command Void Node Result (IOSim s)),
+    hClients :: IntMap (ClientImplementation Command Watch Node Result (IOSim s)),
     hAdminNode :: Node,
     hAdminSpec :: AdminImplementation Node (IOSim s)
   }
@@ -837,12 +882,12 @@ testHarness ::
   IOSim s ()
 testHarness
   debug
-  (ScenarioInputs hb etlb etup s faultProbs pSeed pProb numClusterNodes numLoneNodes numClients loneWaits _commands)
+  (ScenarioInputs hb etlb etup s faultProbs pSeed pProb numClusterNodes numLoneNodes numClients clientHb history snapshot loneWaits _commands)
   withHarness = do
     resources <- newEnvironment allNodes
 
     let mkServer' :: Double -> Word64 -> Node -> Server s
-        mkServer' = mkServer debug resources hb etlb etup
+        mkServer' = mkServer debug resources (Set.fromList (fromIntegral <$> serverNodes)) history snapshot hb etlb etup
     isDones <- replicateM numLoneNodes newEmptyMVar
 
     withAsync (networkPartitioner (networkFabric resources)) $ \_ ->
@@ -895,14 +940,20 @@ testHarness
 
       clientSpec network clientNode =
         ClientImplementation
-          { sendClientRequest = send network.requestsMailbox network.topologyConstraints clientNode,
+          { sendClientRequest = \server request -> do
+              case request.requestPayload of
+                RequestPayload (Notify _ _) ->
+                  atomically $ modifyTVar' network.monitorRequests (Map.insert request.requestId (clientNode, server))
+                _ -> pure ()
+              send network.requestsMailbox network.topologyConstraints clientNode server request,
             receiveClientResponse =
               receive network.responsesMailbox clientNode,
             generateClientNonce = do
               -- That's the simplest way I know how to introduce randomness in IOSim
               now <- getMonotonicTimeNSec
               pure $ Nonce now $ fromIntegral clientNode,
-            clientRetryPolicy = retryPolicy
+            clientRetryPolicy = retryPolicy,
+            clientHeartbeatInterval = clientHb
           }
 
       adminSpec network =

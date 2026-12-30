@@ -34,6 +34,5 @@ executable register-node
                     , raft-consensus
                     , raft-consensus-distributed-process
                     , raft-consensus-wal
-                    , random
     hs-source-dirs:   node
     default-language: Haskell2010

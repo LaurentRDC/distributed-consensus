@@ -205,6 +205,7 @@ cluster leader = do
                       liftIO (threadDelay 100_000)
                       send
                     Left (ExpiredSession _) -> liftIO $ throwIO $ userError "Unexpected expired session response"
+                    Left MonitorFailed -> liftIO $ throwIO $ userError "Unexpected monitor failure response"
                     Right x -> pure x
            in send
 
@@ -216,6 +217,8 @@ cluster leader = do
             await monitor
           Left Timeout -> liftIO $ throwIO $ userError "Unexpected Timeout response"
           Left (ExpiredSession _) -> liftIO $ throwIO $ userError "Unexpected Expired session response"
+          -- Our monitor compares versions, so checking the current state is enough
+          Left MonitorFailed -> await monitor
           Right x -> pure x
 
   Cluster callClient await sess <$> liftIO (STM.newTVarIO 0) <*> liftIO (STM.newTVarIO mempty)

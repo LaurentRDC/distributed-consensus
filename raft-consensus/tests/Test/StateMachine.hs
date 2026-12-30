@@ -8,13 +8,17 @@ module Test.StateMachine
     randomCommands,
     Result (..),
     step,
+    Watch (..),
+    watch,
+    watchFires,
   )
 where
 
-import Data.List (unfoldr)
+import qualified Data.List as List
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Distributed.Consensus.Raft (StateMachineStep (..))
+import Data.Maybe (isJust)
+import Distributed.Consensus.Raft (StateMachineMonitor (..), StateMachineStep (..), runStateMachineStep)
 import System.Random (RandomGen, uniformR)
 import Test.Tasty.QuickCheck (Arbitrary (arbitrary), chooseInt, elements, oneof)
 
@@ -47,7 +51,7 @@ instance Arbitrary Command where
 
 -- | Lazy, infinite list of random commands from a generator
 randomCommands :: (RandomGen g) => g -> [Command]
-randomCommands = unfoldr (Just . randomCommand)
+randomCommands = List.unfoldr (Just . randomCommand)
   where
     randomCommand g0 =
       let (constructor, g1) = uniformR (0 :: Int, 3) g0
@@ -74,3 +78,30 @@ step (Get k) = Read $ \state -> maybe Err Value (Map.lookup k state)
 step (Incr k) = Transition $ \state ->
   let new = maybe 1 succ (Map.lookup k state)
    in (Map.insert k new state, Value new)
+
+data Watch
+  = NextWriteTo Key
+  | KeyEquals Key Int
+  deriving (Eq, Show)
+
+watch :: Watch -> StateMachineMonitor Command Result State
+watch (NextWriteTo key) =
+  StateMachineMonitor
+    (const Nothing)
+    (\command state -> if writtenKey command == Just key then Just (Ok (Map.lookup key state)) else Nothing)
+  where
+    writtenKey (Insert k _) = Just k
+    writtenKey (Delete k) = Just k
+    writtenKey (Incr k) = Just k
+    writtenKey (Get _) = Nothing
+watch (KeyEquals key value) = StateMachineMonitor matches (const matches)
+  where
+    matches state = if Map.lookup key state == Just value then Just (Value value) else Nothing
+
+-- | Whether the last of these commands, applied in order, triggers the monitor
+watchFires :: Watch -> [Command] -> Bool
+watchFires w commands = case reverse commands of
+  [] -> False
+  latest : _ -> isJust (onStateTransition (watch w) latest (List.foldl' apply mempty commands))
+  where
+    apply state command = fst (runStateMachineStep (step command) state)

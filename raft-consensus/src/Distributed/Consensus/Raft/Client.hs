@@ -46,7 +46,8 @@
 --       { sendClientRequest = send,
 --         receiveClientResponse = recv,
 --         generateClientNonce = Client.randomNonce,
---         clientRetryPolicy = Client.defaultRetryPolicy
+--         clientRetryPolicy = Client.defaultRetryPolicy,
+--         clientHeartbeatInterval = Client.defaultHeartbeatInterval
 --       }
 -- :}
 --
@@ -99,6 +100,7 @@ module Distributed.Consensus.Raft.Client
     -- *** Retrying
     RetryPolicyM,
     defaultRetryPolicy,
+    defaultHeartbeatInterval,
 
     -- ** Messaging
     ClientRequest,
@@ -145,6 +147,7 @@ import Distributed.Consensus.Raft.Session
     Session,
     SessionError (..),
     SessionImplementation (..),
+    defaultHeartbeatInterval,
     defaultRetryPolicy,
     randomNonce,
   )
@@ -169,10 +172,10 @@ import Distributed.Consensus.Raft.Timer (Microseconds)
 -- >>> :{
 -- let reply req = case requestPayload req of
 --       RegisterSession _ -> pure (SessionRegistered (SessionId 0 1) view)
---       Heartbeat -> pure (HeartbeatEcho view)
+--       Heartbeat -> pure (HeartbeatEcho view mempty)
 --       RequestPayload (Apply n) -> ResponsePayload <$> atomicModifyIORef' total (\t -> (t + n, t + n))
 --       -- This example doesn't use monitors
---       RequestPayload (Notify v) -> absurd v
+--       RequestPayload (Notify v _) -> absurd v
 --     send node req = reply req >>= writeChan inbox . Response (requestId req) (Just node)
 --     recv = readChan inbox
 -- :}
@@ -188,8 +191,8 @@ import Distributed.Consensus.Raft.Timer (Microseconds)
 -- === Surfacing unreachable nodes
 --
 -- The networking layer is responsible for noticing that a node has crashed, or
--- can't be reached. 'awaitMonitor' sends its request once and then waits, so
--- without this, a monitor may wait forever due to a leader crash.
+-- can't be reached. 'awaitMonitor' will automatically follow leadership changes,
+-- so without this, a monitor may wait forever due to a leader crash.
 --
 -- To surface such a failure, for every request sent to the failed node which
 -- hasn't been answered, 'receiveClientResponse' should return:
@@ -217,7 +220,18 @@ data ClientImplementation entry monitor node result m = ClientImplementation
     -- See 'defaultRetryPolicy' for a default implementation.
     --
     -- @since 0.3.0.0
-    clientRetryPolicy :: RetryPolicyM m
+    clientRetryPolicy :: RetryPolicyM m,
+    -- | How often the session sends a heartbeat. This should be at least
+    -- every 30 seconds, but it could be more often.
+    --
+    -- The reason to decrease the interval is that, under high throughput,
+    -- a dead leader needs to be surfaced faster to ensure that monitors
+    -- see all state changes, which might require a history replay.
+    --
+    -- Use 'defaultHeartbeatInterval' unless you know why you're changing it!
+    --
+    -- @since 0.4.0.0
+    clientHeartbeatInterval :: Microseconds
   }
 
 clientToSessionImplementation ::
@@ -235,7 +249,8 @@ clientToSessionImplementation clientImpl =
       implGenerateNonce = clientImpl.generateClientNonce,
       implMakeRequestId = ClientRequestId,
       implMakeRegistrationId = ClientRegistrationId,
-      implRetryPolicy = clientImpl.clientRetryPolicy
+      implRetryPolicy = clientImpl.clientRetryPolicy,
+      implHeartbeatInterval = clientImpl.clientHeartbeatInterval
     }
 
 -- | Open a client session, and run an action with with a handle
@@ -358,6 +373,10 @@ sendRequest (ClientPendingRequest pending) timeout =
 
 -- | Wait until the state of the cluster satisfies a monitor, and return
 -- the monitor's result.
+--
+-- Once the leader has acknowledged the monitor, it is *guaranteed* to be run on
+-- every subsequent state transition, even across leader changes. If this can't
+-- be honoured, then @'Left' 'MonitorFailed'@ is returned.
 awaitMonitor ::
   (MonadTimer m, MonadMask m, Ord node) =>
   ClientSession entry monitor node result m ->

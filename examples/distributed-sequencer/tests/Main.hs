@@ -105,7 +105,7 @@ clientRequests =
 clientResponses :: [ClientResponse Node SequenceCounter]
 clientResponses =
   [ Response (ClientRegistrationId (Nonce 5 6)) Nothing (SessionRegistered session view),
-    Response clientRequestId (Just node1) (HeartbeatEcho view),
+    Response clientRequestId (Just node1) (HeartbeatEcho view mempty),
     Response clientRequestId (Just node1) (NotLeader view),
     Response clientRequestId Nothing SessionExpired,
     Response clientRequestId (Just node1) (ResponsePayload (SequenceCounter 0))
@@ -123,7 +123,7 @@ adminRequests =
 adminResponses :: [AdminResponse Node]
 adminResponses =
   [ Response (AdminRegistrationId (Nonce 5 6)) Nothing (SessionRegistered session view),
-    Response adminRequestId (Just node1) (HeartbeatEcho view),
+    Response adminRequestId (Just node1) (HeartbeatEcho view mempty),
     Response adminRequestId (Just node1) (NotLeader view),
     Response adminRequestId Nothing SessionExpired
   ]

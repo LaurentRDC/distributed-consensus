@@ -9,17 +9,19 @@ module Test.Distributed.Consensus.Raft.Properties
   )
 where
 
-import Control.Monad (unless, void, when)
+import Control.Applicative ((<|>))
+import Control.Monad (mfilter, unless, void, when)
 import Control.Monitor
   ( allOf,
     assert,
+    both,
     eventually,
     predicate,
     step,
     whenever,
     (<?>),
   )
-import Data.Foldable (for_)
+import Data.Foldable (for_, toList)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
@@ -28,14 +30,17 @@ import qualified Data.Text as Text
 import Distributed.Consensus.Raft
   ( Command (..),
     CommandResponse (..),
+    Event (..),
     EventContext (..),
     LogEntry (..),
     LogIndex,
     RaftTrace (..),
+    Request (..),
     SessionRegistrationResponse (..),
     SnapshotMetadata (SnapshotMetadata),
     Term,
   )
+import Distributed.Consensus.Raft.Client (ClientOperation (..), RequestPayload (..))
 import Test.Distributed.Consensus.Raft.Scenario
   ( Scenario,
     clusterMembershipChangeCompleted,
@@ -48,6 +53,7 @@ import Test.Distributed.Consensus.Raft.Scenario
     sessionRegistrationReceived,
     sessionRegistrationResponded,
   )
+import Test.StateMachine (Watch)
 
 -- | Whether we expect the cluster to always respond, or not.
 --
@@ -66,8 +72,8 @@ allProperties ::
     Show node,
     Show entry
   ) =>
-  FaultInjection -> Scenario entry node result state
-allProperties faultInjection =
+  (Watch -> [entry] -> Bool) -> FaultInjection -> Scenario entry node result state
+allProperties fires faultInjection =
   let -- Properties in Figure 3 of the Raft paper
       coreRaftProperties =
         [ singleLeaderPerTermProperty,
@@ -83,7 +89,8 @@ allProperties faultInjection =
           monotonicallyIncreasingLastAppliedIndexProperty,
           monotonicallyIncreasingCommitIndexProperty,
           clientRequestExecutedAtMostOnceProperty,
-          singleConfigurationChangeInFlight
+          singleConfigurationChangeInFlight,
+          monitorsSeeEveryTransitionProperty fires faultInjection
         ]
       noFaultProperties = case faultInjection of
         NoFaultInjection ->
@@ -135,6 +142,56 @@ singleVoteCastPerTermProperty = go mempty <?> "More than one vote cast per term"
               go (Map.insert (voterTerm, voterNode) candidate votes)
             _ -> go votes
         )
+
+-- | Check that a client monitor has witnessed all state transitions
+monitorsSeeEveryTransitionProperty :: (Watch -> [entry] -> Bool) -> FaultInjection -> Scenario entry node result state
+monitorsSeeEveryTransitionProperty fires faultInjection = go mempty mempty mempty <?> "A monitor missed a state transition"
+  where
+    go !applied !monitors !due =
+      step
+        ()
+        ( \case
+            EventReceived _ (EventIncomingClientRequest requests) ->
+              let new = Map.fromList [(reqId, (w, Nothing)) | Request reqId _ _ (RequestPayload (Notify w Nothing)) <- toList requests]
+               in go applied (Map.unionWith restart monitors new) due
+            MonitorRegistered _ reqId ix ->
+              go applied (Map.adjust (fmap (<|> Just ix)) reqId monitors) due
+            MonitorTriggered _ reqId ix -> do
+              for_ (Map.lookup reqId monitors) $ \(w, mSince) ->
+                for_ (mfilter (< ix) mSince) $ \since ->
+                  assert
+                    (Text.show (reqId, w) <> " triggered at " <> Text.show ix <> " after being registered at " <> Text.show since)
+                    (filter (firesAt applied w) (filter (> since) (Map.keys (Map.takeWhileAntitone (<= ix) applied))) == [ix])
+              go applied monitors due
+            LogEntryApplied _ _ ix entry
+              | Map.notMember ix applied ->
+                  let applied' = Map.insert ix entry applied
+                      newlyDue =
+                        [ reqId
+                        | NoFaultInjection <- [faultInjection],
+                          (reqId, (w, Just since)) <- Map.toList monitors,
+                          since < ix,
+                          Set.notMember reqId due,
+                          firesAt applied' w ix
+                        ]
+                   in foldr
+                        (\reqId rest -> void (both (eventually (triggered reqId)) rest))
+                        (go applied' monitors (due <> Set.fromList newlyDue))
+                        newlyDue
+            _ -> go applied monitors due
+        )
+
+    -- A monitor sent without progress means the client never heard that it was
+    -- pending, which can only happen if messages are lost
+    restart old new = case faultInjection of
+      FaultInjection | (_, Nothing) <- new -> new
+      _ -> old
+
+    firesAt applied w ix = fires w (Map.elems (Map.takeWhileAntitone (<= ix) applied))
+
+    triggered reqId = predicate $ \case
+      MonitorTriggered _ reqId' _ | reqId == reqId' -> Just ()
+      _ -> Nothing
 
 -- | Ensure that each node witnesses terms that increase monotonically
 monotonicallyIncreasingTermProperty :: (Ord node) => Scenario entry node result state

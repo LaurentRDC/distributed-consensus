@@ -49,9 +49,9 @@ import Control.Monitor
     runMonitor,
   )
 import Data.Dynamic (Typeable, fromDynamic)
+import Data.Foldable (toList)
 import Data.Set (Set)
 import qualified Data.Text as Text
-import Data.Void (Void)
 import Distributed.Consensus.Raft
   ( ClientRequestId,
     ClusterConfiguration (..),
@@ -70,11 +70,13 @@ import Distributed.Consensus.Raft
     Term,
   )
 import Distributed.Consensus.Raft.Admin (AdminCommand (..), RequestPayload (..))
+import Distributed.Consensus.Raft.Client (ClientOperation (..))
 import Test.Distributed.Consensus.Raft.Client (RaftClientTrace)
-import Test.Tasty.QuickCheck (Property, counterexample, (.&&.))
+import Test.StateMachine (Watch)
+import Test.Tasty.QuickCheck (Property, classify, counterexample, (.&&.))
 
 type Scenario entry node result state =
-  Monitor (RaftTrace entry Void node result state) ()
+  Monitor (RaftTrace entry Watch node result state) ()
 
 -- | Check a scenario over a 'Trace'.
 --
@@ -98,23 +100,30 @@ checkScenario ::
   Trace (SimResult a) SimEvent ->
   Property
 checkScenario scenario foldClientRequests initial checkClientRequests =
-  go 0 [] scenario initial . traceSelectTraceEvents select
+  go False 0 [] scenario initial . traceSelectTraceEvents select
   where
     select _ (EventLog dyn) = (Right <$> fromDynamic dyn) <|> (Left <$> fromDynamic dyn)
     select _ _ = Nothing -- internal io-sim event
-    go !ix !recent !monitor !acc = \case
+    go !resumed !ix !recent !monitor !acc = \case
       -- client event
-      Cons (Left other) rest -> go ix recent monitor (foldClientRequests acc other) rest
+      Cons (Left other) rest -> go resumed ix recent monitor (foldClientRequests acc other) rest
       Cons (Right ev) rest -> case feedMonitor ix ev monitor of
         Left errs -> failure ((ix, ev) : recent) errs
-        Right monitor' -> go (succ ix) (keepRecent ((ix, ev) : recent)) monitor' acc rest
+        Right monitor' -> go (resumed || resumesMonitor ev) (succ ix) (keepRecent ((ix, ev) : recent)) monitor' acc rest
       Nil MainReturn {} -> case endMonitor monitor of
         Left errs -> failure recent errs
-        Right _ -> counterexample "No events emitted" (ix > 0) .&&. checkClientRequests acc
+        Right _ ->
+          classify resumed "monitor resumed" $
+            counterexample "No events emitted" (ix > 0) .&&. checkClientRequests acc
       Nil (MainException _ _ exc _) -> counterexample ("Simulated exception: " <> displayException exc) False
       Nil (Deadlock {}) -> counterexample "Deadlock detected" False
       Nil Loop -> counterexample "Simulation loop" False
       Nil (InternalError msg) -> counterexample ("Internal simulation error: " <> msg) False
+
+    resumesMonitor = \case
+      EventReceived _ (EventIncomingClientRequest requests) ->
+        or [True | Request _ _ _ (RequestPayload (Notify _ (Just _))) <- toList requests]
+      _ -> False
 
     failure recent errs =
       counterexample (Text.unpack $ ppReasonsWithTrace Text.show 3 (reverse recent) errs) False

@@ -483,10 +483,13 @@ sessionRegisteredFromProto r =
 clientResponseToProto :: ClientResponse Node Revision -> P.ClientResponse
 clientResponseToProto (Response rid leader payload) = case payload of
   SessionRegistered session cluster -> header & #sessionRegistered .~ sessionRegisteredToProto session cluster
-  HeartbeatEcho cluster -> header & #heartbeatEcho .~ clusterViewToProto cluster
+  -- Monitors are disabled, so there is no monitor progress to encode
+  HeartbeatEcho cluster _ -> header & #heartbeatEcho .~ clusterViewToProto cluster
   NotLeader cluster -> header & #notLeader .~ clusterViewToProto cluster
   SessionExpired -> header & #sessionExpired .~ defMessage
   ResponsePayload counter -> header & #result .~ revisionNumber counter
+  MonitorPending _ -> error "unreachable: monitors are disabled"
+  MonitorHistoryLost -> error "unreachable: monitors are disabled"
   where
     header = defMessage & #requestId .~ clientRequestIdToProto rid & #maybe'clusterLeader .~ (nodeToProto <$> leader)
 
@@ -503,7 +506,7 @@ clientResponseFromProto m =
     <*> traverse nodeFromProto (m ^. #maybe'clusterLeader)
     <*> case m ^. #maybe'payload of
       Just (P.ClientResponse'SessionRegistered r) -> sessionRegisteredFromProto r
-      Just (P.ClientResponse'HeartbeatEcho cluster) -> HeartbeatEcho <$> clusterViewFromProto cluster
+      Just (P.ClientResponse'HeartbeatEcho cluster) -> flip HeartbeatEcho mempty <$> clusterViewFromProto cluster
       Just (P.ClientResponse'NotLeader cluster) -> NotLeader <$> clusterViewFromProto cluster
       Just (P.ClientResponse'SessionExpired _) -> Right SessionExpired
       Just (P.ClientResponse'Result counter) -> Right (ResponsePayload (Revision counter))
@@ -512,10 +515,13 @@ clientResponseFromProto m =
 adminResponseToProto :: AdminResponse Node -> P.AdminResponse
 adminResponseToProto (Response rid leader payload) = case payload of
   SessionRegistered session cluster -> header & #sessionRegistered .~ sessionRegisteredToProto session cluster
-  HeartbeatEcho cluster -> header & #heartbeatEcho .~ clusterViewToProto cluster
+  -- Monitors are disabled, so there is no monitor progress to encode
+  HeartbeatEcho cluster _ -> header & #heartbeatEcho .~ clusterViewToProto cluster
   NotLeader cluster -> header & #notLeader .~ clusterViewToProto cluster
   SessionExpired -> header & #sessionExpired .~ defMessage
   ResponsePayload result -> header & #result .~ adminCommandResultToProto result
+  MonitorPending _ -> error "unreachable: monitors are disabled"
+  MonitorHistoryLost -> error "unreachable: monitors are disabled"
   where
     header = defMessage & #requestId .~ adminRequestIdToProto rid & #maybe'clusterLeader .~ (nodeToProto <$> leader)
 
@@ -526,7 +532,7 @@ adminResponseFromProto m =
     <*> traverse nodeFromProto (m ^. #maybe'clusterLeader)
     <*> case m ^. #maybe'payload of
       Just (P.AdminResponse'SessionRegistered r) -> sessionRegisteredFromProto r
-      Just (P.AdminResponse'HeartbeatEcho cluster) -> HeartbeatEcho <$> clusterViewFromProto cluster
+      Just (P.AdminResponse'HeartbeatEcho cluster) -> flip HeartbeatEcho mempty <$> clusterViewFromProto cluster
       Just (P.AdminResponse'NotLeader cluster) -> NotLeader <$> clusterViewFromProto cluster
       Just (P.AdminResponse'SessionExpired _) -> Right SessionExpired
       Just (P.AdminResponse'Result result) -> ResponsePayload <$> adminCommandResultFromProto result

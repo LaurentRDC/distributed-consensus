@@ -120,7 +120,8 @@ withSession clusterMembers f = do
             nsendRemote node serverMailboxProcessName request,
           receiveClientResponse = liftIO $ atomically $ readTQueue recvQueue,
           generateClientNonce = Raft.Client.randomNonce,
-          clientRetryPolicy = Raft.Client.defaultRetryPolicy
+          clientRetryPolicy = Raft.Client.defaultRetryPolicy,
+          clientHeartbeatInterval = Raft.Client.defaultHeartbeatInterval
         }
 
 data MailboxState entry monitor = MailboxState
@@ -156,7 +157,7 @@ mailbox recvQueue = loop
             deliver (NonEmpty.toList responses)
             pure
               state
-                { msUnanswered = foldr (Map.delete . responseRequestId) (msUnanswered state) responses,
+                { msUnanswered = foldr (Map.delete . responseRequestId) (msUnanswered state) (NonEmpty.filter isFinal responses),
                   msClusterView = Data.Foldable.foldl' latestView (msClusterView state) (fmap responsePayload responses)
                 },
           match $ \(NodeMonitorNotification _ node _) -> do
@@ -180,10 +181,15 @@ mailbox recvQueue = loop
 
     deliver = liftIO . atomically . traverse_ (writeTQueue recvQueue)
 
+    -- Client get an intermediate response when registering a monitor
+    isFinal response = case responsePayload response of
+      MonitorPending _ -> False
+      _ -> True
+
     latestView current@(ClusterView currentIx _) payload =
       case payload of
         SessionRegistered _ view -> newer view
-        HeartbeatEcho view -> newer view
+        HeartbeatEcho view _ -> newer view
         NotLeader view -> newer view
         _ -> current
       where

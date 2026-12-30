@@ -87,10 +87,10 @@ instance Serialise ClientRequestId where
 
 instance (Serialise entry, Serialise monitor) => Serialise (ClientOperation entry monitor) where
   encode (Apply entry) = variant 0 [encode entry]
-  encode (Notify monitor) = variant 1 [encode monitor]
+  encode (Notify monitor scannedUpTo) = variant 1 [encode monitor, encode scannedUpTo]
   decode = decodeVariant $ \case
     0 -> Apply <$> decode
-    1 -> Notify <$> decode
+    1 -> Notify <$> decode <*> decode
     t -> unknownTag t
 
 instance Serialise AdminRequestId where
@@ -114,17 +114,21 @@ instance (Serialise p) => Serialise (RequestPayload p) where
 
 instance (Ord n, Serialise n, Serialise r) => Serialise (ResponsePayload n r) where
   encode = \case
-    HeartbeatEcho cv -> variant 0 [encode cv]
+    HeartbeatEcho cv upTo -> variant 0 [encode cv, encode upTo]
     NotLeader cv -> variant 1 [encode cv]
     SessionExpired -> variant 2 []
     ResponsePayload r -> variant 3 [encode r]
     SessionRegistered s cv -> variant 4 [encode s, encode cv]
+    MonitorPending ix -> variant 5 [encode ix]
+    MonitorHistoryLost -> variant 6 []
   decode = decodeVariant $ \case
-    0 -> HeartbeatEcho <$> decode
+    0 -> HeartbeatEcho <$> decode <*> decode
     1 -> NotLeader <$> decode
     2 -> pure SessionExpired
     3 -> ResponsePayload <$> decode
     4 -> SessionRegistered <$> decode <*> decode
+    5 -> MonitorPending <$> decode
+    6 -> pure MonitorHistoryLost
     t -> unknownTag t
 
 instance (Serialise i, Serialise n, Serialise p) => Serialise (Request i n p) where

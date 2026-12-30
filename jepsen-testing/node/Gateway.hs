@@ -190,6 +190,7 @@ fromOutcome = \case
   Left Client.Timeout -> Info Timeout
   Left Client.NoKnownLeader -> Info NoLeader
   Left (Client.ExpiredSession _) -> Info ExpiredSession
+  Left Client.MonitorFailed -> error "unreachable: only returned for monitors"
 
 renderResponse :: Response -> String
 renderResponse = \case

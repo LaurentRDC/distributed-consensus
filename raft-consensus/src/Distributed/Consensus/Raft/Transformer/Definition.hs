@@ -30,6 +30,7 @@ module Distributed.Consensus.Raft.Transformer.Definition
     term,
     clusterConfiguration,
     internalState,
+    stateHistory,
     votedFor,
     commandLog,
     commitIndex,
@@ -85,6 +86,7 @@ module Distributed.Consensus.Raft.Transformer.Definition
     -- ** Client monitors
     PendingMonitor (..),
     pendingMonitorClient,
+    pendingMonitorUpTo,
     pendingMonitorMonitor,
 
     -- * Generic helpers
@@ -135,6 +137,7 @@ import Distributed.Consensus.Raft.Domain
     SessionId,
     Term,
   )
+import Distributed.Consensus.Raft.History (History, newHistory)
 import Distributed.Consensus.Raft.Implementation
   ( Event (..),
     Implementation,
@@ -245,6 +248,9 @@ data RaftState entry node result state = RaftState
     _term :: !Term,
     _clusterConfiguration :: !(ClusterConfiguration node),
     _internalState :: !state,
+    -- | Recent state transitions, such that clients watching for state
+    -- changes can be caught up on the ones they missed.
+    _stateHistory :: !(History entry state),
     _votedFor :: !(Maybe node),
     _commandLog :: !(Log (LogEntry entry node) node),
     _commitIndex :: !LogIndex,
@@ -276,6 +282,7 @@ data PendingRead node result state = PendingRead
 
 data PendingMonitor entry node result state = PendingMonitor
   { _pendingMonitorClient :: !node,
+    _pendingMonitorUpTo :: !LogIndex,
     _pendingMonitorMonitor :: entry -> state -> Maybe result
   }
 
@@ -297,6 +304,7 @@ initialRaftState initRole seed clusterConf initialState =
       _term = initialTerm,
       _clusterConfiguration = Simple clusterConf,
       _internalState = initialState,
+      _stateHistory = newHistory 0 initialState,
       _votedFor = Nothing,
       _commandLog = newLog,
       _commitIndex = 0,
@@ -391,7 +399,8 @@ simpleConfig node = do
         electionTimeoutRange = (1_000_000, 2_000_000),
         heartBeatTimeout = 100_000,
         randomSeed = seed,
-        maxLogLength = Just 100_000
+        maxLogLength = Just 100_000,
+        maxHistoryLength = Just 100_000
       }
 
 -- | Runtime configuration for a Raft server.
@@ -417,7 +426,15 @@ data Config node
     -- reaches this length, a snapshot is produced
     -- for log compaction. If @Nothing@, snapshotting
     -- is disabled.
-    maxLogLength :: Maybe Int
+    maxLogLength :: Maybe Int,
+    -- | If provided, a history of up to this many state transitions is kept, so that
+    -- clients that are listening for state changes can recover from a failed leader.
+    -- To do so, the history must span the failure and recovery.
+    --
+    -- If @Nothing@, no history is kept.
+    --
+    -- @since 0.4.0.0
+    maxHistoryLength :: Maybe Int
   }
 
 makeLenses ''RaftEnv
