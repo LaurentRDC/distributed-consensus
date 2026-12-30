@@ -1,3 +1,4 @@
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE NumericUnderscores #-}
 {-# LANGUAGE TemplateHaskell #-}
 
@@ -25,32 +26,49 @@ module Distributed.Consensus.Raft.Transformer.Definition
     RaftState,
     initialTerm,
     initialRaftState,
-    role,
+    roleState,
     term,
     clusterConfiguration,
     internalState,
     votedFor,
-    currentLeader,
     commandLog,
     commitIndex,
     lastApplied,
     latestClusterConfiguration,
+    pendingConfigurationIndex,
+    snapshotInProgress,
+    clientSessions,
+    randomGen,
+
+    -- ** Role-specific state
+    RoleState (..),
+    role,
+    leaderState,
+
+    -- ** Leader state
+    LeaderState,
+    newLeaderState,
     followerProgress,
     durableIndex,
-    pendingConfigurationIndex,
-    yesVotes,
     currentClientRequests,
     pendingReadRequests,
     readOnlySequenceNum,
     readOnlySeqBroadcast,
     pendingMonitors,
-    snapshotInProgress,
-    clientSessions,
-    randomGen,
 
     -- ** Follower state
-    FollowerState,
+    FollowerState (FollowerState),
     newFollowerState,
+    followerLeader,
+    followerPreVotes,
+
+    -- ** Candidate state
+    CandidateState (..),
+    candidateVotes,
+
+    -- ** Replication progress of followers
+    FollowerProgress,
+    newFollowerProgress,
     nextIndex,
     matchIndex,
     replicating,
@@ -125,7 +143,7 @@ import Distributed.Consensus.Raft.Implementation
 import Distributed.Consensus.Raft.Log (Log, newLog)
 import Distributed.Consensus.Raft.Messaging.Outbox (Outbox)
 import Distributed.Consensus.Raft.Timer (Microseconds, Timer, newTimer)
-import Lens.Micro.Platform (makeLenses)
+import Lens.Micro.Platform (Traversal', makeLenses)
 import System.Random (StdGen, mkStdGen64)
 import System.Random.Stateful (randomIO)
 
@@ -150,8 +168,8 @@ data ClusterState node
     -- in which case this cluster has a single node
     InCluster (Set node)
 
-data FollowerState
-  = FollowerState
+data FollowerProgress
+  = FollowerProgress
   { _nextIndex :: !LogIndex,
     _matchIndex :: !LogIndex,
     -- | Whether the follower has acked at least an @AppendEntries@ in this term.
@@ -160,32 +178,16 @@ data FollowerState
     _replicating :: !Bool
   }
 
-newFollowerState :: LogIndex -> FollowerState
-newFollowerState next = FollowerState next 0 False
+newFollowerProgress :: LogIndex -> FollowerProgress
+newFollowerProgress next = FollowerProgress next 0 False
 
-data RaftState entry node result state = RaftState
-  { _role :: !Role,
-    _term :: !Term,
-    _clusterConfiguration :: !(ClusterConfiguration node),
-    _internalState :: !state,
-    _votedFor :: !(Maybe node),
-    _currentLeader :: !(Maybe node),
-    _commandLog :: !(Log (LogEntry entry node) node),
-    _commitIndex :: !LogIndex,
-    _lastApplied :: !LogIndex,
-    _latestClusterConfiguration :: !LogIndex,
-    _followerProgress :: !(Map node FollowerState),
+data LeaderState entry node result state = LeaderState
+  { _followerProgress :: !(Map node FollowerProgress),
     -- | Highest log index known to be persisted by this node as the leader.
     -- Only entries up to this index count the leader towards their quorum.
     --
     -- Tracking this allows to persist entries to disk concurrently.
     _durableIndex :: !LogIndex,
-    -- | Until this log index has been applied, a cluster configuration
-    -- change should not be started, possibly because another cluster
-    -- configuration change is ongoing.
-    _pendingConfigurationIndex :: !LogIndex,
-    -- | Set of votes received in the current term
-    _yesVotes :: !(Set node),
     _currentClientRequests :: !(Map ClientRequestId node),
     _pendingReadRequests :: !(Map ClientRequestId (PendingRead node result state)),
     -- | Counter incremented on each incoming read-only query. This counter allows to know
@@ -195,7 +197,63 @@ data RaftState entry node result state = RaftState
     -- | Value of '_readOnlySequenceNum' when an @AppendEntries@ RPC or heartbeat was last
     -- broadcast.
     _readOnlySeqBroadcast :: !ReadOnlySequenceNum,
-    _pendingMonitors :: !(Map ClientRequestId (PendingMonitor entry node result state)),
+    _pendingMonitors :: !(Map ClientRequestId (PendingMonitor entry node result state))
+  }
+
+newLeaderState ::
+  Map node FollowerProgress ->
+  LogIndex ->
+  LeaderState entry node result state
+newLeaderState progress durable =
+  LeaderState
+    { _followerProgress = progress,
+      _durableIndex = durable,
+      _currentClientRequests = mempty,
+      _pendingReadRequests = mempty,
+      _readOnlySequenceNum = 0,
+      _readOnlySeqBroadcast = 0,
+      _pendingMonitors = mempty
+    }
+
+data FollowerState node = FollowerState
+  { _followerLeader :: !(Maybe node),
+    _followerPreVotes :: !(Set node)
+  }
+
+newFollowerState :: Maybe node -> FollowerState node
+newFollowerState leader = FollowerState {_followerLeader = leader, _followerPreVotes = Set.empty}
+
+newtype CandidateState node = CandidateState
+  { _candidateVotes :: Set node
+  }
+
+data RoleState entry node result state
+  = LR !(LeaderState entry node result state)
+  | FR !(FollowerState node)
+  | CR !(CandidateState node)
+  | NMR
+
+role :: RoleState entry node result state -> Role
+role = \case
+  LR _ -> Leader
+  FR _ -> Follower
+  CR _ -> Candidate
+  NMR -> NonMember
+
+data RaftState entry node result state = RaftState
+  { _roleState :: !(RoleState entry node result state),
+    _term :: !Term,
+    _clusterConfiguration :: !(ClusterConfiguration node),
+    _internalState :: !state,
+    _votedFor :: !(Maybe node),
+    _commandLog :: !(Log (LogEntry entry node) node),
+    _commitIndex :: !LogIndex,
+    _lastApplied :: !LogIndex,
+    _latestClusterConfiguration :: !LogIndex,
+    -- | Until this log index has been applied, a cluster configuration
+    -- change should not be started, possibly because another cluster
+    -- configuration change is ongoing.
+    _pendingConfigurationIndex :: !LogIndex,
     -- | 'True' if a snapshot is currently being written to storage, which is done asynchronously.
     _snapshotInProgress :: !Bool,
     _clientSessions :: !(Map SessionId (ClientSessionState node result)),
@@ -225,8 +283,7 @@ initialTerm :: Term
 initialTerm = 1
 
 initialRaftState ::
-  (Ord node) =>
-  Role ->
+  RoleState entry node result state ->
   -- | Random number generator seed
   Word64 ->
   -- | Initial cluster configuration
@@ -236,28 +293,19 @@ initialRaftState ::
   RaftState entry node result state
 initialRaftState initRole seed clusterConf initialState =
   RaftState
-    { _role = initRole,
+    { _roleState = initRole,
       _term = initialTerm,
       _clusterConfiguration = Simple clusterConf,
       _internalState = initialState,
       _votedFor = Nothing,
-      _currentLeader = Nothing,
       _commandLog = newLog,
       _commitIndex = 0,
       _lastApplied = 0,
       _latestClusterConfiguration = 0,
-      _followerProgress = mempty,
-      _durableIndex = 0,
       _pendingConfigurationIndex = 0,
-      _yesVotes = mempty,
-      _currentClientRequests = mempty,
-      _pendingReadRequests = mempty,
-      _readOnlySequenceNum = 0,
-      _readOnlySeqBroadcast = 0,
-      _pendingMonitors = mempty,
-      -- We use mkStdGen64 for reproducibility across 32-bit and 64-bit architectures
       _snapshotInProgress = False,
       _clientSessions = mempty,
+      -- We use mkStdGen64 for reproducibility across 32-bit and 64-bit architectures
       _randomGen = mkStdGen64 seed
     }
 
@@ -294,8 +342,8 @@ runRaftT config startingState internalState impl f = do
   elTimer <- newTimer
   exitLock <- newEmptyTMVarIO
   let (members, initRole) = case startingState of
-        LoneNode -> (mempty, NonMember)
-        InCluster cluster -> (Set.insert (nodeId config) cluster, Follower)
+        LoneNode -> (mempty, NMR)
+        InCluster cluster -> (Set.insert (nodeId config) cluster, FR (newFollowerState Nothing))
   fst
     <$> evalRWST
       f
@@ -374,6 +422,14 @@ data Config node
 
 makeLenses ''RaftEnv
 makeLenses ''RaftState
+makeLenses ''LeaderState
 makeLenses ''FollowerState
+makeLenses ''CandidateState
+makeLenses ''FollowerProgress
 makeLenses ''PendingRead
 makeLenses ''PendingMonitor
+
+leaderState :: Traversal' (RaftState entry node result state) (LeaderState entry node result state)
+leaderState f st = case _roleState st of
+  LR leader -> (\leader' -> st {_roleState = LR leader'}) <$> f leader
+  _ -> pure st

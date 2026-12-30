@@ -43,6 +43,8 @@ module Distributed.Consensus.Raft.Transformer
     updateTerm,
     voteFor,
     whenRole,
+    currentRole,
+    currentLeader,
 
     -- ** Messaging
     registerOutbox,
@@ -123,7 +125,7 @@ import Distributed.Consensus.Raft.Domain
   )
 import Distributed.Consensus.Raft.Domain.Admin (AdminResponse)
 import Distributed.Consensus.Raft.Domain.Client (ClientOperation (..), ClientRequest, ClientRequestId (..), ClientResponse, clientRequestSessionId)
-import Distributed.Consensus.Raft.Implementation hiding (sendAdminResponse, sendClientResponse, sendRPC, sendRPCResult)
+import Distributed.Consensus.Raft.Implementation hiding (CR, sendAdminResponse, sendClientResponse, sendRPC, sendRPCResult)
 import qualified Distributed.Consensus.Raft.Implementation as Impl
 import Distributed.Consensus.Raft.Log (Lookup (..), logEntries)
 import qualified Distributed.Consensus.Raft.Log as Log
@@ -137,6 +139,7 @@ import Lens.Micro.Platform
     at,
     filtered,
     folding,
+    preuse,
     preview,
     traverseOf_,
     use,
@@ -233,8 +236,28 @@ whenRole ::
   RaftT entry monitor node result state m () ->
   RaftT entry monitor node result state m ()
 whenRole r action = do
-  ourRole <- use role
+  ourRole <- currentRole
   when (ourRole == r) action
+
+withLeader ::
+  (Monad m) =>
+  ( LeaderState entry node result state ->
+    -- \^ Snapshot of the leader state at the beginning of the action
+    RaftT entry monitor node result state m ()
+  ) ->
+  RaftT entry monitor node result state m ()
+withLeader action = preuse leaderState >>= traverse_ action
+
+currentRole :: (Monad m) => RaftT entry monitor node result state m Role
+currentRole = use roleState <&> role
+
+currentLeader :: (Monad m) => RaftT entry monitor node result state m (Maybe node)
+currentLeader =
+  use roleState >>= \case
+    LR _ -> self <&> Just
+    FR follower -> pure (follower ^. followerLeader)
+    CR _ -> pure Nothing
+    NMR -> pure Nothing
 
 -- | Send a heartbeat RPC concurrently to all other nodes.
 --
@@ -255,38 +278,37 @@ sendHeartbeat =
 broadcastAppendEntries :: (Ord node, MonadAsync m) => RaftT entry monitor node result state m ()
 broadcastAppendEntries = do
   peers >>= traverse_ sendAppendEntriesTo
-  use readOnlySequenceNum >>= assign readOnlySeqBroadcast
+  leaderState %= \leader -> leader & readOnlySeqBroadcast .~ (leader ^. readOnlySequenceNum)
 
 -- | Check if we should broadcast an 'AppendEntries' RPC to service
 -- pending reads. This can be used to trigger a heartbeat earlier
 -- than the next regularly-scheduled heartbeat.
 broadcastForPendingReads :: (Ord node, MonadAsync m) => RaftT entry monitor node result state m ()
-broadcastForPendingReads = whenRole Leader $ do
-  broadcasted <- use readOnlySeqBroadcast
-  latest <- use readOnlySequenceNum
-  roundInFlight <- use pendingReadRequests <&> any ((<= broadcasted) . (^. pendingReadSequenceNum))
+broadcastForPendingReads = withLeader $ \leader -> do
+  let broadcasted = leader ^. readOnlySeqBroadcast
+      latest = leader ^. readOnlySequenceNum
+      roundInFlight = any ((<= broadcasted) . (^. pendingReadSequenceNum)) (leader ^. pendingReadRequests)
   when (latest > broadcasted && not roundInFlight) broadcastAppendEntries
 
 -- | For a given destination node, look up which of the entries
 -- in our log should be replicated, and send an appropriate 'AppendEntries' RPC.
 sendAppendEntriesTo :: (Ord node, MonadAsync m) => node -> RaftT entry monitor node result state m ()
-sendAppendEntriesTo destination = do
+sendAppendEntriesTo destination = withLeader $ \leader -> do
   entries <- use commandLog
-  use (followerProgress . at destination)
-    >>= ( \case
-            Nothing -> pure $ Just (0, initialTerm)
-            Just follower ->
-              let previousLogIndex = pred (follower ^. nextIndex)
-               in case entries Log.!? previousLogIndex of
-                    Found (!prevTerm, _, _) -> pure $ Just (previousLogIndex, prevTerm)
-                    NotFound -> pure $ Just (0, initialTerm)
-                    -- The follower's next index is "lost" in the snapshot;
-                    -- we can't specify entries to append. A snapshot will have
-                    -- to be installed
-                    LogIndexInSnapshot (SnapshotMetadata lastSnapshotIndex lastSnapshotTerm)
-                      | previousLogIndex == lastSnapshotIndex -> pure $ Just (lastSnapshotIndex, lastSnapshotTerm)
-                      | otherwise -> pure Nothing
-        )
+  ( case leader ^. followerProgress . at destination of
+      Nothing -> pure $ Just (0, initialTerm)
+      Just follower ->
+        let previousLogIndex = pred (follower ^. nextIndex)
+         in case entries Log.!? previousLogIndex of
+              Found (!prevTerm, _, _) -> pure $ Just (previousLogIndex, prevTerm)
+              NotFound -> pure $ Just (0, initialTerm)
+              -- The follower's next index is "lost" in the snapshot;
+              -- we can't specify entries to append. A snapshot will have
+              -- to be installed
+              LogIndexInSnapshot (SnapshotMetadata lastSnapshotIndex lastSnapshotTerm)
+                | previousLogIndex == lastSnapshotIndex -> pure $ Just (lastSnapshotIndex, lastSnapshotTerm)
+                | otherwise -> pure Nothing
+    )
     >>= \case
       Just (previousLogIndex, previousLogTerm) -> do
         let toBeReplicated = Seq.drop (fromIntegral $ Log.relativeIndex entries previousLogIndex) (logEntries entries)
@@ -299,14 +321,15 @@ sendAppendEntriesTo destination = do
             <*> pure previousLogTerm
             <*> pure (((,) <$> view _1 <*> view _3) <$> toBeReplicated)
             <*> use commitIndex
-            <*> use readOnlySequenceNum
+            <*> pure (leader ^. readOnlySequenceNum)
           )
           >>= sendRPC destination . AE
 
         -- Advanding 'nextIndex' optimistically is an excellent performance optimization.
         -- If the follower is known to be up-to-date ('replicating'), then we can assume
         -- it's still live.
-        followerProgress
+        leaderState
+          . followerProgress
           . at destination
           . _Just
           . filtered (view replicating)
@@ -372,7 +395,7 @@ applyEntry
               trace (\ctx -> LogEntryApplied ctx entryTerm entryIndex entry)
               pure (Just result, Map.insert seqNum result cache, newState)
 
-    ms <- use pendingMonitors
+    ms <- preuse (leaderState . pendingMonitors) <&> fold
     let monitorNotifs =
           Map.mapMaybeWithKey
             ( \rid (PendingMonitor client runMonitor) ->
@@ -381,7 +404,7 @@ applyEntry
                   (runMonitor entry newState)
             )
             ms
-    pendingMonitors %= (`Map.withoutKeys` Map.keysSet monitorNotifs)
+    leaderState . pendingMonitors %= (`Map.withoutKeys` Map.keysSet monitorNotifs)
 
     -- We update the internal state in one step since this is in the hot loop.
     -- This increases maximum throughput in benchmarks by ~7-10%
@@ -399,7 +422,7 @@ applyEntry
                )
 
     pure $
-      (CR . (`CommandResponse` reqId) <$> Seq.fromList (maybeToList mResult))
+      (Impl.CR . (`CommandResponse` reqId) <$> Seq.fromList (maybeToList mResult))
         <> (MR <$> Seq.fromList (Map.elems monitorNotifs))
 applyEntry _entryTerm _entryIndex (LogEntryCommand (Command (ClientRegistrationId {}) _ _)) =
   -- This should be impossible!
@@ -414,7 +437,7 @@ applyEntry _entryTerm _entryIndex (LogEntrySessionRegistered reqId sessionId cli
     clientSessions %= Map.insert sessionId (newClientSessionState clientNode)
     registerOutbox clientNode
     st <- view sessionTimers
-    r <- use role
+    r <- currentRole
     lift $ do
       t <- newTimer
       atomically (modifyTVar' st (Map.insert sessionId t))
@@ -447,50 +470,54 @@ evictSession sessId = do
     sessionTimers
     >>= \timers -> lift $ atomically $ modifyTVar' timers (Map.delete sessId)
 
-  pendingReadRequests
+  leaderState
+    . pendingReadRequests
     %= Map.filterWithKey
       (\reqId _ -> clientRequestSessionId reqId /= Just sessId)
 
-  pendingMonitors
+  leaderState
+    . pendingMonitors
     %= Map.filterWithKey
       (\reqId _ -> clientRequestSessionId reqId /= Just sessId)
 
 -- | Updates the commit index. Returns 'True' if some log entries can be applied,
 -- and 'False' otherwise.
 updateCommitIndex :: (Ord node, Monad m) => RaftT entry monitor node result state m Bool
-updateCommitIndex = do
-  commitIndex' <- use commitIndex
-  entries <- use commandLog
-  ourTerm <- use term
-  durable <- use durableIndex
-  matchIndices <- use followerProgress <&> fmap (view matchIndex)
-  s <- self
-  clusterConf <- use clusterConfiguration
+updateCommitIndex = preuse leaderState >>= maybe (pure False) advance
+  where
+    advance leader = do
+      commitIndex' <- use commitIndex
+      entries <- use commandLog
+      ourTerm <- use term
+      let durable = leader ^. durableIndex
+          matchIndices = view matchIndex <$> leader ^. followerProgress
+      s <- self
+      clusterConf <- use clusterConfiguration
 
-  let -- Note that 'matchIndices' do not include the leader,
-      -- so we take the leader into account by inserting it
-      -- with the other match indices at its 'durableIndex'
-      allMatchIndices = Map.insert s durable matchIndices
+      let -- Note that 'matchIndices' do not include the leader,
+          -- so we take the leader into account by inserting it
+          -- with the other match indices at its 'durableIndex'
+          allMatchIndices = Map.insert s durable matchIndices
 
-      candidates =
-        takeWhile (> commitIndex')
-          $ Set.toDescList
-          $ Set.fromList
-          $ map (min (Log.lastLogIndex entries)) (Map.elems allMatchIndices)
+          candidates =
+            takeWhile (> commitIndex')
+              $ Set.toDescList
+              $ Set.fromList
+              $ map (min (Log.lastLogIndex entries)) (Map.elems allMatchIndices)
 
-      hasQuorumAt ix =
-        hasQuorum clusterConf (Map.keysSet (Map.filter (>= ix) allMatchIndices))
+          hasQuorumAt ix =
+            hasQuorum clusterConf (Map.keysSet (Map.filter (>= ix) allMatchIndices))
 
-      isFromOurTerm ix = case entries Log.!? ix of
-        Found (entryTerm, _, _) -> entryTerm == ourTerm
-        _ -> False
+          isFromOurTerm ix = case entries Log.!? ix of
+            Found (entryTerm, _, _) -> entryTerm == ourTerm
+            _ -> False
 
-  case Foldable.find hasQuorumAt candidates of
-    Just ix | isFromOurTerm ix -> do
-      setCommitIndex ix
-      trace (`CommitIndexIncreasedTo` ix)
-      pure True
-    _ -> pure False
+      case Foldable.find hasQuorumAt candidates of
+        Just ix | isFromOurTerm ix -> do
+          setCommitIndex ix
+          trace (`CommitIndexIncreasedTo` ix)
+          pure True
+        _ -> pure False
 
 setCommitIndex :: (Monad m) => LogIndex -> RaftT entry monitor node result state m ()
 setCommitIndex ix = do
@@ -546,7 +573,7 @@ applyCommittedEntries = do
             results
               & concatMap
                 ( \case
-                    CR (CommandResponse result reqId) -> [(reqId, NonEmpty.singleton (ResponsePayload result))]
+                    Impl.CR (CommandResponse result reqId) -> [(reqId, NonEmpty.singleton (ResponsePayload result))]
                     -- Monitors aren't in 'currentClientRequests'; they're notified below
                     MR _ -> []
                     SRR (SessionRegistrationResponse sessId reqId) -> [(reqId, NonEmpty.singleton (SessionRegistered sessId cv))]
@@ -554,8 +581,7 @@ applyCommittedEntries = do
               & Map.fromListWith (<>)
               & Map.map NonEmpty.reverse -- Necessary because 'fromListWith' reverses order of applied commands
       for_ (Map.toList resultsByReqId) $ \(reqId, responses) ->
-        use currentClientRequests
-          <&> Map.lookup reqId
+        preuse (leaderState . currentClientRequests . at reqId . _Just)
           >>= \case
             Nothing -> pure () -- TODO: isn't this unexpected?
             Just requester -> do
@@ -573,7 +599,7 @@ applyCommittedEntries = do
                   ResponsePayload r -> trace (`CommandResultResponded` CommandResponse r reqId)
                   SessionRegistered sessId _ -> trace (`SessionRegistrationResponded` SessionRegistrationResponse sessId reqId)
                   _ -> pure () -- TODO: trace non-command responses
-              currentClientRequests %= Map.delete reqId
+              leaderState . currentClientRequests %= Map.delete reqId
 
       for_ results $ \case
         MR (MonitorResponse client result reqId) -> notifyMonitor client reqId result
@@ -632,17 +658,16 @@ updateTerm update = do
 updateMatchIndex ::
   (Ord node, Monad m) =>
   node -> LogIndex -> RaftT entry monitor node result state m ()
-updateMatchIndex responder ackedIndex = do
-  follower <- use (followerProgress . at responder) <&> fromMaybe (newFollowerState 0)
-  let newMatch = max ackedIndex (follower ^. matchIndex)
-  followerProgress
-    . at responder
-    .= Just
-      ( follower
-          & matchIndex .~ newMatch
-          & nextIndex %~ max (succ newMatch)
-          & replicating .~ True
-      )
+updateMatchIndex responder ackedIndex =
+  leaderState . followerProgress . at responder %= \mProgress ->
+    let progress = fromMaybe (newFollowerProgress 0) mProgress
+        newMatch = max ackedIndex (progress ^. matchIndex)
+     in Just
+          ( progress
+              & matchIndex .~ newMatch
+              & nextIndex %~ max (succ newMatch)
+              & replicating .~ True
+          )
 
 -- | Set up a callback for a client request
 --
@@ -666,7 +691,7 @@ acceptClientRequests requests = do
   forMaybeM requests $ \(Request clientReqId clientId lowestOutstandingSeqNum payload) -> do
     case payload of
       RegisterSession nonce -> do
-        currentClientRequests %= Map.insert clientReqId clientId
+        leaderState . currentClientRequests %= Map.insert clientReqId clientId
         let sessionId = newSessionId nonce
         pure $ Just $ LogEntrySessionRegistered clientReqId sessionId clientId
       Heartbeat -> do
@@ -687,22 +712,22 @@ acceptClientRequests requests = do
           -- Read-only requests don't go to the log, and so
           -- we need to persist more information about them.
           Read runRead -> do
-            readOnlySequenceNum += 1
-            rseq <- use readOnlySequenceNum
-            pendingReadRequests
-              %= Map.insert
-                clientReqId
-                ( PendingRead
-                    { _pendingReadTerm = ourTerm,
-                      _pendingReadLogIndex = ci,
-                      _pendingReadClient = clientId,
-                      _pendingReadLeaderAcknowledgedBy = Set.singleton s,
-                      _pendingReadProjection = runRead,
-                      _pendingReadSequenceNum = rseq
-                    }
-                )
+            leaderState %= \leader ->
+              let rseq = succ (leader ^. readOnlySequenceNum)
+                  pendingRead =
+                    PendingRead
+                      { _pendingReadTerm = ourTerm,
+                        _pendingReadLogIndex = ci,
+                        _pendingReadClient = clientId,
+                        _pendingReadLeaderAcknowledgedBy = Set.singleton s,
+                        _pendingReadProjection = runRead,
+                        _pendingReadSequenceNum = rseq
+                      }
+               in leader
+                    & readOnlySequenceNum .~ rseq
+                    & pendingReadRequests %~ Map.insert clientReqId pendingRead
             trace (\ctx -> ReadOnlyQueryQueued ctx ci entry)
-          Transition {} -> currentClientRequests %= Map.insert clientReqId clientId
+          Transition {} -> leaderState . currentClientRequests %= Map.insert clientReqId clientId
         pure $ Just $ LogEntryCommand $ Command clientReqId lowestOutstandingSeqNum entry
       RequestPayload (Notify monitor) -> do
         let runMonitor = onRegistration (toMonitor monitor)
@@ -711,7 +736,8 @@ acceptClientRequests requests = do
         case runMonitor currState of
           Just result -> notifyMonitor clientId clientReqId result
           Nothing ->
-            pendingMonitors
+            leaderState
+              . pendingMonitors
               %= Map.insert
                 clientReqId
                 ( PendingMonitor
@@ -814,7 +840,7 @@ isClusterMember = do
 -- | Check if any of the pending read only queries
 -- can be served. If they can, serve them!
 serveReadOnlyQueries :: (Ord node, MonadAsync m) => RaftT entry monitor node result state m ()
-serveReadOnlyQueries = whenRole Leader $ do
+serveReadOnlyQueries = withLeader $ \leader -> do
   clusterConf <- use clusterConfiguration
   appIx <- use lastApplied
   ourTerm <- use term
@@ -827,13 +853,12 @@ serveReadOnlyQueries = whenRole Leader $ do
         NotFound -> False
 
       canBeServed pendingRead =
-        -- TODO: what if it's an old term? How could this even be possible?
         (pendingRead ^. pendingReadTerm == ourTerm)
           && appliedInOurTerm
           && (pendingRead ^. pendingReadLogIndex <= appIx)
           && hasQuorum clusterConf (pendingRead ^. pendingReadLeaderAcknowledgedBy)
 
-  (ready, notReady) <- use pendingReadRequests <&> Map.partition canBeServed
+  let (ready, notReady) = Map.partition canBeServed (leader ^. pendingReadRequests)
 
   st <- use internalState
   for_ (Map.toList ready) $ \(reqId, request) -> do
@@ -849,7 +874,7 @@ serveReadOnlyQueries = whenRole Leader $ do
 
     trace (`CommandResultResponded` CommandResponse result reqId)
 
-  pendingReadRequests .= notReady
+  leaderState . pendingReadRequests .= notReady
 
 -- | Apply a snapshot to the internal state.
 --
@@ -1023,7 +1048,7 @@ setClusterMembership entryIndex clusterConf = do
     ps <- peers
     lastIx <- use commandLog <&> Log.lastLogIndex
     -- Pre-emptively prepare state for new membership
-    followerProgress %= \m -> Map.fromSet (\p -> Map.findWithDefault (newFollowerState (succ lastIx)) p m) ps
+    leaderState . followerProgress %= \m -> Map.fromSet (\p -> Map.findWithDefault (newFollowerProgress (succ lastIx)) p m) ps
     unless (s `Set.member` allNodes clusterConf) becomeNonMember
 
 proposeClusterMembership ::
@@ -1085,14 +1110,9 @@ becomeLeader ::
   ) =>
   RaftT entry monitor node result state m ()
 becomeLeader = do
-  role .= Leader
-  self <&> Just >>= assign currentLeader
-  yesVotes .= Set.empty
-
   lastIx <- use commandLog <&> Log.lastLogIndex
-  peers <&> Map.fromSet (const (newFollowerState (lastIx + 1))) >>= assign followerProgress
-
-  durableIndex .= lastIx
+  progress <- peers <&> Map.fromSet (const (newFollowerProgress (lastIx + 1)))
+  roleState .= LR (newLeaderState progress lastIx)
 
   trace LeaderElected
 
@@ -1112,33 +1132,30 @@ becomeLeader = do
 -- | Reply to clients that the leader is stepping down. This function does nothing
 -- if the role isn't 'Leader'
 leaderStepDown :: (MonadAsync m, Ord node) => Maybe node -> RaftT entry monitor node result state m ()
-leaderStepDown mNewLeader = whenRole Leader $ do
+leaderStepDown mNewLeader = withLeader $ \leader -> do
   -- Wait for writes to complete
   persistQueue <- view persistenceQueue
   lift $ atomically $ isEmptyTQueue persistQueue >>= check
 
-  clientReqs <- use currentClientRequests
   cv <- currentClusterView
-  for_ (Map.toList clientReqs) $ \(reqId, requester) -> do
+  for_ (Map.toList (leader ^. currentClientRequests)) $ \(reqId, requester) -> do
     sendClientResponse requester (Response reqId mNewLeader (NotLeader cv))
 
-  currentClientRequests .= mempty
+  leaderState . currentClientRequests .= mempty
 
-  readRequests <- use pendingReadRequests
-  for_ (Map.toList readRequests) $ \(reqId, request) -> do
+  for_ (Map.toList (leader ^. pendingReadRequests)) $ \(reqId, request) -> do
     sendClientResponse
       (request ^. pendingReadClient)
       (Response reqId mNewLeader (NotLeader cv))
 
-  pendingReadRequests .= mempty
+  leaderState . pendingReadRequests .= mempty
 
-  monitors <- use pendingMonitors
-  for_ (Map.toList monitors) $ \(reqId, monitor) -> do
+  for_ (Map.toList (leader ^. pendingMonitors)) $ \(reqId, monitor) -> do
     sendClientResponse
       (monitor ^. pendingMonitorClient)
       (Response reqId mNewLeader (NotLeader cv))
 
-  pendingMonitors .= mempty
+  leaderState . pendingMonitors .= mempty
 
 becomeFollower ::
   ( MonadMVar m,
@@ -1153,12 +1170,12 @@ becomeFollower mLeaderNodeId = do
   leaderStepDown mLeaderNodeId
   resetHeartBeatTimer
   resetElectionTimer
-  r <- use role
-  unless (r == Follower) $ do
-    trace BecameFollower
-    role .= Follower
-
-  currentLeader .= mLeaderNodeId
+  use roleState >>= \case
+    FR follower ->
+      roleState .= FR (follower & followerLeader .~ mLeaderNodeId)
+    _ -> do
+      trace BecameFollower
+      roleState .= FR (newFollowerState mLeaderNodeId)
 
 becomeCandidate ::
   ( Ord node,
@@ -1169,26 +1186,20 @@ becomeCandidate ::
   RaftT entry monitor node result state m ()
 becomeCandidate = do
   trace BecameCandidate
-  role .= Candidate
-
-  currentLeader .= Nothing
-
-  -- The following pieces of state are only useful to leaders
-  followerProgress .= mempty
-
   s <- self
+  roleState .= CR (CandidateState (Set.singleton s))
+
   term += 1
   w <- view implementation <&> writeTerm . persistence
   thisTerm <- use term
   lift (w s thisTerm)
 
   voteFor (Just s)
-  yesVotes .= Set.singleton s
 
   resetElectionTimer
 
   checkElection -- there might only be a single node in the cluster
-  r <- use role
+  r <- currentRole
   when (r == Candidate) $ do
     currentTerm <- use term
     (lastLogTerm, lastLogIx) <- use commandLog <&> Log.lastLogInfo
@@ -1214,11 +1225,12 @@ startPreVote ::
   RaftT entry monitor node result state m ()
 startPreVote = do
   s <- self
-  currentLeader .= Nothing
-  yesVotes .= Set.singleton s
+  let ownVote = Set.singleton s
+  whenRole Follower $
+    roleState .= FR (FollowerState Nothing ownVote)
   resetElectionTimer
-  checkPreVotes
-  r <- use role
+  checkPreVotes ownVote
+  r <- currentRole
   when (r == Follower) $ do
     nextTerm <- use term <&> (+ 1)
     (lastLogTerm, lastLogIx) <- use commandLog <&> Log.lastLogInfo
@@ -1240,9 +1252,11 @@ checkPreVotes ::
     MonadMVar m,
     MonadTimer m
   ) =>
+  -- | Pre-votes received so far
+  Set node ->
   RaftT entry monitor node result state m ()
-checkPreVotes = do
-  q <- hasQuorum <$> use clusterConfiguration <*> use yesVotes
+checkPreVotes preVotes = do
+  q <- hasQuorum <$> use clusterConfiguration <*> pure preVotes
   when q becomeCandidate
 
 checkElection ::
@@ -1252,20 +1266,22 @@ checkElection ::
     MonadTimer m
   ) =>
   RaftT entry monitor node result state m ()
-checkElection = do
-  q <- hasQuorum <$> use clusterConfiguration <*> use yesVotes
-  when q becomeLeader
+checkElection =
+  use roleState >>= \case
+    CR candidate -> do
+      q <- hasQuorum <$> use clusterConfiguration <*> pure (candidate ^. candidateVotes)
+      when q becomeLeader
+    _ -> pure ()
 
 becomeNonMember ::
   (MonadMVar m, MonadAsync m, Ord node) =>
   RaftT entry monitor node result state m ()
 becomeNonMember = do
-  r <- use role
+  r <- currentRole
   leaderStepDown Nothing
   unless (r == NonMember) $ do
     trace BecameNonMember
-    role .= NonMember
-  currentLeader .= Nothing
+    roleState .= NMR
 
 resetHeartBeatTimer ::
   ( MonadAsync m,
