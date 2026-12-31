@@ -865,6 +865,8 @@ handleAdminRequest (Request reqId adminId _lowestOutstandingSeqNum Heartbeat) = 
   mLeader <- currentLeader
   clusterView <- currentClusterView
   Transformer.sendAdminResponse adminId (Response reqId mLeader (HeartbeatEcho clusterView mempty))
+-- Admins have no monitors to cancel
+handleAdminRequest (Request _ _ _ CancelMonitor) = pure ()
 handleAdminRequest req@(Request reqId adminId _lowestOutstandingSeqNum (RequestPayload command)) = do
   trace (`AdminRequestReceived` req)
   mLeaderId <- currentLeader

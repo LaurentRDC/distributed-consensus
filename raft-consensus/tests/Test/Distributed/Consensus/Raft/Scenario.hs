@@ -5,6 +5,8 @@
 module Test.Distributed.Consensus.Raft.Scenario
   ( Scenario,
     checkScenario,
+    StreamScenario,
+    StreamEvent (..),
     module Control.Monitor,
 
     -- * Helpers
@@ -71,12 +73,25 @@ import Distributed.Consensus.Raft
   )
 import Distributed.Consensus.Raft.Admin (AdminCommand (..), RequestPayload (..))
 import Distributed.Consensus.Raft.Client (ClientOperation (..))
-import Test.Distributed.Consensus.Raft.Client (RaftClientTrace)
+import Test.Distributed.Consensus.Raft.Client (RaftClientTrace, StreamTrace)
 import Test.StateMachine (Watch)
 import Test.Tasty.QuickCheck (Property, classify, counterexample, (.&&.))
 
 type Scenario entry node result state =
   Monitor (RaftTrace entry Watch node result state) ()
+
+type StreamScenario entry result =
+  Monitor (StreamEvent entry result) Bool
+
+data StreamEvent entry result
+  = EntryApplied !LogIndex !entry
+  | FromStream !(StreamTrace result)
+  deriving (Show)
+
+data Observation entry node result state
+  = ClusterEvent !(RaftTrace entry Watch node result state)
+  | ClientRequest !(RaftClientTrace entry node result)
+  | ClientStream !(StreamTrace result)
 
 -- | Check a scenario over a 'Trace'.
 --
@@ -94,27 +109,42 @@ checkScenario ::
     Typeable state
   ) =>
   Scenario entry node result state ->
+  StreamScenario entry result ->
   (acc -> RaftClientTrace entry node result -> acc) ->
   acc ->
   (acc -> Property) ->
   Trace (SimResult a) SimEvent ->
   Property
-checkScenario scenario foldClientRequests initial checkClientRequests =
-  go False 0 [] scenario initial . traceSelectTraceEvents select
+checkScenario scenario streamScenario foldClientRequests initial checkClientRequests =
+  go False 0 [] scenario streamScenario initial . traceSelectTraceEvents select
   where
-    select _ (EventLog dyn) = (Right <$> fromDynamic dyn) <|> (Left <$> fromDynamic dyn)
+    select _ (EventLog dyn) =
+      (ClusterEvent <$> fromDynamic dyn)
+        <|> (ClientRequest <$> fromDynamic dyn)
+        <|> (ClientStream <$> fromDynamic dyn)
     select _ _ = Nothing -- internal io-sim event
-    go !resumed !ix !recent !monitor !acc = \case
-      -- client event
-      Cons (Left other) rest -> go resumed ix recent monitor (foldClientRequests acc other) rest
-      Cons (Right ev) rest -> case feedMonitor ix ev monitor of
+    go !resumed !ix !recent !monitor !stream !acc = \case
+      Cons (ClientRequest request) rest -> go resumed ix recent monitor stream (foldClientRequests acc request) rest
+      Cons (ClientStream streamed) rest -> case feedMonitor ix (FromStream streamed) stream of
+        Left errs -> streamFailure errs
+        Right stream' -> go resumed ix recent monitor stream' acc rest
+      Cons (ClusterEvent ev) rest -> case feedMonitor ix ev monitor of
         Left errs -> failure ((ix, ev) : recent) errs
-        Right monitor' -> go (resumed || resumesMonitor ev) (succ ix) (keepRecent ((ix, ev) : recent)) monitor' acc rest
+        Right monitor' ->
+          let fed = case ev of
+                LogEntryApplied _ _ logIx entry -> feedMonitor ix (EntryApplied logIx entry) stream
+                _ -> Right stream
+           in case fed of
+                Left errs -> streamFailure errs
+                Right stream' -> go (resumed || resumesMonitor ev) (succ ix) (keepRecent ((ix, ev) : recent)) monitor' stream' acc rest
       Nil MainReturn {} -> case endMonitor monitor of
         Left errs -> failure recent errs
-        Right _ ->
-          classify resumed "monitor resumed" $
-            counterexample "No events emitted" (ix > 0) .&&. checkClientRequests acc
+        Right _ -> case endMonitor stream of
+          Left errs -> streamFailure errs
+          Right complete ->
+            classify resumed "monitor resumed"
+              $ classify complete "complete stream"
+              $ counterexample "No events emitted" (ix > 0) .&&. checkClientRequests acc
       Nil (MainException _ _ exc _) -> counterexample ("Simulated exception: " <> displayException exc) False
       Nil (Deadlock {}) -> counterexample "Deadlock detected" False
       Nil Loop -> counterexample "Simulation loop" False
@@ -127,6 +157,9 @@ checkScenario scenario foldClientRequests initial checkClientRequests =
 
     failure recent errs =
       counterexample (Text.unpack $ ppReasonsWithTrace Text.show 3 (reverse recent) errs) False
+
+    streamFailure errs =
+      counterexample (Text.unpack $ ppReasonsWithTrace Text.show 3 [] errs) False
 
     keepRecent evs = let kept = take 3 evs in length kept `seq` kept
 

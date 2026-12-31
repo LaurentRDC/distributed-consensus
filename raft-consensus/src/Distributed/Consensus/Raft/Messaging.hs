@@ -18,6 +18,7 @@ data RequestPayload request
   = RegisterSession !Nonce
   | Heartbeat
   | RequestPayload !request
+  | CancelMonitor
   deriving (Eq, Show, Generic)
 
 request :: RequestPayload request -> Maybe request
@@ -52,6 +53,10 @@ data ResponsePayload node response
   | ResponsePayload !response
   | MonitorPending !LogIndex
   | MonitorHistoryLost
+  | StreamPayload
+      !(Maybe LogIndex) -- starting just after this index
+      !LogIndex -- up-to and including this index
+      !(Maybe response)
   deriving (Eq, Show, Generic)
 
 instance (Binary response, Binary node) => Binary (ResponsePayload node response)

@@ -55,6 +55,7 @@ import Distributed.Consensus.Raft.Domain
 import Distributed.Consensus.Raft.Domain.Admin (AdminRequest, AdminResponse)
 import Distributed.Consensus.Raft.Domain.Client (ClientRequest, ClientRequestId, ClientResponse)
 import Distributed.Consensus.Raft.Log (Log)
+import Distributed.Consensus.Raft.Messaging (ResponsePayload)
 import GHC.Generics (Generic)
 
 -- | Implementation of the Raft protocol.
@@ -266,7 +267,7 @@ data MonitorResponse node result
   = MonitorResponse
       -- | The client to notify
       !node
-      !result
+      !(ResponsePayload node result)
       !ClientRequestId
 
 data SessionRegistrationResponse

@@ -30,6 +30,13 @@ module Distributed.Consensus.Raft.Session
     awaitResult,
     SessionError (..),
 
+    -- ** Streams
+    stream,
+    Stream,
+    nextResults,
+    stopStream,
+    StreamError (..),
+
     -- ** Configuration
     SessionImplementation (..),
     randomNonce,
@@ -58,35 +65,40 @@ import Control.Concurrent.Class.MonadSTM
   ( MonadSTM,
     STM,
     TMVar,
+    TQueue,
     TVar,
     atomically,
     check,
+    flushTQueue,
     modifyTVar',
     newEmptyTMVar,
+    newTQueueIO,
     newTVarIO,
     orElse,
     readTMVar,
     readTVar,
     readTVarIO,
+    retry,
     stateTVar,
     tryPutTMVar,
+    writeTQueue,
     writeTVar,
   )
 import Control.Exception (Exception)
 import Control.Monad (forever, unless, void, when)
-import Control.Monad.Class.MonadAsync (MonadAsync, link, withAsync)
-import Control.Monad.Class.MonadFork (MonadFork)
-import Control.Monad.Class.MonadThrow (MonadMask, MonadThrow (throwIO), bracket)
+import Control.Monad.Class.MonadAsync (MonadAsync (async), async, link, withAsync)
+import Control.Monad.Class.MonadFork (MonadFork (..))
+import Control.Monad.Class.MonadThrow (MonadMask, MonadThrow (throwIO), bracket, onException)
 import Control.Monad.Class.MonadTimer (MonadTimer, registerDelay, threadDelay)
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Control.Retry (RetryPolicyM, RetryStatus (..), applyPolicy, constantDelay, defaultRetryStatus)
 import Data.Foldable (for_, traverse_)
 import Data.Functor ((<&>))
-import Data.List.NonEmpty (NonEmpty)
+import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NonEmpty
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Distributed.Consensus.Raft.Domain (ClusterConfiguration (Simple), ClusterView (ClusterView), LogIndex, Nonce, SequenceNum, SessionId, allNodes)
@@ -152,13 +164,13 @@ withSession self seeds impl f = do
 
   let recvLoop = forever $ do
         implReceiveResponse impl >>= \resp -> do
-          let deliver =
-                readTVar chan.mailbox
-                  -- Using 'tryPutTMVar' here in case a response is duplicated
-                  >>= traverse_ (void . (`tryPutTMVar` resp))
-                    . Map.lookup (responseRequestId resp)
+          let deliver = do
+                mail <- readTVar chan.mailbox
+                -- Using 'tryPutTMVar' here in case a response is duplicated
+                for_ (Map.lookup (responseRequestId resp) mail) $ \box -> void $ tryPutTMVar box resp
 
-          atomically $ case responsePayload resp of
+          isStream <- receiveStream chan resp
+          unless isStream $ atomically $ case responsePayload resp of
             -- Not a final response, so the request remains in the mailbox
             MonitorPending ix ->
               modifyTVar' chan.monitorProgress (Map.adjust (advanceTo (Just ix)) (responseRequestId resp))
@@ -166,7 +178,11 @@ withSession self seeds impl f = do
             -- has timed out in the meantime
             HeartbeatEcho _ upTo -> do
               modifyTVar' chan.monitorProgress $
-                Map.map (\monitor -> advanceTo (Map.lookup monitor.monitorSeqNum upTo) monitor)
+                Map.map $ \monitor ->
+                  -- Streams only progress through their items
+                  if isJust monitor.monitorStream
+                    then monitor
+                    else advanceTo (Map.lookup monitor.monitorSeqNum upTo) monitor
               deliver
             _ -> deliver
 
@@ -228,17 +244,20 @@ data Channel id node request response m
     clusterView :: !(TVar m (ClusterView node)),
     implementation :: SessionImplementation id node request response m,
     mailbox :: TVar m (Map id (TMVar m (Response id node response))),
-    monitorProgress :: TVar m (Map id (Monitor id node request))
+    monitorProgress :: TVar m (Map id (Monitor id node request response m))
   }
 
-data Monitor id node request
+data Monitor id node request response m
   = Monitor
   { monitorSeqNum :: !SequenceNum,
     monitorUpTo :: !(Maybe LogIndex),
-    monitorResume :: Maybe LogIndex -> Request id node request
+    monitorResume :: Maybe LogIndex -> Request id node request,
+    -- | For streaming monitors only: where to put results, and why the stream
+    -- has ended, if it has
+    monitorStream :: !(Maybe (TQueue m response, TVar m (Maybe StreamError)))
   }
 
-advanceTo :: Maybe LogIndex -> Monitor id node request -> Monitor id node request
+advanceTo :: Maybe LogIndex -> Monitor id node request response m -> Monitor id node request response m
 advanceTo upTo monitor = monitor {monitorUpTo = max upTo monitor.monitorUpTo}
 
 data Session id node request response m
@@ -310,6 +329,15 @@ data SessionError
   deriving (Eq, Show, Ord)
 
 instance Exception SessionError
+
+-- | Why a stream has no more results
+data StreamError
+  = StreamSessionError SessionError
+  | -- | The stream has been stopped with 'stopStream'
+    StreamIsStopped
+  deriving (Eq, Show, Ord)
+
+instance Exception StreamError
 
 data UnexpectedResponse = UnexpectedResponse
   deriving (Eq, Show)
@@ -447,9 +475,125 @@ awaitResult session mkPayload = do
           Left NoKnownLeader -> threadDelay 100_000 >> subscribe
           result -> pure result
   bracket
-    (atomically $ modifyTVar' progress (Map.insert reqId (Monitor seqNum Nothing resumeFrom)))
+    (atomically $ modifyTVar' progress (Map.insert reqId (Monitor seqNum Nothing resumeFrom Nothing)))
     (\_ -> atomically $ modifyTVar' progress (Map.delete reqId))
     (const subscribe)
+
+-- | Handle to a streaming monitor. Use 'nextResults' to block until
+-- results are available, and 'stopStream' to, well, stop the stream.
+data Stream m response
+  = Stream
+  { streamQueue :: TQueue m response,
+    streamEnd :: TVar m (Maybe StreamError),
+    streamDeregister :: m ()
+  }
+
+-- | Pull results from the stream. 'nextResults' will block until either at least
+-- one response has been received, or an error is surfaced.
+nextResults :: (MonadSTM m) => Stream m response -> m (Either StreamError (NonEmpty response))
+nextResults s =
+  atomically $
+    flushTQueue s.streamQueue >>= \case
+      result : results -> pure $ Right (result :| results)
+      [] -> readTVar s.streamEnd >>= maybe retry (pure . Left)
+
+-- | Stop a stream. Results already received can still be read with 'nextResults'.
+stopStream :: Stream m response -> m ()
+stopStream = streamDeregister
+
+-- | Register a streaming monitor, and wait for the cluster to acknowledge it.
+--
+-- Results are collected in the background, until 'stopStream' is called.
+stream ::
+  (MonadSTM m, MonadMask m, Ord id) =>
+  Session id node request response m ->
+  -- | Request, given the progress that has already been reported
+  (Maybe LogIndex -> request) ->
+  m (Either SessionError (Stream m response))
+stream session mkPayload = do
+  (seqNum, req) <- newRequest session Untracked (RequestPayload (mkPayload Nothing))
+  queue <- newTQueueIO
+  end <- newTVarIO Nothing
+  let chan = session.channel
+      reqId = req.requestId
+      resumeFrom upTo = req {requestPayload = RequestPayload (mkPayload upTo)}
+      deregister = atomically $ modifyTVar' chan.monitorProgress (Map.delete reqId)
+      stop = do
+        -- An earlier error takes precedence
+        atomically (modifyTVar' end (<|> Just StreamIsStopped)) >> deregister
+        cancelMonitor chan reqId
+
+      subscribe = do
+        atomically $ modifyTVar' chan.monitorProgress (Map.insert reqId (Monitor seqNum Nothing resumeFrom (Just (queue, end))))
+        resumeStream chan reqId
+        atomically $ do
+          monitors <- readTVar chan.monitorProgress
+          case Map.lookup reqId monitors >>= monitorUpTo of
+            Just _ -> pure $ Right (Stream queue end stop)
+            Nothing ->
+              readTVar end >>= \case
+                Just (StreamSessionError err) -> pure $ Left err
+                _ -> retry
+
+  result <- subscribe `onException` deregister
+  either (const deregister) (const (pure ())) result
+  pure result
+
+-- | Ask the current leader to (re-)register a stream
+resumeStream :: (MonadSTM m, Ord id) => Channel id node request response m -> id -> m ()
+resumeStream chan reqId = do
+  (target, monitors) <- atomically ((,) <$> readTVar chan.leader <*> readTVar chan.monitorProgress)
+  for_ (Map.lookup reqId monitors) $ \monitor ->
+    chan.implementation.implSendRequest target (monitor.monitorResume monitor.monitorUpTo)
+
+cancelMonitor :: (MonadSTM m) => Channel id node request response m -> id -> m ()
+cancelMonitor chan reqId = do
+  target <- readTVarIO chan.leader
+  chan.implementation.implSendRequest target (Request reqId chan.node 0 CancelMonitor)
+
+-- | Handle a response which concerns a stream. Returns 'False' if it doesn't.
+receiveStream ::
+  (MonadFork m, MonadTimer m, Ord id, MonadAsync m) =>
+  Channel id node request response m ->
+  Response id node response ->
+  m Bool
+receiveStream chan resp@(Response reqId _ payload) = do
+  monitors <- readTVarIO chan.monitorProgress
+  case (Map.lookup reqId monitors, payload) of
+    (Just monitor@Monitor {monitorStream = Just (queue, end)}, _) -> do
+      observe chan resp
+      case payload of
+        StreamPayload previous ix result -> do
+          let upTo = monitor.monitorUpTo
+              -- We have everything up to where this item starts
+              contiguous = maybe (isNothing upTo) (\p -> Just p <= upTo) previous
+          -- 'recvLoop' is the only writer of the progress of streams
+          if contiguous
+            then
+              -- Anything else is a duplicate, e.g. replayed by a new leader
+              when (upTo < Just ix) $ atomically $ do
+                current <- readTVar chan.monitorProgress
+                -- The stream may have been stopped in the meantime
+                when (Map.member reqId current) $ do
+                  writeTVar chan.monitorProgress (Map.adjust (advanceTo (Just ix)) reqId current)
+                  traverse_ (writeTQueue queue) result
+            -- We have missed some items
+            else when (isJust previous) $ resumeStream chan reqId
+        NotLeader _ -> void $ async $ do
+          threadDelay 100_000
+          resumeStream chan reqId
+        MonitorHistoryLost -> atomically $ do
+          writeTVar end (Just (StreamSessionError MonitorFailed))
+          modifyTVar' chan.monitorProgress (Map.delete reqId)
+        _ -> pure ()
+      pure True
+    -- The stream was stopped, but the leader doesn't know about it
+    (Nothing, StreamPayload {}) -> do
+      observe chan resp
+      cancelMonitor chan reqId
+      pure True
+    -- Response isn't associated with a stream
+    _ -> pure False
 
 heartbeat ::
   (MonadTimer m, MonadMask m, Ord id, Ord node) =>
@@ -592,6 +736,7 @@ observe chan (Response _ mClusterLeader payload) = atomically $ do
     mClusterView (ResponsePayload {}) = Nothing
     mClusterView (MonitorPending {}) = Nothing
     mClusterView MonitorHistoryLost = Nothing
+    mClusterView (StreamPayload {}) = Nothing
 
 -- Differentiating between an exhausted retry policy and a timeout.
 data Pause

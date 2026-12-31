@@ -5,6 +5,7 @@ module Test.Distributed.Consensus.Raft.Client
 
     -- * Client tracing
     RaftClientTrace (..),
+    StreamTrace (..),
   )
 where
 
@@ -92,3 +93,8 @@ data RaftClientTrace entry node result
     rctEvent :: Linearizable.Event Word64 (entry, Maybe result)
   }
   deriving (Eq, Show)
+
+data StreamTrace result
+  = Streamed !result
+  | StreamAborted
+  deriving (Show)

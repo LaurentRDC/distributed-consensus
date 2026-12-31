@@ -402,14 +402,22 @@ applyEntry
     ms <- preuse (leaderState . pendingMonitors) <&> fold
     let monitorNotifs =
           Map.mapMaybeWithKey
-            ( \rid (PendingMonitor client scannedUpTo runMonitor) ->
-                -- A resumed monitor may be ahead of us, in case the leader has just changed
-                if applied && entryIndex > scannedUpTo
-                  then (\result -> MonitorResponse client result rid) <$> runMonitor entry newState
-                  else Nothing
+            ( \rid (PendingMonitor client scannedUpTo runMonitor lifecycle) ->
+                let payload result = case lifecycle of
+                      OneShot -> ResponsePayload result
+                      Stream -> StreamPayload (Just scannedUpTo) entryIndex (Just result)
+                 in -- A resumed monitor may be ahead of us, in case the leader has just changed
+                    if applied && entryIndex > scannedUpTo
+                      then (\result -> MonitorResponse client (payload result) rid) <$> runMonitor entry newState
+                      else Nothing
             )
             ms
-    leaderState . pendingMonitors %= (`Map.withoutKeys` Map.keysSet monitorNotifs)
+        -- One-shot monitors are done once triggered, while streams remain
+        -- until cancelled, or until the session is evicted
+        advance pending _ = case pending ^. pendingMonitorLifecycle of
+          OneShot -> Nothing
+          Stream -> Just (pending & pendingMonitorUpTo .~ entryIndex)
+    leaderState . pendingMonitors %= \pending -> Map.differenceWith advance pending monitorNotifs
     for_ (Map.keys monitorNotifs) $ \rid -> trace (\ctx -> MonitorTriggered ctx rid entryIndex)
 
     -- We update the internal state in one step since this is in the hot loop.
@@ -609,7 +617,7 @@ applyCommittedEntries = do
               leaderState . currentClientRequests %= Map.delete reqId
 
       for_ results $ \case
-        MR (MonitorResponse client result reqId) -> notifyMonitor client reqId result
+        MR (MonitorResponse client payload reqId) -> sendMonitorResponse client reqId payload
         _ -> pure ()
 
     view configuration <&> maxLogLength >>= \case
@@ -733,6 +741,12 @@ acceptClientRequests requests = do
           sendClientResponse
             clientId
             (Response clientReqId (Just s) (HeartbeatEcho cv progress))
+
+          for_ (Map.toList monitors) $ \(rid, pending) ->
+            when (clientRequestSessionId rid == Just sessionId && pending ^. pendingMonitorLifecycle == Stream) $ do
+              let upTo = pending ^. pendingMonitorUpTo
+              leaderState . pendingMonitors %= Map.adjust (pendingMonitorUpTo .~ max appliedIx upTo) rid
+              sendMonitorResponse clientId rid (StreamPayload (Just upTo) (max appliedIx upTo) Nothing)
         pure Nothing
       RequestPayload (Apply entry) -> do
         case sm entry of
@@ -765,7 +779,7 @@ acceptClientRequests requests = do
               Nothing -> do
                 leaderState
                   . pendingMonitors
-                  %= Map.insert clientReqId (PendingMonitor clientId scannedUpTo onStateTransition)
+                  %= Map.insert clientReqId (PendingMonitor clientId scannedUpTo onStateTransition OneShot)
                 sendMonitorResponse clientId clientReqId (MonitorPending scannedUpTo)
                 trace (\ctx -> MonitorRegistered ctx clientReqId scannedUpTo)
 
@@ -790,6 +804,40 @@ acceptClientRequests requests = do
                     trace (\ctx -> MonitorTriggered ctx clientReqId ix)
                     notifyMonitor clientId clientReqId result
                   [] -> synchronize (max scannedUpTo appliedIx) Nothing
+        pure Nothing
+      RequestPayload (Watch monitor mUpTo) -> do
+        let StateMachineMonitor {onRegistration, onStateTransition} = toMonitor monitor
+        appliedIx <- use lastApplied
+
+        items <- case mUpTo of
+          Nothing -> use internalState <&> \st -> Just [(Nothing, appliedIx, onRegistration st)]
+          Just scannedUpTo -> do
+            history <- use stateHistory
+            let step st entry = fst (runStateMachineStep (sm entry) st)
+            pure $
+              History.replayAfter step scannedUpTo history <&> \transitions ->
+                let (indices, results) =
+                      unzip [(ix, result) | (ix, entry, st) <- transitions, Just result <- [onStateTransition entry st]]
+                 in zip3
+                      (map Just (scannedUpTo : indices))
+                      (indices <> [max scannedUpTo appliedIx])
+                      (map Just results <> [Nothing])
+
+        case items of
+          Nothing -> sendMonitorResponse clientId clientReqId MonitorHistoryLost
+          Just replayed -> do
+            let seenUpTo = maybe appliedIx (max appliedIx) mUpTo
+            leaderState
+              . pendingMonitors
+              %= Map.insert clientReqId (PendingMonitor clientId seenUpTo onStateTransition Stream)
+            trace (\ctx -> MonitorRegistered ctx clientReqId seenUpTo)
+            for_ replayed $ \(previous, ix, result) -> do
+              for_ result $ \_ -> trace (\ctx -> MonitorTriggered ctx clientReqId ix)
+              sendMonitorResponse clientId clientReqId (StreamPayload previous ix result)
+
+        pure Nothing
+      CancelMonitor -> do
+        leaderState . pendingMonitors %= Map.delete clientReqId
         pure Nothing
   where
     forMaybeM xs f = fmap catMaybes (mapM f (NonEmpty.toList xs))

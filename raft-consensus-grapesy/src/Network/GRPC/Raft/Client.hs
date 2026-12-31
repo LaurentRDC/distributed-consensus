@@ -35,6 +35,10 @@ module Network.GRPC.Raft.Client
     sendRequest,
     SessionError (..),
 
+    -- ** Monitors
+    awaitMonitor,
+    withStreamingMonitor,
+
     -- * Other exports
     Microseconds,
   )
@@ -91,3 +95,28 @@ withSession trusted peers f = do
             peers
             impl
             f
+
+-- | Wait until the state of the cluster satisfies a monitor, and return
+-- the monitor's result.
+--
+-- @since 0.4.0.0
+awaitMonitor ::
+  ClientSession entry monitor Node result IO ->
+  monitor ->
+  IO (Either SessionError result)
+awaitMonitor = Generic.awaitMonitor
+
+-- | Register a streaming monitor with the cluster and consume its output.
+--
+-- The stream guarantees that it will either see all state transitions, only once,
+-- and in order, OR 'withStreamingMonitor' will return a 'SessionError'.
+--
+-- @since 0.4.0.0
+withStreamingMonitor ::
+  ClientSession entry monitor Node result IO ->
+  monitor ->
+  -- | The continuation is given a function to read results from the stream.
+  -- This function blocks until results are available.
+  (IO (NonEmpty result) -> IO a) ->
+  IO (Either SessionError a)
+withStreamingMonitor = Generic.withStreamingMonitor

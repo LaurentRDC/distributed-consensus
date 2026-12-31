@@ -6,6 +6,7 @@
 module Test.Distributed.Consensus.Raft.Properties
   ( FaultInjection (..),
     allProperties,
+    streamSeesEveryTransitionProperty,
   )
 where
 
@@ -16,6 +17,7 @@ import Control.Monitor
     assert,
     both,
     eventually,
+    nonEmptyStep,
     predicate,
     step,
     whenever,
@@ -25,6 +27,8 @@ import Data.Foldable (for_, toList)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
+import Data.Sequence (ViewL (..), (|>))
+import qualified Data.Sequence as Seq
 import qualified Data.Set as Set
 import qualified Data.Text as Text
 import Distributed.Consensus.Raft
@@ -41,8 +45,11 @@ import Distributed.Consensus.Raft
     Term,
   )
 import Distributed.Consensus.Raft.Client (ClientOperation (..), RequestPayload (..))
+import Test.Distributed.Consensus.Raft.Client (StreamTrace (..))
 import Test.Distributed.Consensus.Raft.Scenario
   ( Scenario,
+    StreamEvent (..),
+    StreamScenario,
     clusterMembershipChangeCompleted,
     clusterMembershipChangeInitiated,
     commandReceived,
@@ -103,6 +110,46 @@ allProperties fires faultInjection =
         FaultInjection -> []
    in void $
         allOf (coreRaftProperties <> otherProperties <> noFaultProperties)
+
+-- | Check that a stream opened before any command was sent reports every state
+-- transition, in order, exactly once. With faults, the stream may be cut short,
+-- but it is still expected to be contiguous.
+--
+-- Only the results which the client has yet to receive are kept in memory.
+streamSeesEveryTransitionProperty ::
+  (Eq result, Show result) =>
+  FaultInjection ->
+  -- | State transition, and the result that the stream should report for it
+  (state -> entry -> (state, Maybe result)) ->
+  -- | Initial state
+  state ->
+  StreamScenario entry result
+streamSeesEveryTransitionProperty faultInjection transition initialState =
+  go initialState 0 Seq.empty <?> "A stream missed or repeated a state transition"
+  where
+    go !state !lastIx !due =
+      awaitEvent due $ \case
+        -- Every node applies the same entries; only the first time matters
+        EntryApplied ix entry
+          | ix > lastIx ->
+              let (state', result) = transition state entry
+               in go state' ix (maybe due (due |>) result)
+          | otherwise -> go state lastIx due
+        FromStream (Streamed result) -> case Seq.viewl due of
+          expected :< rest -> do
+            assert
+              ("Expected " <> Text.show expected <> " but received " <> Text.show result)
+              (result == expected)
+            go state lastIx rest
+          EmptyL -> fail ("Received " <> show result <> " without a matching state transition")
+        FromStream StreamAborted -> aborted
+
+    -- Without faults, the stream cannot end while results are outstanding
+    awaitEvent due = case faultInjection of
+      NoFaultInjection | not (Seq.null due) -> nonEmptyStep
+      _ -> step (Seq.null due)
+
+    aborted = step False (const aborted)
 
 -- | Ensure that in each term where a leader is elected, no other leader
 -- is elected

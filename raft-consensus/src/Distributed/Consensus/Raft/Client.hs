@@ -1,3 +1,4 @@
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE RankNTypes #-}
 
@@ -92,6 +93,7 @@ module Distributed.Consensus.Raft.Client
 
     -- ** Monitors
     awaitMonitor,
+    withStreamingMonitor,
 
     -- ** Configuration
     ClientImplementation (..),
@@ -123,10 +125,16 @@ where
 import Control.Concurrent.Class.MonadSTM
   ( MonadSTM,
     STM,
+    atomically,
+    newEmptyTMVarIO,
+    retry,
+    takeTMVar,
+    tryPutTMVar,
   )
-import Control.Monad.Class.MonadAsync (MonadAsync)
+import Control.Monad (void)
+import Control.Monad.Class.MonadAsync (MonadAsync (race))
 import Control.Monad.Class.MonadFork (MonadFork)
-import Control.Monad.Class.MonadThrow (MonadMask)
+import Control.Monad.Class.MonadThrow (MonadMask, bracket, throwIO)
 import Control.Monad.Class.MonadTimer (MonadTimer)
 import Data.List.NonEmpty (NonEmpty)
 import Distributed.Consensus.Raft.Domain (Nonce (..))
@@ -147,6 +155,7 @@ import Distributed.Consensus.Raft.Session
     Session,
     SessionError (..),
     SessionImplementation (..),
+    StreamError (..),
     defaultHeartbeatInterval,
     defaultRetryPolicy,
     randomNonce,
@@ -176,6 +185,7 @@ import Distributed.Consensus.Raft.Timer (Microseconds)
 --       RequestPayload (Apply n) -> ResponsePayload <$> atomicModifyIORef' total (\t -> (t + n, t + n))
 --       -- This example doesn't use monitors
 --       RequestPayload (Notify v _) -> absurd v
+--       RequestPayload (Watch v _) -> absurd v
 --     send node req = reply req >>= writeChan inbox . Response (requestId req) (Just node)
 --     recv = readChan inbox
 -- :}
@@ -376,7 +386,9 @@ sendRequest (ClientPendingRequest pending) timeout =
 --
 -- Once the leader has acknowledged the monitor, it is *guaranteed* to be run on
 -- every subsequent state transition, even across leader changes. If this can't
--- be honoured, then @'Left' 'MonitorFailed'@ is returned.
+-- be honoured, then @'Left' 'SessionError'@ is returned.
+--
+-- @since 0.4.0.0
 awaitMonitor ::
   (MonadTimer m, MonadMask m, Ord node) =>
   ClientSession entry monitor node result m ->
@@ -384,3 +396,38 @@ awaitMonitor ::
   m (Either SessionError result)
 awaitMonitor (ClientSession session) monitor =
   Session.awaitResult session (Notify monitor)
+
+-- | Register a streaming monitor with the cluster and consume its output.
+--
+-- The stream guarantees that it will either see all state transitions, only once,
+-- and in order, OR 'withStreamingMonitor' will return a 'SessionError'.
+--
+-- @since 0.4.0.0
+withStreamingMonitor ::
+  (MonadAsync m, MonadMask m) =>
+  ClientSession entry monitor node result m ->
+  monitor ->
+  -- | The continuation is given a function to read results from the stream.
+  -- This function blocks until results are available.
+  (m (NonEmpty result) -> m a) ->
+  m (Either SessionError a)
+withStreamingMonitor (ClientSession session) monitor f =
+  bracket
+    (Session.stream session (Watch monitor))
+    (either (const (pure ())) Session.stopStream)
+    ( either
+        (pure . Left)
+        ( \streamHandle -> do
+            failure <- newEmptyTMVarIO
+            let pull =
+                  Session.nextResults streamHandle >>= \case
+                    Right results -> pure results
+                    Left (StreamSessionError err) -> do
+                      atomically $ void $ tryPutTMVar failure err
+                      atomically retry -- block forever since this stream is now unusable
+                    Left StreamIsStopped ->
+                      -- This cannot happen, as we manage the stream internally
+                      throwIO $ userError "Unexpected stream error: stream is stopped"
+            race (atomically $ takeTMVar failure) (f pull)
+        )
+    )

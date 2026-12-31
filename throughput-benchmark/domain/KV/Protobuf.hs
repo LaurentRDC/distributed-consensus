@@ -395,8 +395,9 @@ clientRequestToProto :: ClientRequest Operation Void Node -> P.ClientRequest
 clientRequestToProto (Request rid originator oldestOutstanding payload) = case payload of
   RegisterSession nonce -> header & #registerSession .~ nonceToProto nonce
   Heartbeat -> header & #heartbeat .~ defMessage
+  CancelMonitor -> error "unreachable: monitors are disabled"
   RequestPayload (Apply operation) -> header & #request .~ operationToProto operation
-  -- Note that GHC will infer that reaching 'Notify' is impossible since `monitor ~ Void`
+  -- Note that GHC will infer that reaching 'Notify' / 'Watch' is impossible since `monitor ~ Void`
   where
     header =
       defMessage
@@ -450,6 +451,7 @@ adminRequestToProto :: AdminRequest Node -> P.AdminRequest
 adminRequestToProto (Request rid originator oldestOutstanding payload) = case payload of
   RegisterSession nonce -> header & #registerSession .~ nonceToProto nonce
   Heartbeat -> header & #heartbeat .~ defMessage
+  CancelMonitor -> error "unreachable: monitors are disabled"
   RequestPayload command -> header & #request .~ adminCommandToProto command
   where
     header =
@@ -490,6 +492,7 @@ clientResponseToProto (Response rid leader payload) = case payload of
   ResponsePayload counter -> header & #result .~ revisionNumber counter
   MonitorPending _ -> error "unreachable: monitors are disabled"
   MonitorHistoryLost -> error "unreachable: monitors are disabled"
+  StreamPayload {} -> error "unreachable: monitors are disabled"
   where
     header = defMessage & #requestId .~ clientRequestIdToProto rid & #maybe'clusterLeader .~ (nodeToProto <$> leader)
 
@@ -522,6 +525,7 @@ adminResponseToProto (Response rid leader payload) = case payload of
   ResponsePayload result -> header & #result .~ adminCommandResultToProto result
   MonitorPending _ -> error "unreachable: monitors are disabled"
   MonitorHistoryLost -> error "unreachable: monitors are disabled"
+  StreamPayload {} -> error "unreachable: monitors are disabled"
   where
     header = defMessage & #requestId .~ adminRequestIdToProto rid & #maybe'clusterLeader .~ (nodeToProto <$> leader)
 
