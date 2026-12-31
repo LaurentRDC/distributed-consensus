@@ -6,7 +6,7 @@
 module Test.Distributed.Consensus.Raft.Properties
   ( FaultInjection (..),
     allProperties,
-    streamSeesEveryTransitionProperty,
+    allStreamProperties,
   )
 where
 
@@ -60,7 +60,7 @@ import Test.Distributed.Consensus.Raft.Scenario
     sessionRegistrationReceived,
     sessionRegistrationResponded,
   )
-import Test.StateMachine (Watch)
+import Test.StateMachine (Watch (..), applyCommand, watchFires, watchStep)
 
 -- | Whether we expect the cluster to always respond, or not.
 --
@@ -73,14 +73,9 @@ data FaultInjection
 -- It's still not clear to me why, but without the explicit forall here,
 -- RaftTrace events don't get picked up.
 allProperties ::
-  forall entry node result state.
-  ( Eq entry,
-    Ord node,
-    Show node,
-    Show entry
-  ) =>
-  (Watch -> [entry] -> Bool) -> FaultInjection -> Scenario entry node result state
-allProperties fires faultInjection =
+  FaultInjection ->
+  Scenario
+allProperties faultInjection =
   let -- Properties in Figure 3 of the Raft paper
       coreRaftProperties =
         [ singleLeaderPerTermProperty,
@@ -97,7 +92,7 @@ allProperties fires faultInjection =
           monotonicallyIncreasingCommitIndexProperty,
           clientRequestExecutedAtMostOnceProperty,
           singleConfigurationChangeInFlight,
-          monitorsSeeEveryTransitionProperty fires faultInjection
+          monitorsSeeEveryTransitionProperty faultInjection
         ]
       noFaultProperties = case faultInjection of
         NoFaultInjection ->
@@ -111,29 +106,28 @@ allProperties fires faultInjection =
    in void $
         allOf (coreRaftProperties <> otherProperties <> noFaultProperties)
 
--- | Check that a stream opened before any command was sent reports every state
+allStreamProperties ::
+  FaultInjection ->
+  StreamScenario
+allStreamProperties = streamSeesEveryTransitionProperty
+
 -- transition, in order, exactly once. With faults, the stream may be cut short,
 -- but it is still expected to be contiguous.
 --
 -- Only the results which the client has yet to receive are kept in memory.
 streamSeesEveryTransitionProperty ::
-  (Eq result, Show result) =>
   FaultInjection ->
-  -- | State transition, and the result that the stream should report for it
-  (state -> entry -> (state, Maybe result)) ->
-  -- | Initial state
-  state ->
-  StreamScenario entry result
-streamSeesEveryTransitionProperty faultInjection transition initialState =
-  go initialState 0 Seq.empty <?> "A stream missed or repeated a state transition"
+  StreamScenario
+streamSeesEveryTransitionProperty faultInjection =
+  go mempty 0 Seq.empty <?> "A stream missed or repeated a state transition"
   where
     go !state !lastIx !due =
       awaitEvent due $ \case
         -- Every node applies the same entries; only the first time matters
         EntryApplied ix entry
           | ix > lastIx ->
-              let (state', result) = transition state entry
-               in go state' ix (maybe due (due |>) result)
+              let (state', mMonitorResult) = watchStep EveryChange state entry
+               in go state' ix (maybe due (due |>) mMonitorResult)
           | otherwise -> go state lastIx due
         FromStream (Streamed result) -> case Seq.viewl due of
           expected :< rest -> do
@@ -153,7 +147,7 @@ streamSeesEveryTransitionProperty faultInjection transition initialState =
 
 -- | Ensure that in each term where a leader is elected, no other leader
 -- is elected
-singleLeaderPerTermProperty :: Scenario entry node result state
+singleLeaderPerTermProperty :: Scenario
 singleLeaderPerTermProperty = go mempty <?> "Another leader elected for the same term"
   where
     go seenTerms =
@@ -172,7 +166,7 @@ singleLeaderPerTermProperty = go mempty <?> "Another leader elected for the same
 --
 -- Note that under fault conditions, the same vote for the same term may be cast multiple
 -- times. I consider this acceptable; votes are idempotent
-singleVoteCastPerTermProperty :: (Ord node, Show node) => Scenario entry node result state
+singleVoteCastPerTermProperty :: Scenario
 singleVoteCastPerTermProperty = go mempty <?> "More than one vote cast per term"
   where
     go votes =
@@ -191,8 +185,8 @@ singleVoteCastPerTermProperty = go mempty <?> "More than one vote cast per term"
         )
 
 -- | Check that a client monitor has witnessed all state transitions
-monitorsSeeEveryTransitionProperty :: (Watch -> [entry] -> Bool) -> FaultInjection -> Scenario entry node result state
-monitorsSeeEveryTransitionProperty fires faultInjection = go mempty mempty mempty <?> "A monitor missed a state transition"
+monitorsSeeEveryTransitionProperty :: FaultInjection -> Scenario
+monitorsSeeEveryTransitionProperty faultInjection = go mempty mempty mempty <?> "A monitor missed a state transition"
   where
     go !applied !monitors !due =
       step
@@ -208,18 +202,22 @@ monitorsSeeEveryTransitionProperty fires faultInjection = go mempty mempty mempt
                 for_ (mfilter (< ix) mSince) $ \since ->
                   assert
                     (Text.show (reqId, w) <> " triggered at " <> Text.show ix <> " after being registered at " <> Text.show since)
-                    (filter (firesAt applied w) (filter (> since) (Map.keys (Map.takeWhileAntitone (<= ix) applied))) == [ix])
+                    (Map.keys (Map.filter (firesOn w) (between since ix applied)) == [ix])
               go applied monitors due
             LogEntryApplied _ _ ix entry
-              | Map.notMember ix applied ->
-                  let applied' = Map.insert ix entry applied
+              | Map.notMember ix applied -> do
+                  assert
+                    ("Transition first observed our of order at " <> Text.show ix)
+                    (all ((< ix) . fst) (Map.lookupMax applied))
+                  let state = applyCommand entry (maybe mempty (snd . snd) (Map.lookupMax applied))
+                      applied' = Map.insert ix (entry, state) applied
                       newlyDue =
                         [ reqId
                         | NoFaultInjection <- [faultInjection],
                           (reqId, (w, Just since)) <- Map.toList monitors,
                           since < ix,
                           Set.notMember reqId due,
-                          firesAt applied' w ix
+                          firesOn w (entry, state)
                         ]
                    in foldr
                         (\reqId rest -> void (both (eventually (triggered reqId)) rest))
@@ -234,14 +232,16 @@ monitorsSeeEveryTransitionProperty fires faultInjection = go mempty mempty mempt
       FaultInjection | (_, Nothing) <- new -> new
       _ -> old
 
-    firesAt applied w ix = fires w (Map.elems (Map.takeWhileAntitone (<= ix) applied))
+    firesOn w (entry, state) = watchFires w entry state
+
+    between since ix = Map.takeWhileAntitone (<= ix) . Map.dropWhileAntitone (<= since)
 
     triggered reqId = predicate $ \case
       MonitorTriggered _ reqId' _ | reqId == reqId' -> Just ()
       _ -> Nothing
 
 -- | Ensure that each node witnesses terms that increase monotonically
-monotonicallyIncreasingTermProperty :: (Ord node) => Scenario entry node result state
+monotonicallyIncreasingTermProperty :: Scenario
 monotonicallyIncreasingTermProperty = go mempty <?> "Term not increased monotonically"
   where
     go latestKnownTerms =
@@ -265,7 +265,7 @@ monotonicallyIncreasingTermProperty = go mempty <?> "Term not increased monotoni
     roleTerm _ = Nothing
 
 -- | Ensure that each node's last applied index increases monotonically.
-monotonicallyIncreasingLastAppliedIndexProperty :: (Ord node) => Scenario entry node result state
+monotonicallyIncreasingLastAppliedIndexProperty :: Scenario
 monotonicallyIncreasingLastAppliedIndexProperty = go mempty <?> "Last applied index not increasing monotonically"
   where
     go acc =
@@ -286,7 +286,7 @@ monotonicallyIncreasingLastAppliedIndexProperty = go mempty <?> "Last applied in
         )
 
 -- | Ensure that each node's commit index increases monotonically.
-monotonicallyIncreasingCommitIndexProperty :: (Ord node) => Scenario entry node result state
+monotonicallyIncreasingCommitIndexProperty :: Scenario
 monotonicallyIncreasingCommitIndexProperty = go mempty <?> "Commit index not increasing monotonically"
   where
     go acc =
@@ -309,7 +309,7 @@ monotonicallyIncreasingCommitIndexProperty = go mempty <?> "Commit index not inc
 --
 -- Note that it can still be appended to the log more than once; idempotency is on
 -- the state machine application only.
-clientRequestExecutedAtMostOnceProperty :: Scenario entry node result state
+clientRequestExecutedAtMostOnceProperty :: Scenario
 clientRequestExecutedAtMostOnceProperty = go mempty mempty <?> "A client request was executed more than once"
   where
     go !appended !applied =
@@ -341,7 +341,7 @@ clientRequestExecutedAtMostOnceProperty = go mempty mempty <?> "A client request
 
 -- | Ensure that every command that was acknowledged by the leader
 -- receives a response with the same request ID.
-allAcceptedCommandReceiveResponseProperty :: Scenario entry node result state
+allAcceptedCommandReceiveResponseProperty :: Scenario
 allAcceptedCommandReceiveResponseProperty = go
   where
     go = void $ whenever commandReceived $ \(_, reqId, _) ->
@@ -352,7 +352,7 @@ allAcceptedCommandReceiveResponseProperty = go
 
 -- | Ensure that every session registration that was acknowledged by the leader
 -- receives a response with the same request ID.
-allRequestedSessionRegistrationsReceiveResponseProperty :: Scenario entry node result state
+allRequestedSessionRegistrationsReceiveResponseProperty :: Scenario
 allRequestedSessionRegistrationsReceiveResponseProperty = go
   where
     go = void $ whenever sessionRegistrationReceived $ \(_, reqId, sessId) ->
@@ -361,7 +361,7 @@ allRequestedSessionRegistrationsReceiveResponseProperty = go
               predicate $ \_ -> unless (reqId == reqId' && sessId == sessId') Nothing
        in eventually thisSessionRegistrationResponded <?> "Never received a response for session registration " <> Text.show reqId
 
-singleConfigurationChangeInFlight :: (Ord node) => Scenario entry node result state
+singleConfigurationChangeInFlight :: Scenario
 singleConfigurationChangeInFlight = go mempty <?> "A leader appended a configuration change while another was not completed"
   where
     go leaders =
@@ -384,7 +384,7 @@ singleConfigurationChangeInFlight = go mempty <?> "A leader appended a configura
 
 -- | Ensure that every cluster membership change that's accepted by a leader
 -- is seen through by the same leader
-allAcceptedClusterMembershipRequestsResultInNewClusterConfiguration :: (Eq node) => Scenario entry node result state
+allAcceptedClusterMembershipRequestsResultInNewClusterConfiguration :: Scenario
 allAcceptedClusterMembershipRequestsResultInNewClusterConfiguration =
   go <?> "An accepted cluster membership request did not result in new configuration"
   where
@@ -394,7 +394,7 @@ allAcceptedClusterMembershipRequestsResultInNewClusterConfiguration =
             predicate $ \_ -> unless (ctx == ctx') Nothing
         )
 
-allAdminRequestToJoinComplete :: (Ord node, Show node) => Scenario entry node result state
+allAdminRequestToJoinComplete :: Scenario
 allAdminRequestToJoinComplete =
   go <?> "A command to join a cluster did not result in new cluster membership"
   where
@@ -406,7 +406,7 @@ allAdminRequestToJoinComplete =
         <> Text.show nodeJoining
         <> " to join a cluster did not result in new cluster membership"
 
-allAdminRequestToLeaveComplete :: (Show node, Ord node) => Scenario entry node result state
+allAdminRequestToLeaveComplete :: Scenario
 allAdminRequestToLeaveComplete =
   go
   where
@@ -436,7 +436,7 @@ data NodeIndexes
 -- | Ensures that the following relationship holds for each node individually:
 --
 --    appliex index  <=  commit index  <=  log length
-indexRelationshipProperty :: (Ord node) => Scenario entry node result state
+indexRelationshipProperty :: Scenario
 indexRelationshipProperty = go mempty <?> "index relationship did not hold"
   where
     checkState node acc =
@@ -488,7 +488,7 @@ indexRelationshipProperty = go mempty <?> "index relationship did not hold"
 
 -- | If two logs contain an entry with the same index and term, then the
 -- logs are identical in all entries up through the given index
-logMatchingProperty :: (Ord node, Eq entry) => Scenario entry node result state
+logMatchingProperty :: Scenario
 logMatchingProperty = go mempty mempty <?> "Conflicting entries appended at the same index and term"
   where
     go logs seen =
@@ -556,7 +556,7 @@ logMatchingProperty = go mempty mempty <?> "Conflicting entries appended at the 
 
 -- | If a node has applied a log entry at a given index to its state machine, no other node
 -- will ever apply a different log entry for the same index.
-stateMachineSafetyProperty :: (Show entry, Eq entry) => Scenario entry node result state
+stateMachineSafetyProperty :: Scenario
 stateMachineSafetyProperty = go mempty <?> "Conflicting entries applied at the same index"
   where
     go acc =
@@ -580,7 +580,7 @@ stateMachineSafetyProperty = go mempty <?> "Conflicting entries applied at the s
             _ -> go acc
         )
 
-leaderAppendOnlyProperty :: (Ord node) => Scenario entry node result state
+leaderAppendOnlyProperty :: Scenario
 leaderAppendOnlyProperty = go mempty mempty <?> "A leader overwrite or deleted an entry from its own log"
   where
     go !lastIx !leaders =
@@ -620,7 +620,7 @@ data Committed
   = NothingCommitted
   | Committed !LogIndex !Term
 
-leaderCompletenessProperty :: (Ord node) => Scenario entry node result state
+leaderCompletenessProperty :: Scenario
 leaderCompletenessProperty = go mempty NothingCommitted <?> "A leader is missing an entry that was previously committed"
   where
     go !logs !committed =

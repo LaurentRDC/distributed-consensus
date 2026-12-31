@@ -34,7 +34,7 @@ module Distributed.Consensus.Raft.Session
     stream,
     Stream,
     nextResults,
-    stopStream,
+    streamDeregister,
     StreamError (..),
 
     -- ** Configuration
@@ -94,7 +94,7 @@ import Control.Monad.IO.Class (MonadIO, liftIO)
 import Control.Retry (RetryPolicyM, RetryStatus (..), applyPolicy, constantDelay, defaultRetryStatus)
 import Data.Foldable (for_, traverse_)
 import Data.Functor ((<&>))
-import Data.List.NonEmpty (NonEmpty (..))
+import Data.List.NonEmpty (NonEmpty (..), nonEmpty)
 import qualified Data.List.NonEmpty as NonEmpty
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -252,8 +252,6 @@ data Monitor id node request response m
   { monitorSeqNum :: !SequenceNum,
     monitorUpTo :: !(Maybe LogIndex),
     monitorResume :: Maybe LogIndex -> Request id node request,
-    -- | For streaming monitors only: where to put results, and why the stream
-    -- has ended, if it has
     monitorStream :: !(Maybe (TQueue m response, TVar m (Maybe StreamError)))
   }
 
@@ -324,17 +322,16 @@ data SessionError
     -- should be closed, and a new one should be opened.
     ExpiredSession SessionId
   | -- | Monitoring of the state failed: it can't be guaranteed that every
-    -- state transition has been observed
+    -- state transition has been observed, for example because the Raft cluster's
+    -- recent history has been compacted.
     MonitorFailed
   deriving (Eq, Show, Ord)
 
 instance Exception SessionError
 
--- | Why a stream has no more results
 data StreamError
   = StreamSessionError SessionError
-  | -- | The stream has been stopped with 'stopStream'
-    StreamIsStopped
+  | StreamIsStopped
   deriving (Eq, Show, Ord)
 
 instance Exception StreamError
@@ -481,6 +478,9 @@ awaitResult session mkPayload = do
 
 -- | Handle to a streaming monitor. Use 'nextResults' to block until
 -- results are available, and 'stopStream' to, well, stop the stream.
+--
+-- In practice, users shouldn't manage this themselves; it's managed
+-- for them in functions such as `withMonitor`
 data Stream m response
   = Stream
   { streamQueue :: TQueue m response,
@@ -488,18 +488,14 @@ data Stream m response
     streamDeregister :: m ()
   }
 
--- | Pull results from the stream. 'nextResults' will block until either at least
--- one response has been received, or an error is surfaced.
 nextResults :: (MonadSTM m) => Stream m response -> m (Either StreamError (NonEmpty response))
 nextResults s =
   atomically $
-    flushTQueue s.streamQueue >>= \case
-      result : results -> pure $ Right (result :| results)
-      [] -> readTVar s.streamEnd >>= maybe retry (pure . Left)
-
--- | Stop a stream. Results already received can still be read with 'nextResults'.
-stopStream :: Stream m response -> m ()
-stopStream = streamDeregister
+    flushTQueue s.streamQueue <&> nonEmpty >>= \case
+      Just batch -> pure $ Right batch
+      Nothing ->
+        readTVar s.streamEnd
+          >>= maybe retry (pure . Left)
 
 -- | Register a streaming monitor, and wait for the cluster to acknowledge it.
 --

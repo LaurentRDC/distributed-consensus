@@ -18,7 +18,7 @@ module Control.Distributed.Process.Raft.Client
 
     -- ** Monitors
     awaitMonitor,
-    withStreamingMonitor,
+    withMonitor,
 
     -- * Other exports
     Microseconds,
@@ -243,6 +243,13 @@ sendRequest = Raft.Client.sendRequest
 -- | Wait until the state of the cluster satisfies a monitor, and return
 -- the monitor's result.
 --
+-- Once the leader has acknowledged the monitor, it is *guaranteed* to be run on
+-- every subsequent state transition, even across leader changes. If this can't
+-- be honoured, then @'Left' 'SessionError'@ is returned.
+--
+-- If you want to get an infinite stream of state changes that satisfies the monitor,
+-- see 'withMonitor'.
+--
 -- @since 0.4.0.0
 awaitMonitor ::
   ClientSession entry monitor NodeId result Process ->
@@ -253,14 +260,17 @@ awaitMonitor = Raft.Client.awaitMonitor
 -- | Register a streaming monitor with the cluster and consume its output.
 --
 -- The stream guarantees that it will either see all state transitions, only once,
--- and in order, OR 'withStreamingMonitor' will return a 'SessionError'.
+-- and in order, OR 'withMonitor' will return a 'SessionError'.
+--
+-- If you only care about being notified on the _first_ successful run of @monitor@,
+-- see 'awaitMonitor'.
 --
 -- @since 0.4.0.0
-withStreamingMonitor ::
+withMonitor ::
   ClientSession entry monitor NodeId result Process ->
   monitor ->
   -- | The continuation is given a function to read results from the stream.
   -- This function blocks until results are available.
   (Process (NonEmpty result) -> Process a) ->
   Process (Either SessionError a)
-withStreamingMonitor = Raft.Client.withStreamingMonitor
+withMonitor = Raft.Client.withMonitor

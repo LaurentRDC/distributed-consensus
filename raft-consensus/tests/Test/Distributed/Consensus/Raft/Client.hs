@@ -20,7 +20,7 @@ import Distributed.Consensus.Raft
 import Test.StateMachine (Command (..), Key, Node (..), Result, State, step)
 import Test.Tasty.QuickCheck (Property, counterexample, property, (.&&.))
 
-checkLinearizability :: [RaftClientTrace Command Node Result] -> Property
+checkLinearizability :: [RaftClientTrace] -> Property
 checkLinearizability clientEvents =
   -- In order to reduce the state space of the linearizability checker,
   -- we check the linearizability of events related to each
@@ -87,14 +87,14 @@ checkLinearizability clientEvents =
                     | otherwise -> Nothing
         }
 
-data RaftClientTrace entry node result
+data RaftClientTrace
   = RaftClientTrace
-  { rctNode :: node,
-    rctEvent :: Linearizable.Event Word64 (entry, Maybe result)
+  { rctNode :: Node,
+    rctEvent :: Linearizable.Event Word64 (Command, Maybe Result)
   }
   deriving (Eq, Show)
 
-data StreamTrace result
-  = Streamed !result
+data StreamTrace
+  = Streamed !Result
   | StreamAborted
   deriving (Show)

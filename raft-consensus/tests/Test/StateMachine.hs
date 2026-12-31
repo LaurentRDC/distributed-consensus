@@ -5,6 +5,7 @@ module Test.StateMachine
     State,
     Key (..),
     Command (..),
+    applyCommand,
     randomCommands,
     Result (..),
     step,
@@ -81,6 +82,9 @@ step (Incr k) = Transition $ \state ->
   let new = maybe 1 succ (Map.lookup k state)
    in (Map.insert k new state, Value new)
 
+applyCommand :: Command -> State -> State
+applyCommand command = fst . runStateMachineStep (step command)
+
 data Watch
   = NextWriteTo Key
   | KeyEquals Key Int
@@ -105,14 +109,10 @@ watch (KeyEquals key value) = StateMachineMonitor matches (const matches)
   where
     matches state = if Map.lookup key state == Just value then Just (Value value) else Nothing
 
-watchFires :: Watch -> [Command] -> Bool
-watchFires w commands = case reverse commands of
-  [] -> False
-  latest : _ -> isJust (onStateTransition (watch w) latest (List.foldl' apply mempty commands))
-  where
-    apply state command = fst (runStateMachineStep (step command) state)
+watchFires :: Watch -> Command -> State -> Bool
+watchFires w command = isJust . onStateTransition (watch w) command
 
 watchStep :: Watch -> State -> Command -> (State, Maybe Result)
-watchStep w state command = (state', onStateTransition (watch w) command state')
-  where
-    state' = fst (runStateMachineStep (step command) state)
+watchStep w state command =
+  let state' = applyCommand command state
+   in (state', onStateTransition (watch w) command state')

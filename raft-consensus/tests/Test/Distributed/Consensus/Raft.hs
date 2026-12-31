@@ -71,17 +71,36 @@ import Distributed.Consensus.Raft.Admin
     Microseconds,
   )
 import qualified Distributed.Consensus.Raft.Admin as Admin
-import Distributed.Consensus.Raft.Client (ClientImplementation (..), ClientOperation (..), ClientRequest, ClientRequestId, ClientResponse, ClientSession, Request (..), RequestPayload (..), Response (..), ResponsePayload (..), sendClientRequest)
+import Distributed.Consensus.Raft.Client
+  ( ClientImplementation (..),
+    ClientOperation (..),
+    ClientRequest,
+    ClientRequestId,
+    ClientResponse,
+    ClientSession,
+    Request (..),
+    RequestPayload (..),
+    Response (..),
+    ResponsePayload (..),
+    sendClientRequest,
+  )
 import qualified Distributed.Consensus.Raft.Client as Client
 import System.Random (RandomGen, mkStdGen64, randomR, uniformR)
 import System.Random.Stateful (runStateGen, uniformDoublePositive01M)
 import Test.Distributed.Consensus.Raft.Client (RaftClientTrace (..), StreamTrace (..), checkLinearizability)
-import Test.Distributed.Consensus.Raft.Options (EnduranceDuration (EnduranceDuration), PrintTrace (..), setNumRacyTests, withEnduranceDurationOption, withExplorationOptions, withPrintTraceOption)
-import Test.Distributed.Consensus.Raft.Properties (FaultInjection (..), allProperties, streamSeesEveryTransitionProperty)
+import Test.Distributed.Consensus.Raft.Options
+  ( EnduranceDuration (EnduranceDuration),
+    PrintTrace (..),
+    setNumRacyTests,
+    withEnduranceDurationOption,
+    withExplorationOptions,
+    withPrintTraceOption,
+  )
+import Test.Distributed.Consensus.Raft.Properties (FaultInjection (..), allProperties, allStreamProperties)
 import Test.Distributed.Consensus.Raft.Scenario (checkScenario)
 import qualified Test.Distributed.Consensus.Raft.Session as Session
 import qualified Test.Distributed.Consensus.Raft.Snapshot as Snapshot
-import Test.StateMachine (Command, Key (..), Node (Node), Result, State, Watch (..), randomCommands, step, watch, watchFires, watchStep)
+import Test.StateMachine (Command, Key (..), Node (Node), Result, State, Watch (..), randomCommands, step, watch)
 import Test.Tasty (TestTree, localOption, testGroup)
 import Test.Tasty.QuickCheck
   ( Arbitrary (arbitrary),
@@ -161,8 +180,8 @@ propClusterWith printTrace scheduling faultInjection =
 
             runChecks =
               checkScenario
-                (allProperties @Command @Node @Result @State watchFires faultInjection)
-                (streamSeesEveryTransitionProperty faultInjection (watchStep EveryChange) Map.empty)
+                (allProperties faultInjection)
+                (allStreamProperties faultInjection)
                 -- we accumulate client events in reverse order for performance reasons
                 (flip (:))
                 []
@@ -211,8 +230,8 @@ propEndurance printTrace seconds = ioProperty $ do
     forAllBlind (genEnduranceInputs config (1_000_000_000 * fromIntegral seconds)) $ \scenarioInputs ->
       counterexample (Text.unpack $ pShow scenarioInputs) $
         checkScenario
-          (allProperties @Command @Node @Result @State watchFires FaultInjection)
-          (streamSeesEveryTransitionProperty FaultInjection (watchStep EveryChange) Map.empty)
+          (allProperties FaultInjection)
+          (allStreamProperties FaultInjection)
           summarizeRequest
           (EnduranceRunSummary 0 0 0)
           (\summary -> label (show summary) True)
@@ -419,7 +438,7 @@ runScenario debug faultInjection raceOrNot scenarioInputs =
 
               streamChanges = do
                 let opened = atomically $ writeTVar streamOpened True
-                Client.withStreamingMonitor
+                Client.withMonitor
                   runClientAction
                   EveryChange
                   ( \pull -> do
@@ -432,7 +451,7 @@ runScenario debug faultInjection raceOrNot scenarioInputs =
                     Right () -> pure ()
                     -- With faults, the history may not reach back far enough
                     Left MonitorFailed | FaultInjection <- faultInjection -> do
-                      traceM (StreamAborted @Result)
+                      traceM StreamAborted
                       opened
                     Left err -> fail (show err)
 
@@ -989,6 +1008,11 @@ testHarness
             clientRetryPolicy = retryPolicy,
             clientHeartbeatInterval = clientHb
           }
+        where
+          isMonitor = \case
+            Apply {} -> False
+            Notify {} -> True
+            Watch {} -> True
 
       adminSpec network =
         AdminImplementation
@@ -1135,9 +1159,3 @@ randomGraph p nodes gen =
             | otherwise =
                 graph
        in go g' rest graph'
-
-isMonitor :: ClientOperation entry monitor -> Bool
-isMonitor = \case
-  Apply {} -> False
-  Notify {} -> True
-  Watch {} -> True

@@ -93,7 +93,7 @@ module Distributed.Consensus.Raft.Client
 
     -- ** Monitors
     awaitMonitor,
-    withStreamingMonitor,
+    withMonitor,
 
     -- ** Configuration
     ClientImplementation (..),
@@ -136,6 +136,7 @@ import Control.Monad.Class.MonadAsync (MonadAsync (race))
 import Control.Monad.Class.MonadFork (MonadFork)
 import Control.Monad.Class.MonadThrow (MonadMask, bracket, throwIO)
 import Control.Monad.Class.MonadTimer (MonadTimer)
+import Data.Foldable (traverse_)
 import Data.List.NonEmpty (NonEmpty)
 import Distributed.Consensus.Raft.Domain (Nonce (..))
 import Distributed.Consensus.Raft.Domain.Client
@@ -388,6 +389,9 @@ sendRequest (ClientPendingRequest pending) timeout =
 -- every subsequent state transition, even across leader changes. If this can't
 -- be honoured, then @'Left' 'SessionError'@ is returned.
 --
+-- If you want to get an infinite stream of state changes that satisfies the monitor,
+-- see 'withMonitor'.
+--
 -- @since 0.4.0.0
 awaitMonitor ::
   (MonadTimer m, MonadMask m, Ord node) =>
@@ -400,10 +404,13 @@ awaitMonitor (ClientSession session) monitor =
 -- | Register a streaming monitor with the cluster and consume its output.
 --
 -- The stream guarantees that it will either see all state transitions, only once,
--- and in order, OR 'withStreamingMonitor' will return a 'SessionError'.
+-- and in order, OR 'withMonitor' will return a 'SessionError'.
+--
+-- If you only care about being notified on the _first_ successful run of @monitor@,
+-- see 'awaitMonitor'.
 --
 -- @since 0.4.0.0
-withStreamingMonitor ::
+withMonitor ::
   (MonadAsync m, MonadMask m) =>
   ClientSession entry monitor node result m ->
   monitor ->
@@ -411,10 +418,10 @@ withStreamingMonitor ::
   -- This function blocks until results are available.
   (m (NonEmpty result) -> m a) ->
   m (Either SessionError a)
-withStreamingMonitor (ClientSession session) monitor f =
+withMonitor (ClientSession session) monitor f =
   bracket
     (Session.stream session (Watch monitor))
-    (either (const (pure ())) Session.stopStream)
+    (traverse_ Session.streamDeregister)
     ( either
         (pure . Left)
         ( \streamHandle -> do
