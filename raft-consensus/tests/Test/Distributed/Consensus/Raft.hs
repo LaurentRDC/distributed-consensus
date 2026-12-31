@@ -15,10 +15,10 @@ module Test.Distributed.Consensus.Raft
 where
 
 import Control.Concurrent.Class.MonadMVar (MVar, newEmptyMVar, putMVar, readMVar, takeMVar)
-import Control.Concurrent.Class.MonadSTM (MonadSTM, TQueue, TVar, atomically, flushTQueue, modifyTVar', newTQueueIO, newTVarIO, readTQueue, readTVar, readTVarIO, retry, writeTQueue, writeTVar)
+import Control.Concurrent.Class.MonadSTM (MonadSTM (check), TQueue, TVar, atomically, flushTQueue, modifyTVar', newTQueueIO, newTVarIO, readTQueue, readTVar, readTVarIO, retry, writeTQueue, writeTVar)
 import qualified Control.Concurrent.Linearizable as Linearizable
 import Control.Exception (Exception)
-import Control.Monad (replicateM, replicateM_, unless, void)
+import Control.Monad (forever, replicateM, replicateM_, unless, void)
 import Control.Monad.Class.MonadAsync (async, asyncThreadId, concurrently_, forConcurrently_, link, race_, wait, waitCatch, withAsync)
 import Control.Monad.Class.MonadFork (ThreadId, throwTo)
 import Control.Monad.Class.MonadTest (exploreRaces)
@@ -26,7 +26,7 @@ import Control.Monad.Class.MonadTime (getMonotonicTimeNSec)
 import Control.Monad.Class.MonadTimer (threadDelay, timeout)
 import Control.Monad.IOSim (ExplorationOptions, IOSim, ScheduleControl (ControlDefault), controlSimTrace, exploreSimTrace, runSimTrace, traceM)
 import Control.Retry (constantDelay)
-import Data.Foldable (for_)
+import Data.Foldable (for_, traverse_)
 import Data.Functor ((<&>))
 import Data.IntMap (IntMap)
 import qualified Data.IntMap.Strict as IntMap
@@ -75,13 +75,13 @@ import Distributed.Consensus.Raft.Client (ClientImplementation (..), ClientOpera
 import qualified Distributed.Consensus.Raft.Client as Client
 import System.Random (RandomGen, mkStdGen64, randomR, uniformR)
 import System.Random.Stateful (runStateGen, uniformDoublePositive01M)
-import Test.Distributed.Consensus.Raft.Client (RaftClientTrace (..), checkLinearizability)
+import Test.Distributed.Consensus.Raft.Client (RaftClientTrace (..), StreamTrace (..), checkLinearizability)
 import Test.Distributed.Consensus.Raft.Options (EnduranceDuration (EnduranceDuration), PrintTrace (..), setNumRacyTests, withEnduranceDurationOption, withExplorationOptions, withPrintTraceOption)
-import Test.Distributed.Consensus.Raft.Properties (FaultInjection (..), allProperties)
+import Test.Distributed.Consensus.Raft.Properties (FaultInjection (..), allProperties, streamSeesEveryTransitionProperty)
 import Test.Distributed.Consensus.Raft.Scenario (checkScenario)
 import qualified Test.Distributed.Consensus.Raft.Session as Session
 import qualified Test.Distributed.Consensus.Raft.Snapshot as Snapshot
-import Test.StateMachine (Command, Key (..), Node (Node), Result, State, Watch (..), randomCommands, step, watch, watchFires)
+import Test.StateMachine (Command, Key (..), Node (Node), Result, State, Watch (..), randomCommands, step, watch, watchFires, watchStep)
 import Test.Tasty (TestTree, localOption, testGroup)
 import Test.Tasty.QuickCheck
   ( Arbitrary (arbitrary),
@@ -159,18 +159,19 @@ propClusterWith printTrace scheduling faultInjection =
         let scenario :: IOSim s () -> IOSim s ()
             scenario raceOrNot = runScenario debug faultInjection raceOrNot scenarioInputs
 
-            check =
+            runChecks =
               checkScenario
                 (allProperties @Command @Node @Result @State watchFires faultInjection)
+                (streamSeesEveryTransitionProperty faultInjection (watchStep EveryChange) Map.empty)
                 -- we accumulate client events in reverse order for performance reasons
                 (flip (:))
                 []
                 (checkLinearizability . reverse)
          in counterexample (Text.unpack $ pShow scenarioInputs) $
               case scheduling of
-                Default -> check (controlSimTrace Nothing ControlDefault (scenario (pure ())))
+                Default -> runChecks (controlSimTrace Nothing ControlDefault (scenario (pure ())))
                 Explore updateExplorationOptions ->
-                  exploreSimTrace updateExplorationOptions (scenario exploreRaces) (const check)
+                  exploreSimTrace updateExplorationOptions (scenario exploreRaces) (const runChecks)
   where
     debug :: forall a. (Show a) => a -> a
     debug = case printTrace of
@@ -211,6 +212,7 @@ propEndurance printTrace seconds = ioProperty $ do
       counterexample (Text.unpack $ pShow scenarioInputs) $
         checkScenario
           (allProperties @Command @Node @Result @State watchFires FaultInjection)
+          (streamSeesEveryTransitionProperty FaultInjection (watchStep EveryChange) Map.empty)
           summarizeRequest
           (EnduranceRunSummary 0 0 0)
           (\summary -> label (show summary) True)
@@ -388,9 +390,13 @@ runScenario debug faultInjection raceOrNot scenarioInputs =
       IOSim s ()
     runClients harness = do
       clientsFinished <- newTVarIO 0
+      streamOpened <- newTVarIO False
       forConcurrently_ (IntMap.toList harness.hClients) $ \(clientNode, clientImplementation) ->
         Client.withSession (fromIntegral clientNode) (contactNodes harness) clientImplementation $ \runClientAction -> do
-          let runCommands =
+          let allClientsFinished =
+                readTVar clientsFinished >>= \n -> unless (n == IntMap.size harness.hClients) retry
+
+              runCommands =
                 runClient
                   (fromIntegral clientNode)
                   runClientAction
@@ -400,13 +406,40 @@ runScenario debug faultInjection raceOrNot scenarioInputs =
                   -- receives a reply (due to a bug)
                   (clientRequestTimeout scenarioInputs)
                   (clientCommands (clientNode - minClientNode))
-          withAsync (runMonitors runClientAction) $ \monitors -> do
-            link monitors
-            runCommands
-            -- Monitors must outlive the commands of all clients
-            atomically $ modifyTVar' clientsFinished (+ 1)
-            atomically $ readTVar clientsFinished >>= \n -> unless (n == IntMap.size harness.hClients) retry
-            threadDelay (fromIntegral scenarioInputs.electionTimeoutUpperBound)
+              issueRequests =
+                withAsync (runMonitors runClientAction) $ \monitors -> do
+                  link monitors
+                  -- The stream must witness every state transition
+                  atomically $ readTVar streamOpened >>= check
+                  runCommands
+                  -- Monitors must outlive the commands of all clients
+                  atomically $ modifyTVar' clientsFinished (+ 1)
+                  atomically allClientsFinished
+                  threadDelay (fromIntegral scenarioInputs.electionTimeoutUpperBound)
+
+              streamChanges = do
+                let opened = atomically $ writeTVar streamOpened True
+                Client.withStreamingMonitor
+                  runClientAction
+                  EveryChange
+                  ( \pull -> do
+                      opened
+                      race_
+                        (forever $ pull >>= traverse_ (traceM . Streamed))
+                        (atomically allClientsFinished >> threadDelay (fromIntegral scenarioInputs.electionTimeoutUpperBound))
+                  )
+                  >>= \case
+                    Right () -> pure ()
+                    -- With faults, the history may not reach back far enough
+                    Left MonitorFailed | FaultInjection <- faultInjection -> do
+                      traceM (StreamAborted @Result)
+                      opened
+                    Left err -> fail (show err)
+
+          -- Only one client is streaming changes
+          if clientNode == minClientNode
+            then concurrently_ streamChanges issueRequests
+            else issueRequests
       where
         runMonitors session =
           forConcurrently_ [w | key <- [A, B, C], w <- [NextWriteTo key, KeyEquals key 1]] $ \w ->
@@ -942,8 +975,9 @@ testHarness
         ClientImplementation
           { sendClientRequest = \server request -> do
               case request.requestPayload of
-                RequestPayload (Notify _ _) ->
-                  atomically $ modifyTVar' network.monitorRequests (Map.insert request.requestId (clientNode, server))
+                RequestPayload req
+                  | isMonitor req ->
+                      atomically $ modifyTVar' network.monitorRequests (Map.insert request.requestId (clientNode, server))
                 _ -> pure ()
               send network.requestsMailbox network.topologyConstraints clientNode server request,
             receiveClientResponse =
@@ -1101,3 +1135,9 @@ randomGraph p nodes gen =
             | otherwise =
                 graph
        in go g' rest graph'
+
+isMonitor :: ClientOperation entry monitor -> Bool
+isMonitor = \case
+  Apply {} -> False
+  Notify {} -> True
+  Watch {} -> True

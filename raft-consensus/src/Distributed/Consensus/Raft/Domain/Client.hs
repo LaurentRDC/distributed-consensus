@@ -47,6 +47,12 @@ data ClientOperation entry monitor
       -- | Last LogIndex for which the monitor is known to have run, which
       -- allows for gapless replays in case of a leadership change
       !(Maybe LogIndex)
+  | -- | Registering a monitor to stream back state changes
+    Watch
+      !monitor
+      -- | Last LogIndex for which the monitor is known to have run, which
+      -- allows for gapless replays in case of a leadership change
+      !(Maybe LogIndex)
   deriving stock (Eq, Show, Ord, Generic)
 
 instance (Binary entry, Binary monitor) => Binary (ClientOperation entry monitor)

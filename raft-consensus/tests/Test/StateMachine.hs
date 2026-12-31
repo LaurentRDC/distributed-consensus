@@ -11,6 +11,7 @@ module Test.StateMachine
     Watch (..),
     watch,
     watchFires,
+    watchStep,
   )
 where
 
@@ -69,6 +70,7 @@ data Result
     -- state machine, we probably wouldn't do this
     Ok (Maybe Int)
   | Err
+  | Changed Command State
   deriving (Eq, Ord, Show)
 
 step :: Command -> StateMachineStep Result State
@@ -82,6 +84,7 @@ step (Incr k) = Transition $ \state ->
 data Watch
   = NextWriteTo Key
   | KeyEquals Key Int
+  | EveryChange
   deriving (Eq, Show)
 
 watch :: Watch -> StateMachineMonitor Command Result State
@@ -94,14 +97,22 @@ watch (NextWriteTo key) =
     writtenKey (Delete k) = Just k
     writtenKey (Incr k) = Just k
     writtenKey (Get _) = Nothing
+watch EveryChange =
+  StateMachineMonitor
+    (const Nothing)
+    (\command state -> Just (Changed command state))
 watch (KeyEquals key value) = StateMachineMonitor matches (const matches)
   where
     matches state = if Map.lookup key state == Just value then Just (Value value) else Nothing
 
--- | Whether the last of these commands, applied in order, triggers the monitor
 watchFires :: Watch -> [Command] -> Bool
 watchFires w commands = case reverse commands of
   [] -> False
   latest : _ -> isJust (onStateTransition (watch w) latest (List.foldl' apply mempty commands))
   where
     apply state command = fst (runStateMachineStep (step command) state)
+
+watchStep :: Watch -> State -> Command -> (State, Maybe Result)
+watchStep w state command = (state', onStateTransition (watch w) command state')
+  where
+    state' = fst (runStateMachineStep (step command) state)

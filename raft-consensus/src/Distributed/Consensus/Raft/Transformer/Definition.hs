@@ -85,9 +85,11 @@ module Distributed.Consensus.Raft.Transformer.Definition
 
     -- ** Client monitors
     PendingMonitor (..),
+    MonitorLifecycle (..),
     pendingMonitorClient,
     pendingMonitorUpTo,
     pendingMonitorMonitor,
+    pendingMonitorLifecycle,
 
     -- * Generic helpers
     ask,
@@ -280,10 +282,16 @@ data PendingRead node result state = PendingRead
     _pendingReadProjection :: state -> result
   }
 
+data MonitorLifecycle
+  = OneShot
+  | Stream
+  deriving (Eq, Ord, Enum, Bounded)
+
 data PendingMonitor entry node result state = PendingMonitor
   { _pendingMonitorClient :: !node,
     _pendingMonitorUpTo :: !LogIndex,
-    _pendingMonitorMonitor :: entry -> state -> Maybe result
+    _pendingMonitorMonitor :: entry -> state -> Maybe result,
+    _pendingMonitorLifecycle :: !MonitorLifecycle
   }
 
 initialTerm :: Term

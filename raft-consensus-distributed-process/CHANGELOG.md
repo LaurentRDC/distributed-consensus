@@ -2,7 +2,7 @@
 
 ## 0.4.0.0
 
-* Support for `raft-consensus-0.4.0.0`
+* Support for `raft-consensus-0.4.0.0`, including support for client monitors;
 * Clients now monitor counterparties, such that e.g. leader crashes are noticed and handled automatically.
 
 ## 0.3.1.0

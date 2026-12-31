@@ -88,9 +88,11 @@ instance Serialise ClientRequestId where
 instance (Serialise entry, Serialise monitor) => Serialise (ClientOperation entry monitor) where
   encode (Apply entry) = variant 0 [encode entry]
   encode (Notify monitor scannedUpTo) = variant 1 [encode monitor, encode scannedUpTo]
+  encode (Watch monitor scannedUpTo) = variant 2 [encode monitor, encode scannedUpTo]
   decode = decodeVariant $ \case
     0 -> Apply <$> decode
     1 -> Notify <$> decode <*> decode
+    2 -> Watch <$> decode <*> decode
     t -> unknownTag t
 
 instance Serialise AdminRequestId where
@@ -106,10 +108,12 @@ instance (Serialise p) => Serialise (RequestPayload p) where
     Heartbeat -> variant 0 []
     RequestPayload p -> variant 1 [encode p]
     RegisterSession nonce -> variant 2 [encode nonce]
+    CancelMonitor -> variant 3 []
   decode = decodeVariant $ \case
     0 -> pure Heartbeat
     1 -> RequestPayload <$> decode
     2 -> RegisterSession <$> decode
+    3 -> pure CancelMonitor
     t -> unknownTag t
 
 instance (Ord n, Serialise n, Serialise r) => Serialise (ResponsePayload n r) where
@@ -121,6 +125,7 @@ instance (Ord n, Serialise n, Serialise r) => Serialise (ResponsePayload n r) wh
     SessionRegistered s cv -> variant 4 [encode s, encode cv]
     MonitorPending ix -> variant 5 [encode ix]
     MonitorHistoryLost -> variant 6 []
+    StreamPayload previous ix r -> variant 7 [encode previous, encode ix, encode r]
   decode = decodeVariant $ \case
     0 -> HeartbeatEcho <$> decode <*> decode
     1 -> NotLeader <$> decode
@@ -129,6 +134,7 @@ instance (Ord n, Serialise n, Serialise r) => Serialise (ResponsePayload n r) wh
     4 -> SessionRegistered <$> decode <*> decode
     5 -> MonitorPending <$> decode
     6 -> pure MonitorHistoryLost
+    7 -> StreamPayload <$> decode <*> decode <*> decode
     t -> unknownTag t
 
 instance (Serialise i, Serialise n, Serialise p) => Serialise (Request i n p) where
