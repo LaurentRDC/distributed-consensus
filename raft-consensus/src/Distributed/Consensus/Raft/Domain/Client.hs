@@ -14,7 +14,7 @@ module Distributed.Consensus.Raft.Domain.Client
 where
 
 import Data.Binary (Binary)
-import Distributed.Consensus.Raft.Domain (Nonce, SequenceNum, SessionId (..))
+import Distributed.Consensus.Raft.Domain (LogIndex, Nonce, SequenceNum, SessionId (..))
 import Distributed.Consensus.Raft.Messaging (Request (..), Response (..))
 import GHC.Generics (Generic)
 
@@ -42,7 +42,11 @@ data ClientOperation entry monitor
   = -- | A command to be applied to the Raft log
     Apply !entry
   | -- | Registering a monitor to notify once on state changes
-    Notify !monitor
+    Notify
+      !monitor
+      -- | Last LogIndex for which the monitor is known to have run, which
+      -- allows for gapless replays in case of a leadership change
+      !(Maybe LogIndex)
   deriving stock (Eq, Show, Ord, Generic)
 
 instance (Binary entry, Binary monitor) => Binary (ClientOperation entry monitor)

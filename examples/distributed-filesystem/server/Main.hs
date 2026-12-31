@@ -1,4 +1,3 @@
-{-# LANGUAGE NumericUnderscores #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE UndecidableInstances #-}
 
@@ -10,7 +9,7 @@ import Control.Exception (throwIO)
 import Control.Monad.IO.Class (liftIO)
 import qualified Data.Set as Set
 import Data.Void (absurd)
-import Distributed.Consensus.Raft (ClusterState (..), Config (..), Implementation (..), runRaftServer)
+import Distributed.Consensus.Raft (ClusterState (..), Config (..), Implementation (..), runRaftServer, simpleConfig)
 import Distributed.Consensus.Raft.WAL (binaryWALCodec, withPersistence)
 import FileSystem (FileSystem (..))
 import GHC.IO.Handle (BufferMode (LineBuffering), hSetBuffering)
@@ -35,7 +34,6 @@ import Server.StateMachine (runFileSystemCommand)
 import System.Directory.OsPath (getCurrentDirectory)
 import System.IO (stdout)
 import System.OsPath (unsafeEncodeUtf, (</>))
-import System.Random.Stateful (randomIO)
 
 data RuntimeOpts
   = RuntimeOpts
@@ -71,7 +69,6 @@ main = do
   opts <- execParser parseRuntimeOpts
   t <- either throwIO pure =<< createTransport (defaultTCPAddr "127.0.0.1" (port opts)) defaultTCPParameters
   node <- newLocalNode t initRemoteTable
-  seed <- randomIO
   cwd <- getCurrentDirectory
 
   let clusterState = InCluster (Set.fromList [NodeId (encodeEndPointAddress "127.0.0.1" p 0) | p <- peers opts])
@@ -79,20 +76,14 @@ main = do
   runProcess node $ do
     network <- Process.networking
     nid <- getSelfNode
+    config <- simpleConfig nid
     withPersistence
       (cwd </> unsafeEncodeUtf ".distfs" </> unsafeEncodeUtf (port opts))
       binaryWALCodec
       binaryWALCodec
       $ \persist ->
         runRaftServer
-          ( Config
-              { nodeId = nid,
-                electionTimeoutRange = (150_000, 300_000),
-                heartBeatTimeout = 50_000,
-                randomSeed = seed,
-                maxLogLength = Just 100
-              }
-          )
+          config {maxLogLength = Just 50, maxHistoryLength = Just 200}
           clusterState
           (FileSystem mempty)
           ( Implementation

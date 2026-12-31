@@ -71,7 +71,8 @@ testPropClientOutstanding =
                             _ -> ResponsePayload (),
                     receiveClientResponse = atomically (readTQueue inbox),
                     generateClientNonce = pure (Nonce 0 0),
-                    clientRetryPolicy = defaultRetryPolicy
+                    clientRetryPolicy = defaultRetryPolicy,
+                    clientHeartbeatInterval = Client.defaultHeartbeatInterval
                   }
           Client.withSession (0 :: Int) (0 :| []) impl $ \session -> do
             let withRequests m k

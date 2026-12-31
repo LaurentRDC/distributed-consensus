@@ -33,6 +33,7 @@ module Distributed.Consensus.Raft.Session
     -- ** Configuration
     SessionImplementation (..),
     randomNonce,
+    defaultHeartbeatInterval,
 
     -- *** Retrying
     RetryPolicyM,
@@ -72,14 +73,14 @@ import Control.Concurrent.Class.MonadSTM
     writeTVar,
   )
 import Control.Exception (Exception)
-import Control.Monad (forever, void, when, (>=>))
+import Control.Monad (forever, unless, void, when)
 import Control.Monad.Class.MonadAsync (MonadAsync, link, withAsync)
 import Control.Monad.Class.MonadFork (MonadFork)
 import Control.Monad.Class.MonadThrow (MonadMask, MonadThrow (throwIO), bracket)
 import Control.Monad.Class.MonadTimer (MonadTimer, registerDelay, threadDelay)
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Control.Retry (RetryPolicyM, RetryStatus (..), applyPolicy, constantDelay, defaultRetryStatus)
-import Data.Foldable (traverse_)
+import Data.Foldable (for_, traverse_)
 import Data.Functor ((<&>))
 import Data.List.NonEmpty (NonEmpty)
 import qualified Data.List.NonEmpty as NonEmpty
@@ -88,7 +89,7 @@ import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import Data.Set (Set)
 import qualified Data.Set as Set
-import Distributed.Consensus.Raft.Domain (ClusterConfiguration (Simple), ClusterView (ClusterView), Nonce, SequenceNum, SessionId, allNodes)
+import Distributed.Consensus.Raft.Domain (ClusterConfiguration (Simple), ClusterView (ClusterView), LogIndex, Nonce, SequenceNum, SessionId, allNodes)
 import Distributed.Consensus.Raft.Messaging (Request (..), RequestPayload (..), Response (..), ResponsePayload (..))
 import qualified Distributed.Consensus.Raft.Messaging as Messaging
 import Distributed.Consensus.Raft.Timer (Microseconds)
@@ -101,8 +102,15 @@ data SessionImplementation id node request response m = SessionImplementation
     implGenerateNonce :: m Nonce,
     implMakeRequestId :: SessionId -> SequenceNum -> id,
     implMakeRegistrationId :: Nonce -> id,
-    implRetryPolicy :: RetryPolicyM m
+    implRetryPolicy :: RetryPolicyM m,
+    implHeartbeatInterval :: Microseconds
   }
+
+-- | Default session heartbeat interval of 30 seconds
+--
+-- @since 0.4.0.0
+defaultHeartbeatInterval :: Microseconds
+defaultHeartbeatInterval = 30_000_000
 
 -- | Pause 100 ms between attempts, until the request timeout is reached.
 defaultRetryPolicy :: (Monad m) => RetryPolicyM m
@@ -140,14 +148,27 @@ withSession self seeds impl f = do
       <*> newTVarIO (ClusterView 0 (Simple (Set.fromList (NonEmpty.toList seeds))))
       <*> pure impl
       <*> newTVarIO mempty
+      <*> newTVarIO mempty
 
   let recvLoop = forever $ do
         implReceiveResponse impl >>= \resp -> do
-          atomically $ do
-            readTVar chan.mailbox
-              -- Using 'tryPutTMVar' here in case a response is duplicated
-              >>= traverse_ (void . (`tryPutTMVar` resp))
-                . Map.lookup (responseRequestId resp)
+          let deliver =
+                readTVar chan.mailbox
+                  -- Using 'tryPutTMVar' here in case a response is duplicated
+                  >>= traverse_ (void . (`tryPutTMVar` resp))
+                    . Map.lookup (responseRequestId resp)
+
+          atomically $ case responsePayload resp of
+            -- Not a final response, so the request remains in the mailbox
+            MonitorPending ix ->
+              modifyTVar' chan.monitorProgress (Map.adjust (advanceTo (Just ix)) (responseRequestId resp))
+            -- Recorded here, such that progress is kept even if the heartbeat
+            -- has timed out in the meantime
+            HeartbeatEcho _ upTo -> do
+              modifyTVar' chan.monitorProgress $
+                Map.map (\monitor -> advanceTo (Map.lookup monitor.monitorSeqNum upTo) monitor)
+              deliver
+            _ -> deliver
 
   withAsync recvLoop $ \thread -> do
     link thread
@@ -162,9 +183,10 @@ withSession self seeds impl f = do
     -- TODO: there must be an elegant way to have a timer
     --       such that a heartbeat is only sent in case no other requests
     --       have been sent
-    let heartbeatLoop = forever $ do
-          threadDelay 30_000_000
-          void $ heartbeat session 30_000_000
+    let interval = impl.implHeartbeatInterval
+        heartbeatLoop = forever $ do
+          threadDelay (fromIntegral interval)
+          void $ heartbeat session interval
 
     withAsync heartbeatLoop $ \heartbeatTid -> do
       link heartbeatTid
@@ -180,20 +202,23 @@ withSession self seeds impl f = do
                 requestPayload = RegisterSession nonce
               }
 
+          accept = \case
+            SessionRegistered sid _ -> pure (Right sid)
+            _ -> throwIO UnexpectedResponse
+
           attempt status =
-            exchange chan (throwIO UnexpectedResponse) (Just 1_000_000) Nothing req >>= \case
-              -- Note that 'exchange' will already have updated the ClusterView
-              -- so we don't need to worry about it here
-              Right (_, SessionRegistered sid _) -> pure sid
-              Right _ -> throwIO UnexpectedResponse
+            requestWithin chan 1_000_000 Nothing req accept >>= \case
+              Right sid -> pure sid
               Left err@Timeout -> retryOr err status
               Left err@NoKnownLeader -> retryOr err status
               Left err -> throwIO err
 
           retryOr err status =
-            pauseFor chan.implementation status Nothing >>= \case
-              Proceed status' -> attempt status'
-              _ -> throwIO err
+            newTVarIO False -- no deadline
+              >>= pauseFor chan.implementation status
+              >>= \case
+                Proceed status' -> attempt status'
+                _ -> throwIO err
       attempt defaultRetryStatus
 
 data Channel id node request response m
@@ -202,8 +227,19 @@ data Channel id node request response m
     leader :: !(TVar m node),
     clusterView :: !(TVar m (ClusterView node)),
     implementation :: SessionImplementation id node request response m,
-    mailbox :: TVar m (Map id (TMVar m (Response id node response)))
+    mailbox :: TVar m (Map id (TMVar m (Response id node response))),
+    monitorProgress :: TVar m (Map id (Monitor id node request))
   }
+
+data Monitor id node request
+  = Monitor
+  { monitorSeqNum :: !SequenceNum,
+    monitorUpTo :: !(Maybe LogIndex),
+    monitorResume :: Maybe LogIndex -> Request id node request
+  }
+
+advanceTo :: Maybe LogIndex -> Monitor id node request -> Monitor id node request
+advanceTo upTo monitor = monitor {monitorUpTo = max upTo monitor.monitorUpTo}
 
 data Session id node request response m
   = Session
@@ -268,6 +304,9 @@ data SessionError
     -- requests will receive the same answer. The current session
     -- should be closed, and a new one should be opened.
     ExpiredSession SessionId
+  | -- | Monitoring of the state failed: it can't be guaranteed that every
+    -- state transition has been observed
+    MonitorFailed
   deriving (Eq, Show, Ord)
 
 instance Exception SessionError
@@ -354,106 +393,178 @@ sendRequest pending timeout mContact = do
   when released $ throwIO RequestReleased
 
   let session = pending.pendingSession
-  exchange session.channel (pure (ExpiredSession (sessionId session))) (Just timeout) mContact pending.pendingRequest >>= \case
-    Right (_, ResponsePayload resp) -> Right resp <$ release pending
-    Right _ -> throwIO UnexpectedResponse
-    Left err -> pure $ Left err
+  requestWithin session.channel timeout mContact pending.pendingRequest $ \case
+    ResponsePayload resp -> Right resp <$ release pending
+    SessionExpired -> pure $ Left (ExpiredSession (sessionId session))
+    _ -> throwIO UnexpectedResponse
 
 -- | Send a request which is safe to repeat, and wait for its result for as long
--- as it takes.
+-- as it takes. This is meant for monitors.
+--
+-- The request is sent again to any new leader, including after periods where
+-- no leader is known, and by 'heartbeat' if the leader doesn't know about it.
 awaitResult ::
   (MonadTimer m, MonadMask m, Ord id, Ord node) =>
   Session id node request response m ->
-  request ->
+  -- | Request, given the progress that has already been reported
+  (Maybe LogIndex -> request) ->
   m (Either SessionError response)
-awaitResult session payload = do
-  (_, req) <- newRequest session Untracked (RequestPayload payload)
-  exchange session.channel (pure (ExpiredSession (sessionId session))) Nothing Nothing req >>= \case
-    Right (_, ResponsePayload resp) -> pure $ Right resp
-    Right _ -> throwIO UnexpectedResponse
-    Left err -> pure $ Left err
+awaitResult session mkPayload = do
+  (seqNum, req) <- newRequest session Untracked (RequestPayload (mkPayload Nothing))
+  let reqId = req.requestId
+      progress = session.channel.monitorProgress
+      -- Every attempt resumes from the latest progress we know of
+      resumeFrom upTo = req {requestPayload = RequestPayload (mkPayload upTo)}
+      resume =
+        readTVarIO progress <&> \monitors ->
+          resumeFrom (Map.lookup reqId monitors >>= monitorUpTo)
+      chan = session.channel
+
+      -- A single attempt, which is abandoned if the session learns of a new
+      -- leader, since that leader doesn't know about our request
+      attempt contact = do
+        leaderBefore <- readTVarIO chan.leader
+        let target = fromMaybe leaderBefore contact
+            newLeader = do
+              current <- readTVar chan.leader
+              check (current /= leaderBefore && current /= target)
+        request <- resume
+        roundTrip chan target request newLeader >>= \case
+          Left () -> pure Resend
+          Right response -> onResponse chan target accept response
+
+      accept = \case
+        ResponsePayload resp -> pure $ Right resp
+        MonitorHistoryLost -> pure $ Left MonitorFailed
+        SessionExpired -> pure $ Left (ExpiredSession (sessionId session))
+        _ -> throwIO UnexpectedResponse
+
+      subscribe = do
+        noDeadline <- newTVarIO False
+        followRedirects chan.implementation noDeadline Nothing attempt >>= \case
+          -- There may be an election going on. We must not give up, as a new
+          -- request would not know about the progress of this one
+          Left NoKnownLeader -> threadDelay 100_000 >> subscribe
+          result -> pure result
+  bracket
+    (atomically $ modifyTVar' progress (Map.insert reqId (Monitor seqNum Nothing resumeFrom)))
+    (\_ -> atomically $ modifyTVar' progress (Map.delete reqId))
+    (const subscribe)
 
 heartbeat ::
   (MonadTimer m, MonadMask m, Ord id, Ord node) =>
   Session id node request response m ->
   Microseconds ->
   m (Either SessionError ())
-heartbeat session timeout =
-  newRequest session Untracked Heartbeat
-    >>= exchange session.channel (pure (ExpiredSession (sessionId session))) (Just timeout) Nothing . snd
-    >>= \case
-      -- Cluster view is updated in 'exchange'
-      Right (_, HeartbeatEcho _newClusterView) -> pure $ Right ()
-      Right _ -> throwIO UnexpectedResponse
-      Left err -> pure $ Left err
+heartbeat session timeout = do
+  (_, req) <- newRequest session Untracked Heartbeat
+  let chan = session.channel
+  requestWithin chan timeout Nothing req $ \case
+    -- The cluster view is updated in 'roundTrip'
+    HeartbeatEcho _ listed -> do
+      -- The leader may have forgotten a monitor, e.g. if its result was lost on the way to us
+      -- due to a network partition.
+      (target, monitors) <- atomically ((,) <$> readTVar chan.leader <*> readTVar chan.monitorProgress)
+      for_ monitors $ \monitor ->
+        unless (Map.member monitor.monitorSeqNum listed) $
+          chan.implementation.implSendRequest target (monitor.monitorResume monitor.monitorUpTo)
+      pure $ Right ()
+    SessionExpired -> pure $ Left (ExpiredSession (sessionId session))
+    _ -> throwIO UnexpectedResponse
 
--- | Foundational messaging function.
---
--- On response, 'exchange' takes care of a few different things, including:
---
--- * Updating the leader node
--- * Updating the cluster view
---
--- 'exchange' follows redirects in case the responder knows who the leader is.
--- Otherwise, 'exchange' will deterministically cycle nodes in our
--- most recent cluster view to find a leader.
-exchange ::
+requestWithin ::
   (MonadTimer m, MonadMask m, Ord id, Ord node) =>
   Channel id node request response m ->
-  m SessionError ->
   -- | Maximum time to wait for a response.
-  Maybe Microseconds ->
-  -- | Destination. If @Nothing@, the request will
-  -- be sent to the leader. Otherwise, send to the node directly.
+  Microseconds ->
+  -- | Destination. If @Nothing@, the request will be sent to the leader
   Maybe node ->
   Request id node request ->
-  m (Either SessionError (Maybe node, ResponsePayload node response))
-exchange chan expiredError timeout mContact req@(Request reqId _ _ _) = do
-  expired <-
-    maybe
-      (newTVarIO False)
-      (registerDelay . fromIntegral)
-      timeout
+  (ResponsePayload node response -> m (Either SessionError a)) ->
+  m (Either SessionError a)
+requestWithin chan timeout mContact req accept = do
+  expired <- registerDelay (fromIntegral timeout)
+  followRedirects chan.implementation expired mContact $ \contact -> do
+    target <- maybe (readTVarIO chan.leader) pure contact
+    roundTrip chan target req (readTVar expired >>= check) >>= \case
+      Left () -> pure $ Finished (Left Timeout)
+      Right response -> onResponse chan target accept response
 
-  let attempt status contact = do
-        target <- maybe (readTVarIO chan.leader) pure contact
-        bracket
-          (register chan reqId)
-          (\_ -> deregister chan reqId)
-          ( \resultVar -> do
-              chan.implementation.implSendRequest target req
-              atomically $
-                (Just <$> readTMVar resultVar)
-                  `orElse` (Nothing <$ (readTVar expired >>= check))
-          )
-          >>= traverse (\resp -> resp <$ observe chan resp)
-          >>= \case
-            Nothing -> pure $ Left Timeout
-            Just (Response _ (Just _) (NotLeader _)) ->
-              -- The leader will have been updated by 'updateLeader'
-              pauseFor chan.implementation status (Just expired) >>= \case
-                Proceed status' -> attempt status' Nothing
-                DeadlineReached -> pure $ Left Timeout
-                PolicyExhausted -> pure $ Left NoKnownLeader
-            Just (Response _ Nothing (NotLeader _)) -> do
-              ClusterView _ clusterConfig <- readTVarIO chan.clusterView
-              let potentialContacts = allNodes clusterConfig
+roundTrip ::
+  (MonadSTM m, MonadMask m, Ord id) =>
+  Channel id node request response m ->
+  node ->
+  Request id node request ->
+  STM m interrupt ->
+  m (Either interrupt (Response id node response))
+roundTrip chan target req interrupt = do
+  outcome <-
+    bracket
+      (register req.requestId)
+      (\_ -> deregister req.requestId)
+      ( \resultVar -> do
+          chan.implementation.implSendRequest target req
+          atomically $
+            (Right <$> readTMVar resultVar) `orElse` (Left <$> interrupt)
+      )
+  outcome <$ traverse_ (observe chan) outcome
+  where
+    register reqId = atomically $ do
+      resultVar <- newEmptyTMVar
+      modifyTVar' chan.mailbox (Map.insert reqId resultVar)
+      pure resultVar
 
-              case Set.lookupGT target potentialContacts <|> Set.lookupMin potentialContacts of
-                -- We loop through potential contacts deterministically by looking up the
-                -- next larger node in the set, starting from the node we just asked.
-                --
-                -- It could be that 'target' is the largest, in which case we need to
-                -- loop back to the minimum node with <|>
-                Nothing -> pure $ Left NoKnownLeader
-                Just next ->
-                  pauseFor chan.implementation status (Just expired) >>= \case
-                    Proceed status' -> attempt status' (Just next)
-                    _ -> pure $ Left NoKnownLeader
-            Just (Response _ _ SessionExpired) -> Left <$> expiredError
-            Just (Response _ mLeader payload) -> pure $ Right (mLeader, payload)
+    deregister reqId =
+      atomically $
+        modifyTVar' chan.mailbox (Map.delete reqId)
 
-  attempt defaultRetryStatus mContact
+data Attempt node a
+  = Finished (Either SessionError a)
+  | Redirected (Maybe node)
+  | Resend
+
+onResponse ::
+  (MonadSTM m, Ord node) =>
+  Channel id node request response m ->
+  node ->
+  (ResponsePayload node response -> m (Either SessionError a)) ->
+  Response id node response ->
+  m (Attempt node a)
+onResponse chan target accept (Response _ mLeader payload) = case payload of
+  NotLeader _
+    -- The leader has already been updated by 'observe'
+    | Just _ <- mLeader -> pure $ Redirected Nothing
+    | otherwise -> do
+        ClusterView _ clusterConfig <- readTVarIO chan.clusterView
+        let potentialContacts = allNodes clusterConfig
+        -- We loop through potential contacts deterministically by looking up the
+        -- next larger node in the set, starting from the node we just asked.
+        --
+        -- It could be that 'target' is the largest, in which case we need to
+        -- loop back to the minimum node with <|>
+        pure $ case Set.lookupGT target potentialContacts <|> Set.lookupMin potentialContacts of
+          Nothing -> Finished (Left NoKnownLeader)
+          Just next -> Redirected (Just next)
+  _ -> Finished <$> accept payload
+
+followRedirects ::
+  (MonadTimer m) =>
+  SessionImplementation id node request response m ->
+  TVar m Bool ->
+  Maybe node ->
+  (Maybe node -> m (Attempt node a)) ->
+  m (Either SessionError a)
+followRedirects impl deadline mContact attempt = go defaultRetryStatus mContact
+  where
+    go status contact =
+      attempt contact >>= \case
+        Finished result -> pure result
+        Resend -> go status Nothing
+        Redirected next ->
+          pauseFor impl status deadline >>= \case
+            Proceed status' -> go status' next
+            DeadlineReached -> pure $ Left (maybe Timeout (const NoKnownLeader) next)
+            PolicyExhausted -> pure $ Left NoKnownLeader
 
 -- | Learn from a response about who the leader is, and the cluster view.
 observe ::
@@ -461,38 +572,26 @@ observe ::
   Channel id node request response m ->
   Response id node response ->
   m ()
-observe chan (Response _ mClusterLeader payload) = do
-  traverse_ (atomically . writeTVar chan.leader) mClusterLeader
+observe chan (Response _ mClusterLeader payload) = atomically $ do
+  traverse_ (writeTVar chan.leader) mClusterLeader
   traverse_ updateClusterView (mClusterView payload)
   where
     -- The internal cluster view reference is only updated if the new cluster view
     -- is at least as recent as the current cluster view
-    updateClusterView newClusterView@(ClusterView newConfigIx _) =
-      atomically $ do
-        ClusterView configIx _ <- readTVar chan.clusterView
-        -- Compare-and-swap of cluster view
-        when
-          (newConfigIx >= configIx)
-          (writeTVar chan.clusterView newClusterView)
+    updateClusterView newClusterView@(ClusterView newConfigIx _) = do
+      ClusterView configIx _ <- readTVar chan.clusterView
+      -- Compare-and-swap of cluster view
+      when
+        (newConfigIx >= configIx)
+        (writeTVar chan.clusterView newClusterView)
 
     mClusterView (SessionRegistered _ cv) = Just cv
-    mClusterView (HeartbeatEcho cv) = Just cv
+    mClusterView (HeartbeatEcho cv _) = Just cv
     mClusterView (NotLeader cv) = Just cv
     mClusterView SessionExpired = Nothing
     mClusterView (ResponsePayload {}) = Nothing
-
-register ::
-  (MonadSTM m, Ord id) =>
-  Channel id node request response m ->
-  id ->
-  m (TMVar m (Response id node response))
-register chan reqId = atomically $ do
-  resultVar <- newEmptyTMVar
-  modifyTVar' chan.mailbox (Map.insert reqId resultVar)
-  pure resultVar
-
-deregister :: (MonadSTM m, Ord id) => Channel id node request response m -> id -> m ()
-deregister chan reqId = atomically $ modifyTVar' chan.mailbox (Map.delete reqId)
+    mClusterView (MonitorPending {}) = Nothing
+    mClusterView MonitorHistoryLost = Nothing
 
 -- Differentiating between an exhausted retry policy and a timeout.
 data Pause
@@ -504,10 +603,10 @@ pauseFor ::
   (MonadTimer m) =>
   SessionImplementation id node request response m ->
   RetryStatus ->
-  Maybe (TVar m Bool) ->
+  TVar m Bool ->
   m Pause
-pauseFor impl status mDeadline = do
-  alreadyReached <- maybe (pure False) readTVarIO mDeadline
+pauseFor impl status deadline = do
+  alreadyReached <- readTVarIO deadline
   if alreadyReached
     then pure DeadlineReached
     else
@@ -518,5 +617,5 @@ pauseFor impl status mDeadline = do
           timedOut <-
             atomically $
               (False <$ (readTVar wake >>= check))
-                `orElse` (True <$ maybe (check False) (readTVar >=> check) mDeadline)
+                `orElse` (True <$ (readTVar deadline >>= check))
           pure $ if timedOut then DeadlineReached else Proceed status'

@@ -142,6 +142,7 @@ import Distributed.Consensus.Raft.Session
     Session,
     SessionError (..),
     SessionImplementation (..),
+    defaultHeartbeatInterval,
     defaultRetryPolicy,
     randomNonce,
   )
@@ -162,7 +163,7 @@ import Distributed.Consensus.Raft.Timer (Microseconds)
 -- >>> :{
 -- let reply node req = case requestPayload req of
 --       RegisterSession _ -> pure (SessionRegistered (SessionId 0 1) view)
---       Heartbeat -> pure (HeartbeatEcho view)
+--       Heartbeat -> pure (HeartbeatEcho view mempty)
 --       RequestPayload command -> ResponsePayload <$> case command of
 --         JoinCluster _ -> JoinInitiated <$ modifyIORef' members (Set.insert node)
 --         LeaveCluster -> LeaveInitiated <$ modifyIORef' members (Set.delete node)
@@ -214,7 +215,8 @@ adminToSessionImplementation adminImpl =
       implGenerateNonce = adminImpl.generateAdminNonce,
       implMakeRequestId = AdminRequestId,
       implMakeRegistrationId = AdminRegistrationId,
-      implRetryPolicy = adminImpl.adminRetryPolicy
+      implRetryPolicy = adminImpl.adminRetryPolicy,
+      implHeartbeatInterval = defaultHeartbeatInterval
     }
 
 -- | Open an admin session, and run an action with a handle to that session.

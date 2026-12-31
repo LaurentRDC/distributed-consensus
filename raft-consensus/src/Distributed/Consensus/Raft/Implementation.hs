@@ -420,6 +420,8 @@ data RaftTrace entry monitor node result state
     -- All Commands should have the same request ID
     CommandReceived (EventContext node) !ClientRequestId !SequenceNum entry
   | CommandResultResponded (EventContext node) (CommandResponse result)
+  | MonitorRegistered (EventContext node) !ClientRequestId !LogIndex
+  | MonitorTriggered (EventContext node) !ClientRequestId !LogIndex
   | SessionRegistrationReceived (EventContext node) !ClientRequestId !SessionId !node
   | SessionRegistrationResponded (EventContext node) !SessionRegistrationResponse
   | -- TODO: better traching of new joining/leaving cluster

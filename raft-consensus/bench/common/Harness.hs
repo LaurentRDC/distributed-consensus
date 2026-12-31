@@ -170,7 +170,8 @@ mkServer storage network fabric outgoing hbto etolb etoub seed node =
             electionTimeoutRange = (etolb, etoub),
             heartBeatTimeout = hbto,
             randomSeed = seed,
-            maxLogLength = Nothing
+            maxLogLength = Nothing,
+            maxHistoryLength = Nothing
           },
       sSpec =
         Implementation
@@ -245,7 +246,8 @@ benchHarness
             -- We should generate a random session ID in normal circumstances,
             -- but for a benchmark this doesn't matter
             generateClientNonce = Client.randomNonce,
-            clientRetryPolicy = Client.defaultRetryPolicy
+            clientRetryPolicy = Client.defaultRetryPolicy,
+            clientHeartbeatInterval = Client.defaultHeartbeatInterval
           }
 
 send :: Int -> IntMap (TQueue a) -> Node -> a -> IO ()

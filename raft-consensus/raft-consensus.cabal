@@ -39,6 +39,7 @@ library
                       Distributed.Consensus.Raft.Domain
                       Distributed.Consensus.Raft.Domain.Admin
                       Distributed.Consensus.Raft.Domain.Client
+                      Distributed.Consensus.Raft.History
                       Distributed.Consensus.Raft.Implementation
                       Distributed.Consensus.Raft.Log
                       Distributed.Consensus.Raft.Messaging

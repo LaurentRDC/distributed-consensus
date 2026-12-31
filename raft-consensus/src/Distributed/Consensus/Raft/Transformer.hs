@@ -1,6 +1,7 @@
 {-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE NumericUnderscores #-}
 {-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE TupleSections #-}
@@ -99,7 +100,7 @@ import Data.Functor (($>), (<&>))
 import Data.List.NonEmpty (NonEmpty)
 import qualified Data.List.NonEmpty as NonEmpty
 import qualified Data.Map.Strict as Map
-import Data.Maybe (catMaybes, fromMaybe, maybeToList)
+import Data.Maybe (catMaybes, fromMaybe, mapMaybe, maybeToList)
 import Data.Sequence (Seq)
 import qualified Data.Sequence as Seq
 import Data.Set (Set)
@@ -122,9 +123,12 @@ import Distributed.Consensus.Raft.Domain
     hasQuorum,
     newClientSessionState,
     newSessionId,
+    runStateMachineStep,
   )
 import Distributed.Consensus.Raft.Domain.Admin (AdminResponse)
 import Distributed.Consensus.Raft.Domain.Client (ClientOperation (..), ClientRequest, ClientRequestId (..), ClientResponse, clientRequestSessionId)
+import Distributed.Consensus.Raft.History (newHistory)
+import qualified Distributed.Consensus.Raft.History as History
 import Distributed.Consensus.Raft.Implementation hiding (CR, sendAdminResponse, sendClientResponse, sendRPC, sendRPCResult)
 import qualified Distributed.Consensus.Raft.Implementation as Impl
 import Distributed.Consensus.Raft.Log (Lookup (..), logEntries)
@@ -378,33 +382,35 @@ applyEntry
     let cache = maybe mempty (view cssResponseCache) session
         lowCutoff = maybe 0 (view cssLowestOutstanding) session
         newLowCutoff = max lowCutoff oldestOutstanding
-    (mResult, newCache, newState) <-
+    (mResult, newCache, newState, applied) <-
       case sm entry of
-        Read runRead -> pure (Just $ runRead currState, cache, currState)
+        Read runRead -> pure (Just $ runRead currState, cache, currState, False)
         Transition runWrite ->
           case Map.lookup seqNum cache of
             -- This is where idempotency kicks in. In case this session / sequence number is already in our
             -- cache, then we should NOT apply this state transformation again
-            Just cachedResult -> pure (Just cachedResult, cache, currState)
+            Just cachedResult -> pure (Just cachedResult, cache, currState, False)
             -- The check below exists so that an old duplicated request, whose cache has already been purged,
             -- doesn't get re-applied
-            Nothing | seqNum < lowCutoff -> pure (Nothing, cache, currState)
+            Nothing | seqNum < lowCutoff -> pure (Nothing, cache, currState, False)
             Nothing -> do
               let (newState, result) = runWrite currState
 
               trace (\ctx -> LogEntryApplied ctx entryTerm entryIndex entry)
-              pure (Just result, Map.insert seqNum result cache, newState)
+              pure (Just result, Map.insert seqNum result cache, newState, True)
 
     ms <- preuse (leaderState . pendingMonitors) <&> fold
     let monitorNotifs =
           Map.mapMaybeWithKey
-            ( \rid (PendingMonitor client runMonitor) ->
-                fmap
-                  (\result -> MonitorResponse client result rid)
-                  (runMonitor entry newState)
+            ( \rid (PendingMonitor client scannedUpTo runMonitor) ->
+                -- A resumed monitor may be ahead of us, in case the leader has just changed
+                if applied && entryIndex > scannedUpTo
+                  then (\result -> MonitorResponse client result rid) <$> runMonitor entry newState
+                  else Nothing
             )
             ms
     leaderState . pendingMonitors %= (`Map.withoutKeys` Map.keysSet monitorNotifs)
+    for_ (Map.keys monitorNotifs) $ \rid -> trace (\ctx -> MonitorTriggered ctx rid entryIndex)
 
     -- We update the internal state in one step since this is in the hot loop.
     -- This increases maximum throughput in benchmarks by ~7-10%
@@ -412,6 +418,7 @@ applyEntry
       put $!
         st
           & internalState .~ newState
+          & stateHistory %~ (if applied then History.record entryIndex entry else id)
           & clientSessions
             . at sessId
             . _Just
@@ -613,6 +620,15 @@ applyCommittedEntries = do
           (Seq.length (logEntries entries') > maxLog)
           (currentSnapshot >>= persistSnapshot)
 
+    view configuration <&> maxHistoryLength >>= \case
+      -- TODO: technically if 'maxHistoryLength' is Nothing, we shouldn't keep
+      -- a history at all. It's simplest just to continuously truncate it for now
+      Nothing -> use internalState >>= assign stateHistory . newHistory currentCommitIndex
+      Just maxHist -> do
+        sm <- view implementation <&> stateMachine
+        let step st entry = fst (runStateMachineStep (sm entry) st)
+        stateHistory %= History.trim step maxHist
+
     -- If cluster configuration has changed, then the quorum
     -- threshold may be different. Let's try to apply log entries
     -- and unify the cluster membership
@@ -703,9 +719,20 @@ acceptClientRequests requests = do
               <&> Map.lookup sessionId
               >>= traverse_ (resetTimer 60_000_000)
 
+          -- Let the client know how far its monitors have progressed, such
+          -- that it can resume them if we fail
+          appliedIx <- use lastApplied
+          monitors <- preuse (leaderState . pendingMonitors) <&> fold
+          let progress =
+                Map.fromList
+                  [ (seqNum, max appliedIx (pending ^. pendingMonitorUpTo))
+                  | (ClientRequestId sid seqNum, pending) <- Map.toList monitors,
+                    sid == sessionId
+                  ]
+
           sendClientResponse
             clientId
-            (Response clientReqId (Just s) (HeartbeatEcho cv))
+            (Response clientReqId (Just s) (HeartbeatEcho cv progress))
         pure Nothing
       RequestPayload (Apply entry) -> do
         case sm entry of
@@ -729,22 +756,40 @@ acceptClientRequests requests = do
             trace (\ctx -> ReadOnlyQueryQueued ctx ci entry)
           Transition {} -> leaderState . currentClientRequests %= Map.insert clientReqId clientId
         pure $ Just $ LogEntryCommand $ Command clientReqId lowestOutstandingSeqNum entry
-      RequestPayload (Notify monitor) -> do
-        let runMonitor = onRegistration (toMonitor monitor)
-        currState <- use internalState
-        -- What the client is waiting for may have happened before it asked
-        case runMonitor currState of
-          Just result -> notifyMonitor clientId clientReqId result
-          Nothing ->
-            leaderState
-              . pendingMonitors
-              %= Map.insert
-                clientReqId
-                ( PendingMonitor
-                    { _pendingMonitorClient = clientId,
-                      _pendingMonitorMonitor = onStateTransition (toMonitor monitor)
-                    }
-                )
+      RequestPayload (Notify monitor mUpTo) -> do
+        let StateMachineMonitor {onRegistration, onStateTransition} = toMonitor monitor
+        appliedIx <- use lastApplied
+
+        let synchronize scannedUpTo = \case
+              Just result -> notifyMonitor clientId clientReqId result
+              Nothing -> do
+                leaderState
+                  . pendingMonitors
+                  %= Map.insert clientReqId (PendingMonitor clientId scannedUpTo onStateTransition)
+                sendMonitorResponse clientId clientReqId (MonitorPending scannedUpTo)
+                trace (\ctx -> MonitorRegistered ctx clientReqId scannedUpTo)
+
+        case mUpTo of
+          -- What the client is waiting for may have happened before it asked.
+          --
+          -- This relies on messages from a client being received in order. A
+          -- delayed first attempt, received after an attempt which resumes the
+          -- monitor, would only check the current state and could answer the
+          -- client despite an earlier transition having triggered the monitor.
+          Nothing -> use internalState >>= synchronize appliedIx . onRegistration
+          Just scannedUpTo -> do
+            history <- use stateHistory
+            let step st entry = fst (runStateMachineStep (sm entry) st)
+            case History.replayAfter step scannedUpTo history of
+              Nothing -> sendMonitorResponse clientId clientReqId MonitorHistoryLost
+              Just transitions ->
+                -- Recall that 'Notify' is one-shot; therefore, we replay the state only up to
+                -- the first call to `onStateTransition` that returns `Just ...`
+                case mapMaybe (\(ix, entry, st) -> (ix,) <$> onStateTransition entry st) transitions of
+                  (ix, result) : _ -> do
+                    trace (\ctx -> MonitorTriggered ctx clientReqId ix)
+                    notifyMonitor clientId clientReqId result
+                  [] -> synchronize (max scannedUpTo appliedIx) Nothing
         pure Nothing
   where
     forMaybeM xs f = fmap catMaybes (mapM f (NonEmpty.toList xs))
@@ -752,14 +797,19 @@ acceptClientRequests requests = do
 notifyMonitor ::
   (Ord node, MonadAsync m) =>
   node -> ClientRequestId -> result -> RaftT entry monitor node result state m ()
-notifyMonitor client reqId result = do
+notifyMonitor client reqId result = sendMonitorResponse client reqId (ResponsePayload result)
+
+sendMonitorResponse ::
+  (Ord node, MonadAsync m) =>
+  node -> ClientRequestId -> ResponsePayload node result -> RaftT entry monitor node result state m ()
+sendMonitorResponse client reqId payload = do
   leaderId <- self
   sendClientResponse
     client
     ( Response
         { responseRequestId = reqId,
           responseClusterLeader = Just leaderId,
-          responsePayload = ResponsePayload result
+          responsePayload = payload
         }
     )
 
@@ -910,6 +960,7 @@ applySnapshot (Snapshot meta st sessions cluster) = do
 
   unless alreadyApplied $ do
     internalState .= st
+    stateHistory .= newHistory snapshotIndex st
     clusterConfiguration .= cluster
     clientSessions .= sessions
 

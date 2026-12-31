@@ -83,7 +83,8 @@ withSession trusted peers f = do
                 receiveClientResponse = atomically $ readTQueue responses,
                 generateClientNonce = Generic.randomNonce,
                 -- TODO: configuration
-                clientRetryPolicy = Generic.defaultRetryPolicy
+                clientRetryPolicy = Generic.defaultRetryPolicy,
+                clientHeartbeatInterval = Generic.defaultHeartbeatInterval
               }
        in Generic.withSession
             self

@@ -288,6 +288,9 @@ handleEvent (EventIncomingClientRequest requests) = do
           _ -> pure []
 
   queued <- lift (atomically go)
+  -- The main loop dequeues only one event at a time. Since we're pre-fetching others,
+  -- we need to also trace them
+  for_ queued $ \rs -> trace (`EventReceived` EventIncomingClientRequest rs)
   handleClientRequest (NonEmpty.appendList requests (concatMap NonEmpty.toList queued))
 handleEvent (EventRPC (RV requestVote)) = handleRequestVote requestVote
 handleEvent (EventRPC (AE appendEntries)) = do
@@ -861,7 +864,7 @@ handleAdminRequest (Request reqId adminId _lowestOutstandingSeqNum (RegisterSess
 handleAdminRequest (Request reqId adminId _lowestOutstandingSeqNum Heartbeat) = do
   mLeader <- currentLeader
   clusterView <- currentClusterView
-  Transformer.sendAdminResponse adminId (Response reqId mLeader (HeartbeatEcho clusterView))
+  Transformer.sendAdminResponse adminId (Response reqId mLeader (HeartbeatEcho clusterView mempty))
 handleAdminRequest req@(Request reqId adminId _lowestOutstandingSeqNum (RequestPayload command)) = do
   trace (`AdminRequestReceived` req)
   mLeaderId <- currentLeader

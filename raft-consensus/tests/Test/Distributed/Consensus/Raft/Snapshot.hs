@@ -132,7 +132,8 @@ runFollower script = runSimOrThrow $ do
             electionTimeoutRange = (maxBound, maxBound),
             heartBeatTimeout = 100_000,
             randomSeed = 0,
-            maxLogLength = Nothing
+            maxLogLength = Nothing,
+            maxHistoryLength = Nothing
           }
   withRaftServer config (InCluster (Set.singleton leader)) 0 impl $ do
     -- The time delay allows for background threads to run
