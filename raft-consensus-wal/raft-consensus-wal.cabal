@@ -38,7 +38,7 @@ library
                     , containers >=0.7 && <0.9
                     , exceptions ^>=0.10
                     , filepath >=1.5 && <1.6
-                    , file-io ^>=0.2
+                    , file-io >=0.1.6 && <0.3
                     , raft-consensus ^>= 0.4
                     , wal ^>=0.1
 
